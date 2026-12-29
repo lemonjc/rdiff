@@ -23,7 +23,8 @@ crates/
     src/editor.rs     OutputEditor：输出区扁平编辑、选区、撤销/重做快照（纯逻辑）
     src/row_metrics.rs RowMetrics / InputWrapStore / OutputWrapStore：变高行几何与折行缓存
     src/view_model.rs 渲染用投影（InputModel / OutputModel，可单测）
-    src/ui/mod.rs    应用启动、主题
+    src/ui/mod.rs    应用启动、主题、资产（`AllAssets` 完整 Lucide 图标目录）
+    src/ui/style.rs  视觉令牌（高度/圆角/颜色 tint）、语义图标映射、图标按钮/pill/菜单项/对话框外壳原语
     src/ui/paint.rs  canvas 自绘：输入对齐窗格、概览条、输出窗格
     src/ui/app.rs    RdiffApp：状态、交互、快捷键、弹层、保存/关闭
 docs/architecture.md
@@ -60,6 +61,7 @@ docs/architecture.md
 
 15. 设置、国际化与快捷键：`settings::Settings` 新增字体族/字号、Tab 宽度/空格/自动缩进、语言、`shortcuts`、`custom_colors`、`ignorable_cmdline_options`；`normalize` 裁剪范围并规范化语言，`reset_defaults` 保留最近列表与配置文件路径。UI 使用 `rust-i18n`：`src/ui/app.rs`/`src/export.rs` 通过 `translate(locale, key)` 动态查词（中文源文案作为回退键，`en.yml` 覆盖全部界面字面量；`locales/zh-CN.yml` 声明回退语言），语言切换通过显式 `locale` 参数立即重绘并更新 Input 占位符与本地化冲突占位。`shortcuts::SHORTCUTS` 定义全局动作 id/默认键/标签，`shortcut_specs` 为纯函数；启动时在 `Rdiff` 上下文用 `KeyBinding::load` + `cx.bind_keys` 生成绑定（不调用 `clear_key_bindings`），`OutputEditor` 固定绑定另含 `OutputTab` 覆盖 Root 的 Tab 焦点导航；快捷键在设置面板捕获后保存，重启生效。
 16. 字体与颜色渲染：`InputPaint`/`OutputPaint` 携带 `font_family`/`font_size`，`shape_line`、折行 wrapper、字符宽度、前缀宽度与输出点击列换算全部使用配置字号；wrap 缓存键加入 `font_key`（family+size）触发重算。`paint::palette(cx, &custom_colors)` 在主题 Palette 上应用 `side_a/b/c`、`diff_bg`（覆盖 a/b/c 行背景）、`conflict_bg`、`current_bg`、`ws_delta_bg` 的 `#RRGGBB[AA]` 覆盖，亮/暗主题共用。输出编辑器在 Enter 时复制当前行前导空白（自动缩进开启），Tab 键通过 `OutputTab` action 按 `tab_size` 插入到下一 Tab 停靠点的空格或字面制表符。
+17. 界面框架（现代中性工作台）：`ui/style.rs` 集中 `TITLE_BAR_HEIGHT`/`COMMAND_BAR_HEIGHT`/`FIND_BAR_HEIGHT`/`PANE_HEADER_HEIGHT`/`STATUS_BAR_HEIGHT`、`tint`、语义 `icons::*`（Lucide，经 `AllAssets` 解析）、`icon_button`（28px ghost 图标按钮 + tooltip + `accessibility_label`）、`label_button`、`pill`、`divider_*`、`menu_item`（真实 Button，左对齐 + 可选快捷键提示）与 `modal_shell`/`modal_header`/`modal_body`/`modal_footer`/`setting_switch_row`。`render_title_bar` 保留 `gpui_component::TitleBar` 外壳与窗口控件，内部展示品牌图标、`DIFF/MERGE/BIN` 徽章、路径摘要、未保存 pill、主题与设置图标按钮；`render_command_bar` 分组为打开/保存（图标+文字）、粘贴/重载/合并视图/上下差异/查找/空白/选项/更多（图标或图标+文字）、`render_delta_menu`（`当前/总数 ▾` + 首/当前/末差异）与 `render_more_menu`（另存为 + 手动对齐添加/清除），菜单为受控 `Popover` 并在关闭时恢复根焦点。`render_merge_bar` 用 pill 统计 + 采用 A/B/C + 图标文字工具组 + 正则输入（flex_wrap 允许 1000×640 换行）；`render_pane_header` 用角色徽章/行尾 pill/图标更换清空；`render_output_area`/`render_find_bar`/`render_status_bar`/`render_empty_state`/`render_binary_notice` 与 toast 使用同一套 pill/图标/卡片样式。全部弹层（打开/选项/全局/确认/行尾/统计/设置）使用统一对话框外壳，`Switch` 用于选项与设置开关，危险操作使用 danger 按钮；关闭/取消弹层恢复根焦点。
 
 ## 交互模型
 
@@ -78,7 +80,7 @@ docs/architecture.md
 - 输入编码下拉（窗格头）：自动检测 / `TextEncoding::CHOICES` 列表 / 手动标签输入；手动覆盖设置 `InputSlot.encoding_manual=true` 并按原始字节重新解码，`F5` 重载保留覆盖；变更走统一 `PendingAction` 确认（手动合并修改存在时）并刷新缓存行。
 - 输出编码/行尾下拉（输出栏）：选择写入 `Session.output_encoding_choice` / `output_line_ending_choice` 后调用 `refresh_output_settings`，立即影响状态栏与保存字节；合并结果存在时标记未保存。
 - 行尾冲突：输出栏显示「输入行尾不一致：A=LF B=CRLF；当前按 LF 保存」警告；保存时若行尾仍为自动且存在冲突，弹出 `ConfirmLineEnding`（按 X 保存 / 取消，可携带关闭窗口意图），确认后写出；显式选择行尾则跳过询问。
-- 设置面板（`Ctrl+,` / 命令栏「设置…」）：分页「外观/编辑/差异与合并/快捷键/最近与重置」；外观页编辑主题、语言、字体族/字号、7 个自定义颜色（文本 hex 输入 + 色块 + 默认按钮，输入有效即写 `custom_colors` 并触发重绘），编辑页切换换行/行号/空白字符/空白差异/方向/窗格显隐/Tab 宽度/空格/自动缩进/自动复制/备份，差异与合并页切换忽略选项（会走确认重算）、自动前进与 ±50ms 延迟、空白默认来源、正则与启动正则开关；快捷键页点击键按钮进入捕获（应用级 `intercept_keystrokes` 在动作分发前截获，Esc 取消并恢复默认），修改重启生效；最近与重置页清除最近列表、恢复默认设置（保留最近与路径）和重置窗口/分栏；设置面板保持自定义 modal 风格（未引入 gpui-component dialog/setting/color_picker，改用现有 Button/Input 与 hex 色块，记录为路线调整）。
+- 设置面板（`Ctrl+,` / 标题栏设置图标）：分页「外观/编辑/差异与合并/快捷键/最近与重置」；外观页编辑主题、语言、字体族/字号、7 个自定义颜色（文本 hex 输入 + 色块 + 默认按钮，输入有效即写 `custom_colors` 并触发重绘），编辑页切换换行/行号/空白字符/空白差异/方向/窗格显隐/Tab 宽度/空格/自动缩进/自动复制/备份，差异与合并页切换忽略选项（会走确认重算）、自动前进与 ±50ms 延迟、空白默认来源、正则与启动正则开关；快捷键页点击键按钮进入捕获（应用级 `intercept_keystrokes` 在动作分发前截获，Esc 取消并恢复默认），修改重启生效；最近与重置页清除最近列表、恢复默认设置（保留最近与路径）和重置窗口/分栏；设置面板保持自定义 modal 风格（未引入 gpui-component dialog/setting/color_picker，改用现有 Button/Input 与 hex 色块，记录为路线调整）。
 - 语言切换：`set_language` 更新 `Settings.language` 并立即重绘，更新 regex/encoding/find/设置文本 Input 的占位符、把内存输入名从旧语言「剪贴板文本」重命名并重建本地化 `OutputModel`；`--cs Language=...`/设置文件/默认 zh-CN 同一命名空间。
 - 设置持久化：主题、显示空白字符、高亮空白差异、忽略大小写/数字/注释、自动前进与延迟、空白冲突默认来源、正则与合并开始自动运行开关、最近文件、`create_backup_files`、`auto_copy_selection`、字体族/字号、Tab 宽度/空格/自动缩进、语言、`shortcuts`、`custom_colors`、`ignorable_cmdline_options`。
 
@@ -95,6 +97,6 @@ docs/architecture.md
 ## 测试
 
 - `crates/rdiff-core` 单元测试：编码/行尾/二进制、成对 diff、对齐不变量（含随机输入）、fine diff、14 种合并分类、选择/全局/正则/编辑/手动锚点/序列化。
-- `crates/rdiff` 单元测试：CLI 解析形态（含 `--cs`/`--config`/`--confighelp`/ignorable）、`config` 键映射与校验、engine 准备与二进制/CRLF 输出与 `.orig` 备份、view model 投影与概览模式、`editor::OutputEditor`、`row_metrics::RowMetrics/WrapStore`（行高/命中/可见行/滚动/合并可见侧/缓存失效/字体键）、`search` 命中遍历/高亮映射、`export` HTML 转义/表格列/输出标记与英文 locale、`stats` 文本与二进制统计、`shortcuts` 纯函数规格与非法键回退、settings 全字段读写/迁移/规范化/`load_from_path`/`reset_defaults`、`paint` 颜色解析与 Palette 覆盖、`locale_dictionary_covers_ui_literals_and_english_has_no_chinese` 词典覆盖测试、无头 GPUI 交互测试（打开/选项/编码/行尾/输出编辑器/Tab/自动缩进/换行重排与点击命中/概览点击变高几何/分隔条与滚动条拖动/窗格显隐与方向/导航与布局持久化/查找条/拆分与合并差异组/自动复制/备份保存/统计弹层/设置面板字体颜色语言即时切换与重置/快捷键捕获与启动重绑/最近管理/重置布局）。
+- `crates/rdiff` 单元测试：CLI 解析形态（含 `--cs`/`--config`/`--confighelp`/ignorable）、`config` 键映射与校验、engine 准备与二进制/CRLF 输出与 `.orig` 备份、view model 投影与概览模式、`editor::OutputEditor`、`row_metrics::RowMetrics/WrapStore`（行高/命中/可见行/滚动/合并可见侧/缓存失效/字体键）、`search` 命中遍历/高亮映射、`export` HTML 转义/表格列/输出标记与英文 locale、`stats` 文本与二进制统计、`shortcuts` 纯函数规格与非法键回退、settings 全字段读写/迁移/规范化/`load_from_path`/`reset_defaults`、`paint` 颜色解析与 Palette 覆盖、`locale_dictionary_covers_ui_literals_and_english_has_no_chinese` 词典覆盖测试、`ui::style` tint/菜单行/模态外壳原语测试、无头 GPUI 交互测试（打开/选项/编码/行尾/输出编辑器/Tab/自动缩进/换行重排与点击命中/概览点击变高几何/分隔条与滚动条拖动/窗格显隐与方向/导航与布局持久化/查找条/拆分与合并差异组/自动复制/备份保存/统计弹层/设置面板字体颜色语言即时切换与重置/快捷键捕获与启动重绑/最近管理/重置布局/现代标题栏与命令栏 tooltip 和更多/差异菜单/1000×640 亮暗中英文最小窗口可见性）。
 - `crates/rdiff/tests/cli.rs`：子进程验证 `--auto` 无头写出、二进制复制、错误退出码（2/1）、`--config`/`--cs` 优先级与 `--auto` 结果、`--confighelp` 输出、ignorable 默认/自定义行为。
 - UI 手动验收：真实窗口截图与交互（diff、merge、冲突解决、手动对齐、正则合并、双击/快捷键、保存）。

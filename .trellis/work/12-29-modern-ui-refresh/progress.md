@@ -21,3 +21,21 @@
   - `cargo clippy --workspace --all-targets -- -D warnings`：通过。
   - `cargo test --bin rdiff`：105 passed（含字典覆盖测试）。
 - 未验证：真实窗口截图/鼠标悬停 tooltip 观感因本机桌面锁定仍待阶段 3 检查（记录见最终阶段）。
+
+### 阶段 2 完成（界面框架与控件重做 + 弹层统一）
+
+- 实现：
+  - `crates/rdiff/src/ui/style.rs`：补齐 `FIND_BAR_HEIGHT=34`、`PANE_HEADER_HEIGHT=32`、`STATUS_BAR_HEIGHT=28`、`label_button`、`divider_h`、`modal_shell`（`rounded_xl` + 边框 + `shadow_lg` + `MaxHeight 680`）、`modal_header`/`modal_body`/`modal_footer`、`setting_switch_row`；补全图标映射（replace/clear/close/export/stats/auto-solve/global/split/join/alert/check/file/recent/reset/regex/info/auto-advance/edit/copy）；`icon_button` 增加 `accessibility_label`（tooltip 作为可访问名称）。
+  - `crates/rdiff/src/ui/app.rs`：
+    - **合并上下文条**：冲突统计改为三枚 pill（未解决/已解决/空白冲突），采用 A/B/C 为带快捷键 tooltip 的 toggled ghost 按钮；全局选择/自动解决/拆分/合并/全部设为冲突/自动前进改为图标+文字按钮；正则输入带 `Regex` 前缀图标 + 应用按钮；整条改用 `flex_wrap` 允许 1000×640 换行不裁切。
+    - **窗格头/输出头**：窗格角色徽章（色点 + 角色文字 + tint 背景）、文件名、编码 chip（`dropdown_caret`）、行尾 pill、图标更换/清空；placeholder 改为图标卡 + outline 按钮；输出头高度 32、警告改为 warning pill、编码/行尾 chip、冲突统计 pill、编辑/复制行图标按钮（保留 `edit-line-btn`/`copy-line-btn` id）。
+    - **查找条**：34px 高度，Search 前缀输入、`Aa` ghost toggled、命中计数 pill、上下/关闭图标按钮（保留原 id 与 tooltip 快捷键）。
+    - **状态栏**：28px 高度，左侧模式 pill + 行号/空/二进制文本；右侧冲突/差异、编码、行尾 pill 与分隔线 + 导出/统计图标按钮（保留 `print-btn`/`stats-btn` id）。
+    - **空态/binary/toast**：空态居中圆角卡片（品牌图标 tile、主/次按钮、最近文件纵向 Button 列表、拖放提示）；binary notice 为图标卡；toast 为带 Info 图标与 shadow 的卡片。
+    - **弹层统一**：打开、全局选择、关闭确认、未保存确认、行尾确认、选项、统计、设置全部套 `modal_shell`（图标标题 + 右上 X 关闭 + 分区正文 + 右对齐 footer）；所有关闭/取消路径恢复根焦点；确认类危险按钮保留 `danger`；设置保持 780×640 固定高度与标签页，快捷键页按键显示格式化（`Ctrl+S`）并使用 outline 键帽按钮；选项/设置中的开关改用受控 `Switch`（保留原 `opt-*`/`settings-*` id 与 `accessibility_label`）；`关闭` 按钮与 `open-*`/`global-*`/`stats-*` 等原 id 与测试断言保留。
+    - **提示与可访问性**：所有图标按钮 tooltip 使用当前可重绑快捷键（`key_hint`），tooltip 作为 `accessibility_label`；菜单项使用真实 `Button`（左对齐内容、可选快捷键提示、disabled 状态），受控 `Popover` 关闭时恢复根焦点。
+  - `crates/rdiff/locales/en.yml`：新增 `区分大小写`、`已解决 %{count}`、`空白冲突 %{count}`、`差异行 %{count}`、`编码 %{encoding}`、`行尾 %{ending}`、`也可将 2–3 个文件拖放到窗口`、`差异跳转`、`更多操作`、`未保存`、`输出未保存` 等英文条目；词典覆盖测试通过。
+  - **测试新增**：`display_keystroke_formats_combinations`；`modern_chrome_menus_tooltips_and_states`（英文/中文 tooltip 快捷键、更多菜单打开/禁用态随选区变化/Esc 关闭、差异菜单打开/项点击/关闭）；`modern_chrome_renders_at_minimum_size_light_dark_english`（1000×640 下亮/暗主题与英文界面主界面全部关键元素可见、选项/设置弹层 X 与关闭按钮）；`navigation_actions_and_pane_keyboard` 更新为先打开差异计数菜单再点击菜单项。
+- 验证（阶段 2）：
+  - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿：108 rdiff + 8 CLI + 60 core。
+  - 真实窗口（C:/Users/Leon/AppData/Local/Temp/rdiff-ui-verify/，本机桌面已解锁）：启动三路 merge 窗口 2906×1717（2x DPI）截图确认标题栏/图标工具栏/合并上下文条/三窗格/输出头/状态栏渲染正常；`Ctrl+,` 打开设置弹层截图确认统一 modal（图标标题、分段页签、颜色色块/输入、底部恢复/关闭按钮）与遮罩层级；切到亮主题后主窗口截图确认亮/暗主题、pill/图标/自定义配色一致。阶段 3 继续补 diff 模式、更多菜单、英文/最小尺寸与 docs/screenshots 更新。

@@ -2,14 +2,22 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
+    h_flex,
+    switch::Switch,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{App, Div, ElementId, Hsla, ParentElement as _, SharedString, Styled as _, div, px};
+use gpui_kit::{
+    App, Div, ElementId, Hsla, ParentElement as _, SharedString, Styled as _, Window, div, px,
+};
 
 pub const TITLE_BAR_HEIGHT: f32 = 40.0;
 pub const COMMAND_BAR_HEIGHT: f32 = 44.0;
+pub const FIND_BAR_HEIGHT: f32 = 34.0;
+pub const PANE_HEADER_HEIGHT: f32 = 32.0;
+pub const STATUS_BAR_HEIGHT: f32 = 28.0;
 
 /// Semantic Lucide icon names used by the application chrome.
 pub mod icons {
@@ -34,6 +42,25 @@ pub mod icons {
     pub const SETTINGS: IconName = IconName::Settings;
     pub const MANUAL_ADD: IconName = IconName::ListPlus;
     pub const MANUAL_CLEAR: IconName = IconName::ListX;
+    pub const REPLACE: IconName = IconName::FilePenLine;
+    pub const CLEAR: IconName = IconName::X;
+    pub const CLOSE: IconName = IconName::X;
+    pub const EXPORT_HTML: IconName = IconName::FileDown;
+    pub const STATS: IconName = IconName::ChartColumn;
+    pub const AUTO_SOLVE: IconName = IconName::WandSparkles;
+    pub const GLOBAL: IconName = IconName::ListChecks;
+    pub const SPLIT: IconName = IconName::Scissors;
+    pub const JOIN: IconName = IconName::Combine;
+    pub const ALERT: IconName = IconName::TriangleAlert;
+    pub const CHECK: IconName = IconName::Check;
+    pub const FILE: IconName = IconName::FileText;
+    pub const RECENT: IconName = IconName::Clock;
+    pub const RESET: IconName = IconName::RotateCcw;
+    pub const REGEX: IconName = IconName::Regex;
+    pub const INFO: IconName = IconName::Info;
+    pub const AUTO_ADVANCE: IconName = IconName::Play;
+    pub const EDIT: IconName = IconName::SquarePen;
+    pub const COPY: IconName = IconName::Copy;
 }
 
 pub fn tint(mut color: Hsla, alpha: f32) -> Hsla {
@@ -52,11 +79,29 @@ pub fn icon_button(
     name: IconName,
     tooltip: impl Into<SharedString>,
 ) -> Button {
+    let tooltip: SharedString = tooltip.into();
     Button::new(id)
         .small()
         .ghost()
         .size(px(28.))
         .icon(Icon::new(name))
+        .accessibility_label(tooltip.clone())
+        .tooltip(tooltip)
+}
+
+/// Ghost button with icon + label and a 28px height target.
+pub fn label_button(
+    id: impl Into<ElementId>,
+    name: IconName,
+    label: impl Into<SharedString>,
+    tooltip: impl Into<SharedString>,
+) -> Button {
+    Button::new(id)
+        .small()
+        .ghost()
+        .h(px(28.))
+        .icon(Icon::new(name))
+        .label(label)
         .tooltip(tooltip)
 }
 
@@ -76,6 +121,95 @@ pub fn pill(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
 
 pub fn divider_v(cx: &App) -> Div {
     div().h(px(18.)).w(px(1.)).flex_none().bg(cx.theme().border)
+}
+
+pub fn divider_h(cx: &App) -> Div {
+    div().h(px(1.)).w_full().bg(cx.theme().border)
+}
+
+/// Rounded, bordered dialog surface shared by every modal panel.
+pub fn modal_shell(cx: &App, width: f32) -> Div {
+    div()
+        .w(px(width))
+        .max_h(px(680.))
+        .flex()
+        .flex_col()
+        .rounded_xl()
+        .bg(cx.theme().popover)
+        .border_1()
+        .border_color(cx.theme().border)
+        .shadow_lg()
+        .overflow_hidden()
+}
+
+/// Dialog header with an accented icon tile and title. Callers append their
+/// close button (if any) to the returned row.
+pub fn modal_header(cx: &App, name: IconName, title: impl Into<SharedString>) -> Div {
+    h_flex()
+        .flex_none()
+        .px_4()
+        .py_3()
+        .gap_2()
+        .items_center()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .size(px(24.))
+                .rounded_md()
+                .bg(tint(cx.theme().primary, 0.12))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(name, cx.theme().primary, 14.)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .font_medium()
+                .child(title.into()),
+        )
+}
+
+/// Dialog body with consistent padding and spacing.
+pub fn modal_body() -> Div {
+    v_flex().flex_1().min_h_0().p_4().gap_3()
+}
+
+/// Dialog footer with right-aligned actions.
+pub fn modal_footer(cx: &App) -> Div {
+    h_flex()
+        .flex_none()
+        .justify_end()
+        .gap_2()
+        .px_4()
+        .py_3()
+        .border_t_1()
+        .border_color(cx.theme().border)
+}
+
+/// Settings row with a 220px label column and a controlled Switch.
+pub fn setting_switch_row(
+    label: impl Into<SharedString>,
+    id: impl Into<ElementId>,
+    checked: bool,
+    on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> Div {
+    let label: SharedString = label.into();
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(div().w(px(220.)).text_xs().child(label.clone()))
+        .child(
+            Switch::new(id)
+                .small()
+                .checked(checked)
+                .accessibility_label(label)
+                .on_click(on_click),
+        )
 }
 
 /// Left-aligned menu row with optional shortcut hint. Returns a real Button so
