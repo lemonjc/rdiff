@@ -111,6 +111,7 @@ pub fn try_auto_save(session: &Session, cli: &Cli) -> Result<Option<i32>, String
 mod tests {
     use super::*;
     use crate::cli;
+    use rdiff_core::{LineEnding, TextEncoding};
     use std::path::{Path, PathBuf};
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -402,5 +403,101 @@ mod tests {
                 .iter()
                 .any(|row| row.a == Some(1) && row.b == Some(2))
         );
+    }
+
+    #[test]
+    fn auto_merge_with_mixed_line_endings_writes_default_directly() {
+        let dir = temp_dir("le-conflict-auto");
+        let base = write_file(&dir, "base.txt", "a\nb\n");
+        let local = write_file(&dir, "local.txt", "a\nB\r\n");
+        let remote = write_file(&dir, "remote.txt", "a\nb\n");
+        let out = dir.join("out.txt");
+        let cli = run_cli(&[
+            "--auto",
+            "-o",
+            out.to_str().unwrap(),
+            base.to_str().unwrap(),
+            local.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ]);
+        let session = open_session(&cli, &Settings::default()).unwrap();
+        assert!(session.output_settings.line_ending_conflict);
+        assert_eq!(session.output_settings.line_ending, LineEnding::Lf);
+        assert!(session.line_ending_prompt_needed());
+        // Headless --auto cannot prompt: writes with the default line ending.
+        assert_eq!(try_auto_save(&session, &cli).unwrap(), Some(0));
+        assert_eq!(std::fs::read(&out).unwrap(), b"a\nB\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_output_encoding_and_line_ending_write_selected_bytes() {
+        use crate::session::{LineEndingChoice, OutputEncodingChoice};
+        let dir = temp_dir("output-choices");
+        let base = write_file(&dir, "base.txt", "x\ny\n");
+        let local = write_file(&dir, "local.txt", "x\r\nY\r\n");
+        let remote = write_file(&dir, "remote.txt", "x\ny\n");
+        let out = dir.join("out.txt");
+        let cli = run_cli(&[
+            "--auto",
+            "-o",
+            out.to_str().unwrap(),
+            base.to_str().unwrap(),
+            local.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ]);
+        let mut session = open_session(&cli, &Settings::default()).unwrap();
+        assert_eq!(session.output_settings.encoding, TextEncoding::Utf8);
+        assert!(session.output_settings.line_ending_conflict);
+
+        session.output_encoding_choice = OutputEncodingChoice::Encoding(TextEncoding::Utf16Le);
+        session.output_line_ending_choice = LineEndingChoice::CrLf;
+        session.refresh_output_settings();
+        assert!(!session.output_settings.bom);
+        write_output(&out, &session).unwrap();
+        let expected: Vec<u8> = "x\r\nY\r\n"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        assert_eq!(std::fs::read(&out).unwrap(), expected);
+
+        // "From B" copies B's encoding and BOM.
+        let local16 = dir.join("local16.txt");
+        let utf16_bytes = rdiff_core::encode_text(
+            &rdiff_core::serialize_lines(&["x".to_owned(), "Y".to_owned()], LineEnding::Lf, true),
+            TextEncoding::Utf16Le,
+            true,
+        );
+        std::fs::write(&local16, utf16_bytes).unwrap();
+        let cli_b = run_cli(&[
+            "--auto",
+            "-o",
+            out.to_str().unwrap(),
+            base.to_str().unwrap(),
+            local16.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ]);
+        let mut session = open_session(&cli_b, &Settings::default()).unwrap();
+        assert_eq!(session.inputs[0].source.encoding, TextEncoding::Utf8);
+        assert_eq!(session.inputs[1].source.encoding, TextEncoding::Utf16Le);
+        assert!(session.inputs[1].source.bom);
+        session.output_encoding_choice = OutputEncodingChoice::Input(1);
+        session.output_line_ending_choice = LineEndingChoice::Lf;
+        session.refresh_output_settings();
+        assert_eq!(session.output_settings.encoding, TextEncoding::Utf16Le);
+        assert!(session.output_settings.bom);
+        write_output(&out, &session).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+        assert_eq!(
+            &bytes[2..],
+            "x\r\nY\r\n"
+                .replace("\r\n", "\n")
+                .encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

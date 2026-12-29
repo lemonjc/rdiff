@@ -2,11 +2,11 @@
 
 ## 当前状态与下一步
 
-- 阶段：**实施中 — 当前 S3**（2026-12-29；S1、S2 已验收并提交）。用户已确认范围 **P1 + P2**（文件级 diff/merge 与 KDiff3 的体验差距）；随后授权「按计划实施」（S1–S7 逐阶段实现、验收并提交）。过程与证据见 [progress.md](progress.md)。
+- 阶段：**实施中 — 当前 S4**（2026-12-29；S1、S2、S3 已验收并提交）。用户已确认范围 **P1 + P2**（文件级 diff/merge 与 KDiff3 的体验差距）；随后授权「按计划实施」（S1–S7 逐阶段实现、验收并提交）。过程与证据见 [progress.md](progress.md)。
 - 前置：v1 已交付（7 个提交，HEAD `b7bbee8`，工作树干净）。v1 计划与验收证据见 [../12-29-rdiff-gpui-diff-merge/task_plan.md](../12-29-rdiff-gpui-diff-merge/task_plan.md)；本计划的源码/文档依据见 [findings.md](findings.md)。
 - 覆盖：G1–G14（见需求表），分 7 个阶段 S1–S7。**P3 不在本计划**（目录比较/合并、历史/日志自动合并 + IrrelevantMergeCmd + 正则测试框、预处理命令 sed、KIO/KPart/Explorer 集成），另立后续计划。
 - 首个交付入口（S1 完成后）：无参数 `rdiff` 打开空态窗口 → 打开/拖放/粘贴建立 2–3 个输入 → diff 或 merge；`F5` 重载。
-- 下一步允许动作：实施 **S3**；每阶段结束运行阶段验收（`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、该阶段真实窗口验证），通过并提交后再进入下一阶段。
+- 下一步允许动作：实施 **S4**；每阶段结束运行阶段验收（`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、该阶段真实窗口验证），通过并提交后再进入下一阶段。
 - 失败处理：验收失败先修到通过，不跳过、不静默降级；遇到需用户决定的取舍（见「决策点」）先提问；本机无法验证的项（外部纯文本拖放、物理打印、Linux/macOS）记录「未验证」并给出替代证据。
 
 ## 已确认决策（用户）与约束
@@ -85,6 +85,8 @@
 **风险/未验证**：注释剥离不是完整 C 语法分析，字符串/原始字符串字面量等极端情况列为已知限制并测试常见情形；注释语义影响空白冲突分类，需与默认解决行为一起验证。
 
 ### S3 — 编码与行尾控制（G3）
+
+**状态**：已完成（core/session/UI 改造 + core/session/engine 单测与无头 GPUI 交互测试；真实窗口截图因工作站锁定未重拍，见 [progress.md](progress.md)）。
 
 **结果**：每个输入可手动覆盖编码并重新解码；输出编码（自动/A/B/C/指定）与行尾（自动/LF/CRLF/CR）可在界面选择并作用于保存；混合行尾被检测并提示，保存前确认。
 

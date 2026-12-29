@@ -10,19 +10,20 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    popover::Popover,
     status_bar::StatusBar,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Bounds, ClipboardItem, Context, Entity, ExternalPaths,
+    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, ExternalPaths,
     FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement as _, Pixels, Render, ScrollEvent, SharedString, Styled as _,
     Subscription, Window, div, px,
 };
-use rdiff_core::{AlignAnchor, GlobalScope, GroupKind, Side, validate_anchors};
+use rdiff_core::{AlignAnchor, GlobalScope, GroupKind, Side, TextEncoding, validate_anchors};
 
-use crate::session::{InputSlot, Session};
+use crate::session::{InputSlot, LineEndingChoice, OutputEncodingChoice, Session};
 use crate::settings::{Settings, ThemePref};
 use crate::ui::paint::{self, Palette, ROW_HEIGHT};
 use crate::view_model::{InputModel, OutputModel, row_line};
@@ -63,6 +64,13 @@ struct EditState {
     input: Entity<TextareaState>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Picker {
+    InputEncoding(usize),
+    OutputEncoding,
+    OutputLineEnding,
+}
+
 #[derive(Clone, Debug)]
 enum PendingAction {
     ManualAdd(AlignAnchor),
@@ -88,6 +96,10 @@ enum PendingAction {
         session: Box<Session>,
         paths: Vec<PathBuf>,
     },
+    SetInputEncoding {
+        side: usize,
+        encoding: Option<TextEncoding>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -96,12 +108,17 @@ enum Modal {
     GlobalMenu,
     CloseConfirm,
     ConfirmModified(PendingAction),
+    ConfirmLineEnding { path: PathBuf, close_after: bool },
 }
 
 #[derive(Clone, Debug, Default)]
 struct OpenState {
     slots: [Option<PathBuf>; 3],
     output: Option<PathBuf>,
+}
+
+fn encoding_label_id(prefix: &str, label: &str) -> String {
+    format!("{prefix}{}", label.to_ascii_lowercase().replace(' ', "-"))
 }
 
 pub struct RdiffApp {
@@ -132,6 +149,8 @@ pub struct RdiffApp {
     auto_advance: bool,
     advance_generation: u64,
     regex_input: Entity<InputState>,
+    encoding_input: Entity<InputState>,
+    picker: Option<Picker>,
     edit: Option<EditState>,
     edit_subscription: Option<Subscription>,
     modal: Option<Modal>,
@@ -198,6 +217,8 @@ impl RdiffApp {
                 .placeholder("正则自动合并（整行匹配）")
                 .default_value(regex_value)
         });
+        let encoding_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("编码标签，如 gbk / shift_jis"));
 
         let mut app = Self {
             focus,
@@ -227,6 +248,8 @@ impl RdiffApp {
             auto_advance,
             advance_generation: 0,
             regex_input,
+            encoding_input,
+            picker: None,
             edit: None,
             edit_subscription: None,
             modal: None,
@@ -254,7 +277,7 @@ impl RdiffApp {
     }
 
     fn modal_open(&self) -> bool {
-        self.modal.is_some() || self.open_modal.is_some()
+        self.modal.is_some() || self.open_modal.is_some() || self.picker.is_some()
     }
 
     fn cancel_pending_advance(&mut self) {
@@ -372,6 +395,22 @@ impl RdiffApp {
                 }
                 self.settings.save();
                 self.adopt_session(*session, window, cx);
+            }
+            PendingAction::SetInputEncoding { side, encoding } => {
+                if let Some(slot) = self.session.inputs.get_mut(side) {
+                    slot.set_encoding_override(encoding);
+                    let label = slot.source.encoding.label();
+                    let had_errors = slot.source.encoding_had_errors;
+                    self.recompute_alignment(cx);
+                    self.refresh_lines();
+                    self.toast = Some(if had_errors {
+                        format!("已按 {label} 重新解码（部分字节无法映射）")
+                    } else if encoding.is_some() {
+                        format!("已按 {label} 手动重新解码")
+                    } else {
+                        format!("已恢复自动检测：{label}")
+                    });
+                }
             }
         }
         cx.notify();
@@ -565,6 +604,7 @@ impl RdiffApp {
         self.edit_subscription = None;
         self.modal = None;
         self.open_modal = None;
+        self.picker = None;
         self.saved_ok.set(!self.session.merge_active());
         self.refresh_lines();
         self.sync_models(cx);
@@ -585,6 +625,7 @@ impl RdiffApp {
         self.selection_anchor = None;
         self.edit = None;
         self.edit_subscription = None;
+        self.picker = None;
         if let Err(err) = self.session.compute(&[]) {
             self.toast = Some(err);
             cx.notify();
@@ -1418,6 +1459,11 @@ impl RdiffApp {
 
     fn on_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_pending_advance();
+        if self.picker.is_some() {
+            self.picker = None;
+            cx.notify();
+            return;
+        }
         if self.edit.is_some() {
             self.cancel_edit(window, cx);
         } else if self.open_modal.is_some() {
@@ -1471,18 +1517,24 @@ impl RdiffApp {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
+        self.save_with(false, cx);
+    }
+
+    fn save_as(&mut self, cx: &mut Context<Self>) {
+        self.save_as_with(false, cx);
+    }
+
+    fn save_with(&mut self, close_after: bool, cx: &mut Context<Self>) {
         if !self.is_merge() {
             return;
         }
         match self.session.output.clone() {
-            Some(path) => {
-                self.write_output_to(&path, cx);
-            }
-            None => self.save_as(cx),
+            Some(path) => self.save_to(path, close_after, cx),
+            None => self.save_as_with(close_after, cx),
         }
     }
 
-    fn save_as(&mut self, cx: &mut Context<Self>) {
+    fn save_as_with(&mut self, close_after: bool, cx: &mut Context<Self>) {
         if !self.is_merge() {
             return;
         }
@@ -1497,8 +1549,20 @@ impl RdiffApp {
             dialog = dialog.set_directory(dir);
         }
         if let Some(path) = dialog.save_file() {
-            self.write_output_to(&path, cx);
+            self.save_to(path, close_after, cx);
         }
+    }
+
+    /// Save to `path`, first asking to confirm the line ending when the
+    /// automatic choice encounters conflicting input styles.
+    fn save_to(&mut self, path: PathBuf, close_after: bool, cx: &mut Context<Self>) {
+        if self.session.line_ending_prompt_needed() {
+            self.picker = None;
+            self.modal = Some(Modal::ConfirmLineEnding { path, close_after });
+            cx.notify();
+            return;
+        }
+        self.write_output_to(&path, cx);
     }
 
     fn should_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1534,6 +1598,388 @@ impl RdiffApp {
         self.settings.highlight_whitespace_delta = self.highlight_whitespace_delta;
         self.settings.save();
         cx.notify();
+    }
+
+    fn request_input_encoding(
+        &mut self,
+        side: usize,
+        encoding: Option<TextEncoding>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picker = None;
+        self.focus.focus(window, cx);
+        self.request(
+            PendingAction::SetInputEncoding { side, encoding },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn set_output_encoding(
+        &mut self,
+        choice: OutputEncodingChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picker = None;
+        self.focus.focus(window, cx);
+        self.session.output_encoding_choice = choice;
+        self.session.refresh_output_settings();
+        if self.session.merge_active() {
+            self.mark_unsaved();
+        }
+        cx.notify();
+    }
+
+    fn set_output_line_ending(
+        &mut self,
+        choice: LineEndingChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picker = None;
+        self.focus.focus(window, cx);
+        self.session.output_line_ending_choice = choice;
+        self.session.refresh_output_settings();
+        if self.session.merge_active() {
+            self.mark_unsaved();
+        }
+        cx.notify();
+    }
+
+    fn output_encoding_choice_button(
+        entity: Entity<RdiffApp>,
+        id: &str,
+        label: &str,
+        choice: OutputEncodingChoice,
+        selected: bool,
+    ) -> Button {
+        Button::new(id.to_owned())
+            .small()
+            .ghost()
+            .label(label.to_owned())
+            .toggled(selected)
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |app, cx| {
+                    app.set_output_encoding(choice, window, cx);
+                    cx.notify();
+                });
+            })
+    }
+
+    fn output_line_ending_choice_button(
+        entity: Entity<RdiffApp>,
+        id: &str,
+        label: &str,
+        choice: LineEndingChoice,
+        selected: bool,
+    ) -> Button {
+        Button::new(id.to_owned())
+            .small()
+            .ghost()
+            .label(label.to_owned())
+            .toggled(selected)
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |app, cx| {
+                    app.set_output_line_ending(choice, window, cx);
+                    cx.notify();
+                });
+            })
+    }
+
+    /// Dropdown to override the encoding of one input slot (auto detection,
+    /// explicit list, or a typed label). Re-decoding goes through the
+    /// confirmation guard when manual merge changes exist.
+    fn render_input_encoding_picker(&self, side: usize, cx: &mut Context<Self>) -> Popover {
+        let current = self
+            .session
+            .inputs
+            .get(side)
+            .map(|slot| (slot.source.encoding, slot.encoding_manual));
+        let is_open = self.picker == Some(Picker::InputEncoding(side));
+        let entity = cx.entity();
+        let open_entity = entity.clone();
+        let input_entity = self.encoding_input.clone();
+        let trigger_label = match current {
+            Some((encoding, manual)) => format!(
+                "{}·{} ▾",
+                encoding.label(),
+                if manual { "手动" } else { "自动" }
+            ),
+            None => "—".to_owned(),
+        };
+        Popover::new(format!("pane-encoding-picker-{side}"))
+            .open(is_open)
+            .on_open_change(move |&now_open, window, cx: &mut App| {
+                open_entity.update(cx, |app, cx| {
+                    if now_open {
+                        app.cancel_pending_advance();
+                        app.picker = Some(Picker::InputEncoding(side));
+                        app.toast = None;
+                        let input = app.encoding_input.clone();
+                        input.update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.notify();
+                    } else if app.picker == Some(Picker::InputEncoding(side)) {
+                        app.picker = None;
+                        app.focus.focus(window, cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .trigger(
+                Button::new(format!("pane-encoding-btn-{side}"))
+                    .small()
+                    .ghost()
+                    .label(trigger_label),
+            )
+            .content(move |_state, _window, cx| {
+                let mut menu = v_flex().w(px(230.)).gap_1().child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .child("输入编码（重新解码当前文件）"),
+                );
+                let manual = current.map(|(_, manual)| manual).unwrap_or(false);
+                let current_encoding = current.map(|(encoding, _)| encoding);
+                let auto_entity = entity.clone();
+                menu = menu.child(
+                    Button::new(format!("pane-encoding-auto-{side}"))
+                        .small()
+                        .ghost()
+                        .label("自动检测")
+                        .toggled(!manual)
+                        .on_click(move |_, window, cx| {
+                            auto_entity.update(cx, |app, cx| {
+                                app.request_input_encoding(side, None, window, cx);
+                                cx.notify();
+                            });
+                        }),
+                );
+                for &label in TextEncoding::CHOICES {
+                    let item_entity = entity.clone();
+                    let selected = manual
+                        && TextEncoding::from_label(label)
+                            .is_some_and(|ec| current_encoding == Some(ec));
+                    menu = menu.child(
+                        Button::new(encoding_label_id(&format!("pane-encoding-{side}-"), label))
+                            .small()
+                            .ghost()
+                            .label(label)
+                            .toggled(selected)
+                            .on_click(move |_, window, cx| {
+                                let Some(encoding) = TextEncoding::from_label(label) else {
+                                    return;
+                                };
+                                item_entity.update(cx, |app, cx| {
+                                    app.request_input_encoding(side, Some(encoding), window, cx);
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                let apply_entity = entity.clone();
+                let input_for_click = input_entity.clone();
+                menu = menu
+                    .child(div().border_t_1().border_color(cx.theme().border))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(Input::new(&input_entity).w(px(140.)))
+                            .child(
+                                Button::new(format!("pane-encoding-apply-{side}"))
+                                    .small()
+                                    .label("应用")
+                                    .on_click(move |_, window, cx| {
+                                        let raw = input_for_click.read(cx).value().to_string();
+                                        apply_entity.update(cx, |app, cx| {
+                                            let Some(encoding) = TextEncoding::from_label(&raw)
+                                            else {
+                                                app.toast =
+                                                    Some(format!("无法识别的编码标签：{raw}"));
+                                                cx.notify();
+                                                return;
+                                            };
+                                            app.request_input_encoding(
+                                                side,
+                                                Some(encoding),
+                                                window,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    );
+                menu
+            })
+    }
+
+    fn render_output_encoding_picker(&self, cx: &mut Context<Self>) -> Popover {
+        let is_open = self.picker == Some(Picker::OutputEncoding);
+        let choice = self.session.output_encoding_choice;
+        let input_count = self.session.inputs.len();
+        let entity = cx.entity();
+        let open_entity = entity.clone();
+        let input_entity = self.encoding_input.clone();
+        let trigger_label = format!("编码 {} ▾", self.session.output_settings.encoding.label());
+        Popover::new("output-encoding-picker")
+            .open(is_open)
+            .on_open_change(move |&now_open, window, cx: &mut App| {
+                open_entity.update(cx, |app, cx| {
+                    if now_open {
+                        app.cancel_pending_advance();
+                        app.picker = Some(Picker::OutputEncoding);
+                        app.toast = None;
+                        let input = app.encoding_input.clone();
+                        input.update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.notify();
+                    } else if app.picker == Some(Picker::OutputEncoding) {
+                        app.picker = None;
+                        app.focus.focus(window, cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .trigger(
+                Button::new("output-encoding-btn")
+                    .small()
+                    .ghost()
+                    .label(trigger_label),
+            )
+            .content(move |_state, _window, cx| {
+                let mut menu = v_flex()
+                    .w(px(240.))
+                    .gap_1()
+                    .child(div().text_xs().font_medium().child("输出编码"));
+                menu = menu.child(Self::output_encoding_choice_button(
+                    entity.clone(),
+                    "output-encoding-auto",
+                    "自动（沿用 A）",
+                    OutputEncodingChoice::Auto,
+                    choice == OutputEncodingChoice::Auto,
+                ));
+                for (idx, name) in [(0usize, "来自 A"), (1, "来自 B"), (2, "来自 C")] {
+                    if idx >= input_count {
+                        continue;
+                    }
+                    let id = format!("output-encoding-{}", ["a", "b", "c"][idx]);
+                    menu = menu.child(Self::output_encoding_choice_button(
+                        entity.clone(),
+                        &id,
+                        name,
+                        OutputEncodingChoice::Input(idx),
+                        choice == OutputEncodingChoice::Input(idx),
+                    ));
+                }
+                menu = menu.child(div().border_t_1().border_color(cx.theme().border));
+                for &label in TextEncoding::CHOICES {
+                    let Some(encoding) = TextEncoding::from_label(label) else {
+                        continue;
+                    };
+                    let target = OutputEncodingChoice::Encoding(encoding);
+                    menu = menu.child(Self::output_encoding_choice_button(
+                        entity.clone(),
+                        &encoding_label_id("output-encoding-", label),
+                        label,
+                        target,
+                        choice == target,
+                    ));
+                }
+                let apply_entity = entity.clone();
+                let input_for_click = input_entity.clone();
+                menu = menu
+                    .child(div().border_t_1().border_color(cx.theme().border))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(Input::new(&input_entity).w(px(140.)))
+                            .child(
+                                Button::new("output-encoding-apply")
+                                    .small()
+                                    .label("应用")
+                                    .on_click(move |_, window, cx| {
+                                        let raw = input_for_click.read(cx).value().to_string();
+                                        apply_entity.update(cx, |app, cx| {
+                                            let Some(encoding) = TextEncoding::from_label(&raw)
+                                            else {
+                                                app.toast =
+                                                    Some(format!("无法识别的编码标签：{raw}"));
+                                                cx.notify();
+                                                return;
+                                            };
+                                            app.set_output_encoding(
+                                                OutputEncodingChoice::Encoding(encoding),
+                                                window,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    );
+                menu
+            })
+    }
+
+    fn render_output_line_ending_picker(&self, cx: &mut Context<Self>) -> Popover {
+        let is_open = self.picker == Some(Picker::OutputLineEnding);
+        let choice = self.session.output_line_ending_choice;
+        let entity = cx.entity();
+        let open_entity = entity.clone();
+        let trigger_label = match choice {
+            LineEndingChoice::Auto => format!(
+                "行尾 自动({}) ▾",
+                self.session.output_settings.line_ending.label()
+            ),
+            explicit => format!("行尾 {} ▾", explicit.label()),
+        };
+        Popover::new("output-line-ending-picker")
+            .open(is_open)
+            .on_open_change(move |&now_open, window, cx: &mut App| {
+                open_entity.update(cx, |app, cx| {
+                    if now_open {
+                        app.cancel_pending_advance();
+                        app.picker = Some(Picker::OutputLineEnding);
+                        app.toast = None;
+                        cx.notify();
+                    } else if app.picker == Some(Picker::OutputLineEnding) {
+                        app.picker = None;
+                        app.focus.focus(window, cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .trigger(
+                Button::new("output-line-ending-btn")
+                    .small()
+                    .ghost()
+                    .label(trigger_label),
+            )
+            .content(move |_state, _window, _cx| {
+                let mut menu = v_flex()
+                    .w(px(180.))
+                    .gap_1()
+                    .child(div().text_xs().font_medium().child("输出行尾"));
+                for (label, id, target) in [
+                    ("自动（按输入）", "output-le-auto", LineEndingChoice::Auto),
+                    ("LF", "output-le-lf", LineEndingChoice::Lf),
+                    ("CRLF", "output-le-crlf", LineEndingChoice::CrLf),
+                    ("CR", "output-le-cr", LineEndingChoice::Cr),
+                ] {
+                    menu = menu.child(Self::output_line_ending_choice_button(
+                        entity.clone(),
+                        id,
+                        label,
+                        target,
+                        choice == target,
+                    ));
+                }
+                menu
+            })
     }
 
     fn toggle_auto_advance(&mut self, cx: &mut Context<Self>) {
@@ -1877,14 +2323,14 @@ impl RdiffApp {
         let (name, meta) = if present {
             let slot = &self.session.inputs[side];
             let name = labels.get(side).cloned().unwrap_or_default();
-            let meta = format!(
-                "{} · {}",
-                slot.source.encoding.label(),
-                slot.source.line_ending.label()
-            );
-            (name, meta)
+            (name, slot.source.line_ending.label().to_owned())
         } else {
             ("等待输入…".to_owned(), "—".to_owned())
+        };
+        let encoding_picker = if present {
+            Some(self.render_input_encoding_picker(side, cx))
+        } else {
+            None
         };
 
         h_flex()
@@ -1913,6 +2359,7 @@ impl RdiffApp {
                     .text_color(cx.theme().foreground)
                     .child(name),
             )
+            .when_some(encoding_picker, |this, picker| this.child(picker))
             .child(
                 div()
                     .text_xs()
@@ -2091,6 +2538,17 @@ impl RdiffApp {
             .current_output_row
             .and_then(|row_idx| model.rows.get(row_idx))
             .is_some_and(|row| row.line.is_some());
+        let encoding_picker = self.render_output_encoding_picker(cx);
+        let line_ending_picker = self.render_output_line_ending_picker(cx);
+        let line_ending_chip = if self.session.output_settings.line_ending_conflict {
+            Some(format!(
+                "输入行尾不一致：{}；当前按 {} 保存",
+                self.session.line_ending_conflict_detail(),
+                self.session.output_settings.line_ending.label()
+            ))
+        } else {
+            None
+        };
         let header = h_flex()
             .h_8()
             .flex_none()
@@ -2110,6 +2568,19 @@ impl RdiffApp {
                     .text_color(cx.theme().muted_foreground)
                     .child(path_label),
             )
+            .when_some(line_ending_chip, |this, chip| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(300.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(cx.theme().warning)
+                        .child(chip),
+                )
+            })
+            .child(encoding_picker)
+            .child(line_ending_picker)
             .child(
                 div()
                     .text_xs()
@@ -2461,9 +2932,8 @@ impl RdiffApp {
                             .primary()
                             .label("保存并退出")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.save(cx);
-                                if this.saved_ok.get() {
-                                    this.modal = None;
+                                this.save_with(true, cx);
+                                if this.modal.is_none() && this.saved_ok.get() {
                                     window.remove_window();
                                 }
                                 cx.notify();
@@ -2864,12 +3334,75 @@ impl RdiffApp {
             .into_any_element()
     }
 
+    fn render_line_ending_confirm(&mut self, path: PathBuf, cx: &mut Context<Self>) -> AnyElement {
+        let ending = self.session.output_settings.line_ending.label();
+        let detail = self.session.line_ending_conflict_detail();
+        v_flex()
+            .w(px(460.))
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(div().text_sm().font_medium().child("输入行尾不一致"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "输入行尾：{detail}。当前按 {ending} 保存到 {}。",
+                        path.display()
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("如需其他行尾，请取消后在输出栏选择行尾再保存。"),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("le-save-cancel-btn")
+                            .small()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.modal = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("le-save-confirm-btn")
+                            .small()
+                            .primary()
+                            .label(format!("按 {ending} 保存"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let Some(Modal::ConfirmLineEnding { path, close_after }) =
+                                    this.modal.take()
+                                else {
+                                    return;
+                                };
+                                this.write_output_to(&path, cx);
+                                if close_after && this.saved_ok.get() {
+                                    window.remove_window();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_modal(&mut self, modal: Modal, cx: &mut Context<Self>) -> AnyElement {
         let panel = match modal {
             Modal::Options => self.render_options_modal(cx),
             Modal::GlobalMenu => self.render_global_menu(cx),
             Modal::CloseConfirm => self.render_close_confirm(cx),
             Modal::ConfirmModified(_) => self.render_confirm_modified(cx),
+            Modal::ConfirmLineEnding { path, .. } => self.render_line_ending_confirm(path, cx),
         };
         modal_overlay(cx).child(panel).into_any_element()
     }
@@ -3036,6 +3569,7 @@ mod tests {
     use gpui_kit::base::Root;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{ClipboardItem, TestAppContext, WindowHandle, size};
+    use rdiff_core::LineEnding;
 
     fn open_app(
         cx: &mut TestAppContext,
@@ -3073,6 +3607,7 @@ mod tests {
                 InputSlot {
                     source,
                     origin: crate::session::InputOrigin::File(PathBuf::from(name)),
+                    encoding_manual: false,
                 }
             })
             .collect();
@@ -3464,5 +3999,161 @@ mod tests {
                 "user navigation cancels pending jump"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn input_encoding_picker_redecodes_manually_and_restores_auto(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rdiff-ui-enc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_path = dir.join("a.txt");
+        let b_path = dir.join("b.txt");
+        std::fs::write(&a_path, "café\n").unwrap();
+        std::fs::write(&b_path, "café\n").unwrap();
+        let mut session = Session {
+            inputs: vec![
+                InputSlot::from_file(&a_path).unwrap(),
+                InputSlot::from_file(&b_path).unwrap(),
+            ],
+            ..Session::empty()
+        };
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("pane-encoding-btn-0", cx);
+            window.click("pane-encoding-0-windows-1252", cx);
+            app.read_with(cx, |app, _| {
+                let slot = &app.session.inputs[0];
+                assert!(slot.encoding_manual);
+                assert_eq!(slot.source.encoding.label(), "windows-1252");
+                assert_ne!(slot.source.lines[0], "café");
+                assert_eq!(slot.source.lines[0], "cafÃ©");
+                assert!(app.picker.is_none());
+                assert_eq!(app.lines[0][0], "cafÃ©");
+            });
+            window.click("pane-encoding-btn-0", cx);
+            window.click("pane-encoding-auto-0", cx);
+            app.read_with(cx, |app, _| {
+                let slot = &app.session.inputs[0];
+                assert!(!slot.encoding_manual);
+                assert_eq!(slot.source.encoding.label(), "UTF-8");
+                assert_eq!(slot.source.lines[0], "café");
+            });
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn output_encoding_line_ending_pickers_and_save_flow(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rdiff-ui-outopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("out.txt");
+        let mut session = file_session(&[
+            ("base.txt", "x\ny\n"),
+            ("local.txt", "x\r\nY\r\n"),
+            ("remote.txt", "x\ny\n"),
+        ]);
+        session.merge = true;
+        session.output = Some(out_path.clone());
+        session.compute(&[]).unwrap();
+        assert_eq!(session.doc.as_ref().unwrap().unsolved_conflicts(), 0);
+        assert!(session.output_settings.line_ending_conflict);
+        let (handle, app, saved_ok) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("output-encoding-btn", cx);
+            window.click("output-encoding-utf-16-le", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.session.output_settings.encoding, TextEncoding::Utf16Le);
+                assert!(!app.session.output_settings.bom);
+                assert!(app.picker.is_none());
+            });
+            window.click("output-line-ending-btn", cx);
+            window.click("output-le-crlf", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.session.output_settings.line_ending, LineEnding::CrLf);
+                assert!(!app.session.line_ending_prompt_needed());
+            });
+            // Explicit line ending: save writes without prompting.
+            window.press("ctrl-s", cx);
+            assert!(saved_ok.get());
+            assert!(window.try_find("le-save-confirm-btn").is_none());
+        })
+        .unwrap();
+        let expected: Vec<u8> = "x\r\nY\r\n"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        assert_eq!(std::fs::read(&out_path).unwrap(), expected);
+
+        // Back to automatic choices: saving prompts because inputs disagree.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("output-line-ending-btn", cx);
+            window.click("output-le-auto", cx);
+            window.click("output-encoding-btn", cx);
+            window.click("output-encoding-auto", cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.session.line_ending_prompt_needed());
+                assert_eq!(app.session.output_settings.encoding, TextEncoding::Utf8);
+                assert_eq!(app.session.output_settings.line_ending, LineEnding::Lf);
+            });
+            window.press("ctrl-s", cx);
+            assert!(window.try_find("le-save-confirm-btn").is_some());
+            // File untouched while the prompt is pending.
+            assert_eq!(
+                std::fs::read(&out_path).unwrap(),
+                "x\r\nY\r\n"
+                    .encode_utf16()
+                    .flat_map(|unit| unit.to_le_bytes())
+                    .collect::<Vec<_>>()
+            );
+            window.click("le-save-cancel-btn", cx);
+            app.read_with(cx, |app, _| assert!(app.modal.is_none()));
+            assert!(!saved_ok.get());
+            window.press("ctrl-s", cx);
+            window.click("le-save-confirm-btn", cx);
+            app.read_with(cx, |app, _| assert!(app.modal.is_none()));
+            assert!(saved_ok.get());
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&out_path).unwrap(), b"x\nY\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn input_encoding_change_after_manual_choice_requires_confirmation(cx: &mut TestAppContext) {
+        let mut session = file_session(&[
+            ("base.txt", "base\n"),
+            ("local.txt", "local\n"),
+            ("remote.txt", "remote\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("choose-C-btn", cx);
+            window.click("pane-encoding-btn-0", cx);
+            window.click("pane-encoding-0-windows-1252", cx);
+            assert!(window.try_find("confirm-continue-btn").is_some());
+            window.click("confirm-cancel-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.session.inputs[0].encoding_manual);
+                assert!(app.session.doc.as_ref().unwrap().has_manual_changes());
+            });
+            window.click("pane-encoding-btn-0", cx);
+            window.click("pane-encoding-0-windows-1252", cx);
+            window.click("confirm-continue-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.session.inputs[0].encoding_manual);
+                let doc = app.session.doc.as_ref().unwrap();
+                assert_eq!(doc.unsolved_conflicts(), 1);
+                assert!(!doc.has_manual_changes());
+            });
+        })
+        .unwrap();
     }
 }

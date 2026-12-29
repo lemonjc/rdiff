@@ -48,6 +48,24 @@ pub enum TextEncoding {
 }
 
 impl TextEncoding {
+    /// Explicit encodings offered by the UI pickers. Every label round-trips
+    /// through [`TextEncoding::from_label`].
+    pub const CHOICES: &'static [&'static str] = &[
+        "UTF-8",
+        "UTF-16 LE",
+        "UTF-16 BE",
+        "GBK",
+        "GB18030",
+        "Big5",
+        "Shift_JIS",
+        "EUC-JP",
+        "EUC-KR",
+        "windows-1252",
+        "windows-1251",
+        "ISO-8859-2",
+        "KOI8-R",
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             TextEncoding::Utf8 => "UTF-8",
@@ -129,6 +147,47 @@ impl SourceText {
     /// Build a source from Rust text (normalizes CRLF/CR; UTF-8 without BOM).
     pub fn from_text(text: &str) -> Self {
         Self::from_bytes(None, text.as_bytes().to_vec())
+    }
+
+    /// Re-decode the retained raw bytes with an explicit encoding override,
+    /// keeping `path` and `raw` untouched. A BOM matching `encoding` is
+    /// stripped and recorded in `bom`; `encoding_had_errors` reports bytes
+    /// that could not be mapped.
+    pub fn reload_with_encoding(&mut self, encoding: TextEncoding) {
+        let (data, bom) = match encoding {
+            TextEncoding::Utf8 if self.raw.starts_with(&[0xEF, 0xBB, 0xBF]) => {
+                (&self.raw[3..], true)
+            }
+            TextEncoding::Utf16Le if self.raw.starts_with(&[0xFF, 0xFE]) => (&self.raw[2..], true),
+            TextEncoding::Utf16Be if self.raw.starts_with(&[0xFE, 0xFF]) => (&self.raw[2..], true),
+            _ => (self.raw.as_slice(), false),
+        };
+        let (decoded, had_errors) = encoding.to_encoding().decode_without_bom_handling(data);
+        let decoded = decoded.into_owned();
+        self.apply_decoded(&decoded, encoding, bom, had_errors);
+    }
+
+    fn apply_decoded(
+        &mut self,
+        decoded: &str,
+        encoding: TextEncoding,
+        bom: bool,
+        had_errors: bool,
+    ) {
+        let (normalized, line_ending, final_newline) = normalize_newlines(decoded);
+        let is_binary = normalized.contains('\0');
+        self.lines = if is_binary {
+            Vec::new()
+        } else {
+            split_lines(&normalized, final_newline)
+        };
+        self.text = if is_binary { String::new() } else { normalized };
+        self.encoding = encoding;
+        self.bom = bom;
+        self.encoding_had_errors = had_errors;
+        self.line_ending = line_ending;
+        self.final_newline = final_newline;
+        self.is_binary = is_binary;
     }
 
     pub fn display_name(&self) -> String {
@@ -471,28 +530,37 @@ pub struct OutputSettings {
     pub bom: bool,
     pub line_ending: LineEnding,
     pub final_newline: bool,
+    /// True when the inputs disagree on line endings: any input is `Mixed`,
+    /// or two or more distinct non-`None` styles are present.
+    pub line_ending_conflict: bool,
 }
 
-/// Default output settings derived from the inputs (A primary, then B/C).
+/// Default output settings derived from the inputs: encoding/BOM from A;
+/// line ending is A's dominant style, falling back to B/C when A has no
+/// terminators (never `Mixed`; mixed inputs resolve to `LF`).
 pub fn default_output_settings(
     a: &SourceText,
     b: &SourceText,
     c: Option<&SourceText>,
 ) -> OutputSettings {
-    let mut line_ending = a.line_ending;
-    if line_ending == LineEnding::None {
-        line_ending = if b.line_ending != LineEnding::None {
-            b.line_ending
-        } else if let Some(c) = c {
-            if c.line_ending != LineEnding::None {
-                c.line_ending
-            } else {
-                LineEnding::Lf
-            }
-        } else {
-            LineEnding::Lf
-        };
+    let mut first_style: Option<LineEnding> = None;
+    let mut conflict = false;
+    for source in [Some(a), Some(b), c].into_iter().flatten() {
+        match source.line_ending {
+            LineEnding::None => {}
+            LineEnding::Mixed => conflict = true,
+            style => match first_style {
+                None => first_style = Some(style),
+                Some(prev) if prev != style => conflict = true,
+                _ => {}
+            },
+        }
     }
+    let line_ending = match first_style {
+        Some(LineEnding::CrLf) => LineEnding::CrLf,
+        Some(LineEnding::Cr) => LineEnding::Cr,
+        _ => LineEnding::Lf,
+    };
     let final_newline = if !a.lines.is_empty() {
         a.final_newline
     } else if !b.lines.is_empty() {
@@ -507,6 +575,7 @@ pub fn default_output_settings(
         bom: a.bom,
         line_ending,
         final_newline,
+        line_ending_conflict: conflict,
     }
 }
 
@@ -616,6 +685,115 @@ mod tests {
         };
         assert!(lines_equal("v1.2", "v1.3", &opts_num));
         assert!(!lines_equal("v1.2", "v1.3", &opts));
+    }
+
+    #[test]
+    fn encoding_choices_round_trip() {
+        for label in TextEncoding::CHOICES {
+            let enc =
+                TextEncoding::from_label(label).unwrap_or_else(|| panic!("bad label {label}"));
+            assert!(
+                enc.label().eq_ignore_ascii_case(label),
+                "label mismatch for {label}: {}",
+                enc.label()
+            );
+            assert_eq!(
+                TextEncoding::from_label(enc.label()),
+                Some(enc),
+                "canonical label must round-trip for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_encoding_override_redecodes_raw_bytes_and_restores() {
+        // UTF-8 bytes for "café\n"
+        let mut src = SourceText::from_bytes(None, "café\n".as_bytes().to_vec());
+        assert_eq!(src.encoding, TextEncoding::Utf8);
+        assert_eq!(src.lines, vec!["café"]);
+        src.reload_with_encoding(TextEncoding::from_label("windows-1252").unwrap());
+        assert_eq!(src.encoding.label(), "windows-1252");
+        assert_ne!(src.lines, vec!["café"]);
+        assert!(src.lines[0].starts_with("caf"));
+        // Raw bytes are kept for further overrides.
+        assert_eq!(src.raw, "café\n".as_bytes());
+        src.reload_with_encoding(TextEncoding::Utf8);
+        assert_eq!(src.lines, vec!["café"]);
+        assert!(!src.encoding_had_errors);
+    }
+
+    #[test]
+    fn gbk_bytes_decode_by_explicit_label_and_bom_is_detected() {
+        let (bytes, _, _) = encoding_rs::GBK.encode("中文\n测试\n");
+        let mut src = SourceText::from_bytes(None, vec![0xEF, 0xBB, 0xBF]);
+        src.raw = bytes.into_owned();
+        src.reload_with_encoding(TextEncoding::from_label("gbk").unwrap());
+        assert_eq!(src.lines, vec!["中文", "测试"]);
+        assert!(!src.bom);
+        assert!(!src.encoding_had_errors);
+
+        // UTF-16LE bytes with BOM re-decoded explicitly keeps bom=true.
+        let mut raw = vec![0xFF, 0xFE];
+        for unit in "a\r\nb".encode_utf16() {
+            raw.extend_from_slice(&unit.to_le_bytes());
+        }
+        let mut src = SourceText::from_bytes(None, Vec::new());
+        src.raw = raw;
+        src.reload_with_encoding(TextEncoding::Utf16Le);
+        assert_eq!(src.lines, vec!["a", "b"]);
+        assert!(src.bom);
+        assert_eq!(src.line_ending, LineEnding::CrLf);
+    }
+
+    #[test]
+    fn encode_text_bom_is_controllable() {
+        assert_eq!(encode_text("a", TextEncoding::Utf8, true), b"\xEF\xBB\xBFa");
+        assert_eq!(encode_text("a", TextEncoding::Utf8, false), b"a");
+        assert_eq!(
+            encode_text("a", TextEncoding::Utf16Le, true),
+            vec![0xFF, 0xFE, b'a', 0]
+        );
+        assert_eq!(
+            encode_text("a", TextEncoding::Utf16Le, false),
+            vec![b'a', 0]
+        );
+        assert_eq!(
+            encode_text("a", TextEncoding::Utf16Be, true),
+            vec![0xFE, 0xFF, 0, b'a']
+        );
+    }
+
+    #[test]
+    fn default_output_settings_detects_line_ending_conflicts() {
+        let lf = SourceText::from_text("a\nb\n");
+        let crlf = SourceText::from_text("a\r\nb\r\n");
+        let cr = SourceText::from_text("a\rb\r");
+        let mixed = SourceText::from_text("a\nb\r\n");
+        let none = SourceText::from_text("single");
+
+        let plain = default_output_settings(&lf, &lf, None);
+        assert_eq!(plain.line_ending, LineEnding::Lf);
+        assert!(!plain.line_ending_conflict);
+
+        let conflict = default_output_settings(&lf, &crlf, None);
+        assert_eq!(conflict.line_ending, LineEnding::Lf, "A's dominant style");
+        assert!(conflict.line_ending_conflict);
+
+        let base_none = default_output_settings(&none, &crlf, Some(&lf));
+        assert_eq!(base_none.line_ending, LineEnding::CrLf, "falls back to B");
+        assert!(base_none.line_ending_conflict);
+
+        let mixed_a = default_output_settings(&mixed, &mixed, None);
+        assert_eq!(mixed_a.line_ending, LineEnding::Lf, "Mixed resolves to LF");
+        assert!(mixed_a.line_ending_conflict);
+
+        let all_none = default_output_settings(&none, &none, None);
+        assert_eq!(all_none.line_ending, LineEnding::Lf);
+        assert!(!all_none.line_ending_conflict);
+
+        let cr_base = default_output_settings(&cr, &lf, None);
+        assert_eq!(cr_base.line_ending, LineEnding::Cr);
+        assert!(cr_base.line_ending_conflict);
     }
 
     #[test]

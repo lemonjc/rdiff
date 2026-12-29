@@ -35,3 +35,17 @@
   - core 测试覆盖：忽略大小写/数字/注释（字符串内 `//`、字符字面量、跨行块注释、代码+行尾注释）；仅注释/空白差异判为空白冲突；合并默认空白来源（3 文件默认 C、2 文件默认 A、`--qall` 保留冲突）；`has_manual_changes` 状态（选择/编辑/重置/自动等价选择/无差异转换）；`ignore_case` 影响对齐键。
   - 无头 GPUI 测试覆盖：选项弹层切换忽略大小写后重算并持久化 `ignore_case`；显示选项切换保持弹层打开并写 `highlight_whitespace_delta`；手动采用 C 后全局选择弹确认、取消保留输出、继续按全局重算；auto-advance 延迟 300ms 需推进时钟后跳到下一未解决冲突，`F8` 导航取消待跳转。`window.render_frame` 覆盖摘要列/选项弹层/确认弹层绘制路径。
   - 环境限制：18:25 工作站仍锁定（`LogonUI.exe` 运行），S2 真实窗口截图/实时延迟观感未重拍；由无头渲染帧与时钟推进测试替代。
+
+### S3 完成（G3 编码与行尾控制）
+
+- 实现：
+  - `rdiff-core/src/text.rs`：`TextEncoding::CHOICES` 列表（UTF-8/UTF-16 LE/BE、GBK/GB18030/Big5/Shift_JIS/EUC-JP/EUC-KR、windows-1252/1251、ISO-8859-2、KOI8-R，均可经 `from_label` 往返）；`SourceText::reload_with_encoding` 保留 `raw` 按显式编码重解码（识别匹配 BOM、记录 `encoding_had_errors`）；`encode_text` BOM 开关测试；`OutputSettings.line_ending_conflict` 检测（任一 Mixed 或多种非 None 行尾）；`default_output_settings` 输出具体行尾（A 主导，A 无行尾回退 B/C，Mixed 归一到 LF）。
+  - `rdiff/src/session.rs`：`InputSlot.encoding_manual` + `set_encoding_override(Option<TextEncoding>)`（None 恢复自动检测）、`reload()` 保留手动编码覆盖；`OutputEncodingChoice { Auto, Input(usize), Encoding }`、`LineEndingChoice { Auto, Lf, CrLf, Cr }`；`Session::refresh_output_settings` 叠加用户选择，`line_ending_prompt_needed`、`line_ending_conflict_detail`。
+  - `rdiff/src/ui/app.rs`：输入窗格头编码下拉（Popover：自动检测 + 编码列表 + 标签输入；显示「自动/手动」；重解码走 `PendingAction::SetInputEncoding` 确认保护并刷新缓存行）；输出栏编码下拉（自动沿用 A / 来自 A/B/C / 指定编码 + 标签输入）与行尾下拉（自动/LF/CRLF/CR），立即更新状态栏与保存字节并标记未保存；行尾冲突警告 chip；保存前 `ConfirmLineEnding` 弹层（取消保留文件、确认按默认行尾写出；关闭窗口触发的保存携带 `close_after`）；Popover 关闭/选择后恢复根焦点，保证快捷键继续工作；Esc 关闭下拉。
+  - `rdiff/src/engine.rs`：`--auto` 无头遇到行尾冲突直接按默认行尾写出（无弹窗）；输出选择（UTF-16LE 无 BOM + CRLF、来自 B 复制编码与 BOM）写盘字节断言。
+- 验证：
+  - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿：55 rdiff（含 4 项无头 GPUI 测试）+ 6 CLI + 58 core。
+  - core 测试：编码列表往返、显式编码重解码/恢复自动/GBK 与 UTF-16 显式解码、BOM 开关输出字节、默认输出设置与行尾冲突矩阵（冲突/A 主导/Mixed 归一/全无行尾/CR）。
+  - session/engine 测试：输入覆盖开关手动标记并恢复；重载保持手动编码；输出选择叠加（来自 B / 指定编码 / 显式行尾 / 自动还原）；`--auto` 混合行尾直接写出 A 默认 LF；显式 UTF-16LE+CRLF 与来自 B 的 BOM 字节断言。
+  - 无头 GPUI 测试：输入编码下拉切换 windows-1252 重解码（缓存行同步更新）并恢复自动检测；手动合并选择后改输入编码弹确认（取消保留、继续重解码并重置自动合并）；输出编码/行尾下拉生效并影响保存字节；自动行尾+冲突触发保存确认（取消不写文件、确认按 LF 写出 UTF-8），显式行尾保存不提示。
+  - 环境限制：18:34 工作站仍锁定（`LogonUI.exe` 运行），S3 真实窗口截图未重拍；由无头 Popover 点击/渲染帧与字节断言替代。

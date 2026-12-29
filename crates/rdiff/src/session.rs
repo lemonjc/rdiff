@@ -22,6 +22,8 @@ pub enum InputOrigin {
 pub struct InputSlot {
     pub source: SourceText,
     pub origin: InputOrigin,
+    /// True when the encoding was chosen manually instead of auto-detected.
+    pub encoding_manual: bool,
 }
 
 impl InputSlot {
@@ -31,6 +33,7 @@ impl InputSlot {
         Ok(Self {
             source,
             origin: InputOrigin::File(path.to_path_buf()),
+            encoding_manual: false,
         })
     }
 
@@ -39,6 +42,7 @@ impl InputSlot {
         Self {
             source,
             origin: InputOrigin::Memory { name: name.into() },
+            encoding_manual: false,
         }
     }
 
@@ -64,17 +68,76 @@ impl InputSlot {
     }
 
     /// Reload from disk. Returns `Ok(true)` when reloaded, `Ok(false)` when
-    /// the slot is an in-memory buffer (left untouched).
+    /// the slot is an in-memory buffer (left untouched). A manual encoding
+    /// override is preserved by re-decoding the fresh bytes with it.
     pub fn reload(&mut self) -> Result<bool, String> {
         match &self.origin {
             InputOrigin::File(path) => {
                 let path = path.clone();
-                let source = SourceText::load(&path)
+                let bytes = std::fs::read(&path)
                     .map_err(|err| format!("无法读取 {}: {err}", path.display()))?;
+                let mut source = SourceText::from_bytes(Some(path), bytes);
+                if self.encoding_manual {
+                    source.reload_with_encoding(self.source.encoding);
+                }
                 self.source = source;
                 Ok(true)
             }
             InputOrigin::Memory { .. } => Ok(false),
+        }
+    }
+
+    /// Apply an encoding override to this slot. `None` restores auto-detection
+    /// from the retained raw bytes; `Some` re-decodes with that encoding and
+    /// marks the slot as manual.
+    pub fn set_encoding_override(&mut self, encoding: Option<TextEncoding>) {
+        match encoding {
+            Some(encoding) => {
+                self.source.reload_with_encoding(encoding);
+                self.encoding_manual = true;
+            }
+            None => {
+                self.source =
+                    SourceText::from_bytes(self.source.path.clone(), self.source.raw.clone());
+                self.encoding_manual = false;
+            }
+        }
+    }
+}
+
+/// Chosen output encoding override (default: auto = follow A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputEncodingChoice {
+    Auto,
+    Input(usize),
+    Encoding(TextEncoding),
+}
+
+/// Chosen output line-ending override (default: auto).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineEndingChoice {
+    Auto,
+    Lf,
+    CrLf,
+    Cr,
+}
+
+impl LineEndingChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            LineEndingChoice::Auto => "自动",
+            LineEndingChoice::Lf => "LF",
+            LineEndingChoice::CrLf => "CRLF",
+            LineEndingChoice::Cr => "CR",
+        }
+    }
+
+    pub fn resolve(self, default: LineEnding) -> LineEnding {
+        match self {
+            LineEndingChoice::Auto => default,
+            LineEndingChoice::Lf => LineEnding::Lf,
+            LineEndingChoice::CrLf => LineEnding::CrLf,
+            LineEndingChoice::Cr => LineEnding::Cr,
         }
     }
 }
@@ -91,6 +154,8 @@ pub struct Session {
     pub rows: Vec<AlignRow>,
     pub doc: Option<MergeDoc>,
     pub output_settings: OutputSettings,
+    pub output_encoding_choice: OutputEncodingChoice,
+    pub output_line_ending_choice: LineEndingChoice,
     pub is_binary: bool,
     pub binary_copy_source: Option<usize>,
 }
@@ -108,6 +173,7 @@ impl Session {
             bom: false,
             line_ending: LineEnding::Lf,
             final_newline: true,
+            line_ending_conflict: false,
         }
     }
 
@@ -121,6 +187,8 @@ impl Session {
             rows: Vec::new(),
             doc: None,
             output_settings: Self::empty_output_settings(),
+            output_encoding_choice: OutputEncodingChoice::Auto,
+            output_line_ending_choice: LineEndingChoice::Auto,
             is_binary: false,
             binary_copy_source: None,
         }
@@ -141,11 +209,8 @@ impl Session {
             self.output_settings = Self::empty_output_settings();
             return Ok(());
         }
+        self.refresh_output_settings();
         if self.is_binary || self.inputs.len() < 2 {
-            let first = &self.inputs[0].source;
-            let second = self.inputs.get(1).map(|slot| &slot.source).unwrap_or(first);
-            self.output_settings =
-                default_output_settings(first, second, self.inputs.get(2).map(|s| &s.source));
             return Ok(());
         }
 
@@ -153,11 +218,6 @@ impl Session {
         let b = self.inputs[1].source.lines.clone();
         let c = self.inputs.get(2).map(|slot| slot.source.lines.clone());
         let rows = align_rows(&a, &b, c.as_deref(), &self.options, anchors)?;
-        self.output_settings = default_output_settings(
-            &self.inputs[0].source,
-            &self.inputs[1].source,
-            self.inputs.get(2).map(|slot| &slot.source),
-        );
         if self.merge {
             let doc = MergeDoc::new(a, b, c, rows);
             self.rows = doc.rows.clone();
@@ -166,6 +226,57 @@ impl Session {
             self.rows = rows;
         }
         Ok(())
+    }
+
+    /// Recompute `output_settings` from the inputs, then layer the user's
+    /// explicit encoding / line-ending choices on top.
+    pub fn refresh_output_settings(&mut self) {
+        let Some(first) = self.inputs.first() else {
+            self.output_settings = Self::empty_output_settings();
+            return;
+        };
+        let second = self
+            .inputs
+            .get(1)
+            .map(|s| &s.source)
+            .unwrap_or(&first.source);
+        let third = self.inputs.get(2).map(|s| &s.source);
+        let mut settings = default_output_settings(&first.source, second, third);
+        match self.output_encoding_choice {
+            OutputEncodingChoice::Auto => {}
+            OutputEncodingChoice::Input(idx) => {
+                if let Some(slot) = self.inputs.get(idx) {
+                    settings.encoding = slot.source.encoding;
+                    settings.bom = slot.source.bom;
+                }
+            }
+            OutputEncodingChoice::Encoding(encoding) => {
+                settings.encoding = encoding;
+                settings.bom = false;
+            }
+        }
+        settings.line_ending = self.output_line_ending_choice.resolve(settings.line_ending);
+        self.output_settings = settings;
+    }
+
+    /// True when saving should ask the user to confirm the line ending:
+    /// automatic line ending plus conflicting input styles.
+    pub fn line_ending_prompt_needed(&self) -> bool {
+        self.output_line_ending_choice == LineEndingChoice::Auto
+            && self.output_settings.line_ending_conflict
+    }
+
+    /// Human-readable input line-ending styles like `A=LF B=CRLF`.
+    pub fn line_ending_conflict_detail(&self) -> String {
+        let names = ["A", "B", "C"];
+        self.inputs
+            .iter()
+            .take(3)
+            .enumerate()
+            .filter(|(_, slot)| slot.source.line_ending != LineEnding::None)
+            .map(|(idx, slot)| format!("{}={}", names[idx], slot.source.line_ending.label()))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     pub fn three_way(&self) -> bool {
@@ -324,6 +435,7 @@ mod tests {
         InputSlot {
             source,
             origin: InputOrigin::File(PathBuf::from(path)),
+            encoding_manual: false,
         }
     }
 
@@ -427,10 +539,12 @@ mod tests {
                 InputSlot {
                     origin: InputOrigin::File(PathBuf::from("a.bin")),
                     source: a,
+                    encoding_manual: false,
                 },
                 InputSlot {
                     origin: InputOrigin::File(PathBuf::from("b.bin")),
                     source: b,
+                    encoding_manual: false,
                 },
             ],
             merge: true,
@@ -440,5 +554,94 @@ mod tests {
         assert!(session.is_binary);
         assert_eq!(session.binary_copy_source, Some(0));
         assert!(session.doc.is_none());
+    }
+
+    #[test]
+    fn output_choices_layer_over_defaults() {
+        let a = InputSlot::from_memory("a\n", "a");
+        let mut b_src = SourceText::from_text("b\r\n");
+        b_src.reload_with_encoding(TextEncoding::from_label("GBK").unwrap());
+        let b = InputSlot {
+            source: b_src,
+            origin: InputOrigin::Memory {
+                name: "b".to_owned(),
+            },
+            encoding_manual: true,
+        };
+        let c = InputSlot::from_memory("a\n", "c");
+        let mut session = Session {
+            inputs: vec![a, b, c],
+            merge: false,
+            ..Session::empty()
+        };
+        session.compute(&[]).unwrap();
+        assert!(session.output_settings.line_ending_conflict);
+        assert_eq!(session.output_settings.line_ending, LineEnding::Lf);
+        assert_eq!(session.output_settings.encoding, TextEncoding::Utf8);
+        assert!(!session.output_settings.bom);
+
+        session.output_encoding_choice = OutputEncodingChoice::Input(1);
+        session.refresh_output_settings();
+        assert_eq!(session.output_settings.encoding.label(), "GBK");
+        assert!(!session.output_settings.bom);
+
+        session.output_encoding_choice = OutputEncodingChoice::Encoding(TextEncoding::Utf16Le);
+        session.refresh_output_settings();
+        assert_eq!(session.output_settings.encoding, TextEncoding::Utf16Le);
+        assert!(!session.output_settings.bom);
+        assert!(session.output_settings.line_ending_conflict);
+
+        session.output_line_ending_choice = LineEndingChoice::CrLf;
+        session.refresh_output_settings();
+        assert_eq!(session.output_settings.line_ending, LineEnding::CrLf);
+        assert!(!session.line_ending_prompt_needed());
+
+        session.output_encoding_choice = OutputEncodingChoice::Auto;
+        session.output_line_ending_choice = LineEndingChoice::Auto;
+        session.refresh_output_settings();
+        assert_eq!(session.output_settings.encoding, TextEncoding::Utf8);
+        assert_eq!(session.output_settings.line_ending, LineEnding::Lf);
+        assert!(session.line_ending_prompt_needed());
+        assert_eq!(session.line_ending_conflict_detail(), "A=LF B=CRLF C=LF");
+    }
+
+    #[test]
+    fn input_slot_encoding_override_toggles_manual_and_restores() {
+        let mut slot = InputSlot::from_memory("café\n", "m");
+        assert!(!slot.encoding_manual);
+        slot.set_encoding_override(Some(TextEncoding::from_label("windows-1252").unwrap()));
+        assert!(slot.encoding_manual);
+        assert_eq!(slot.source.encoding.label(), "windows-1252");
+        assert_ne!(slot.source.lines[0], "café");
+        assert_eq!(slot.source.raw, "café\n".as_bytes());
+        slot.set_encoding_override(None);
+        assert!(!slot.encoding_manual);
+        assert_eq!(slot.source.encoding, TextEncoding::Utf8);
+        assert_eq!(slot.source.lines[0], "café");
+    }
+
+    #[test]
+    fn reload_preserves_manual_encoding_override() {
+        let dir = std::env::temp_dir().join(format!(
+            "rdiff-session-reload-enc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "café\n").unwrap();
+        let mut slot = InputSlot::from_file(&path).unwrap();
+        assert_eq!(slot.source.encoding, TextEncoding::Utf8);
+        slot.set_encoding_override(Some(TextEncoding::from_label("windows-1252").unwrap()));
+        assert_eq!(slot.source.lines[0], "cafÃ©");
+        std::fs::write(&path, "naïve\n").unwrap();
+        assert!(slot.reload().unwrap());
+        assert!(slot.encoding_manual);
+        assert_eq!(slot.source.encoding.label(), "windows-1252");
+        assert_eq!(slot.source.lines[0], "naÃ¯ve");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
