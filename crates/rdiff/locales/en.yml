@@ -166,6 +166,8 @@ _version: 1
 "更多操作": "More actions"
 "未找到匹配": "No matches found"
 "未解决 %{unsolved} · 已解决 %{solved}": "Unsolved %{unsolved} · solved %{solved}"
+"上一个未解决冲突": "Previous unsolved conflict"
+"下一个未解决冲突": "Next unsolved conflict"
 "未解决冲突 %{count}": "Unsolved conflicts %{count}"
 "未解决冲突 %{unsolved} · 空白冲突 %{whitespace} · 输出编码 %{encoding} · 行尾 %{ending}": "Unsolved %{unsolved} · whitespace %{whitespace} · output encoding %{encoding} · line ending %{ending}"
 "未选择": "Not selected"

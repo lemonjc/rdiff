@@ -17,10 +17,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity,
-    ExternalPaths, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
-    ScrollEvent, SharedString, Styled as _, Subscription, Window, canvas, div, px,
+    Anchor, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Div,
+    Entity, ExternalPaths, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Pixels, Render, ScrollEvent, SharedString, Styled as _, Subscription, Window, canvas, div, px,
 };
 use rdiff_core::{AlignAnchor, GlobalScope, GroupKind, Side, TextEncoding, validate_anchors};
 
@@ -225,6 +225,18 @@ struct InputDrag {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineSurface {
+    Input(usize),
+    Output,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InlinePointerAnchor {
+    surface: InlineSurface,
+    position: gpui_kit::Point<Pixels>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScrollKind {
     InputV(usize),
     InputH(usize),
@@ -396,6 +408,7 @@ pub struct RdiffApp {
     selection_anchor: Option<usize>,
     text_selection: Option<InputTextSelection>,
     input_drag: Option<InputDrag>,
+    inline_anchor: Option<InlinePointerAnchor>,
     manual_anchors: Vec<AlignAnchor>,
     show_whitespace_chars: bool,
     highlight_whitespace_delta: bool,
@@ -659,6 +672,7 @@ impl RdiffApp {
             selection_anchor: None,
             text_selection: None,
             input_drag: None,
+            inline_anchor: None,
             manual_anchors: Vec::new(),
             show_whitespace_chars,
             highlight_whitespace_delta,
@@ -743,6 +757,7 @@ impl RdiffApp {
                 self.selection_anchor = None;
                 self.text_selection = None;
                 self.input_drag = None;
+                self.inline_anchor = None;
                 let count = self.manual_anchors.len();
                 self.recompute_alignment(cx);
                 self.toast = Some(self.trf(
@@ -1082,6 +1097,7 @@ impl RdiffApp {
         self.selection_anchor = None;
         self.text_selection = None;
         self.input_drag = None;
+        self.inline_anchor = None;
         if self.is_merge()
             && let Some(model) = &self.output_model
             && !model.groups.is_empty()
@@ -1685,6 +1701,10 @@ impl RdiffApp {
         if self.model.rows.is_empty() {
             return;
         }
+        self.inline_anchor = Some(InlinePointerAnchor {
+            surface: InlineSurface::Input(side.min(2)),
+            position: event.position,
+        });
         let pos = self.input_pos_for_point(side, event.position, window, cx);
         let row = if let Some(pos) = pos {
             pos.row
@@ -1820,6 +1840,10 @@ impl RdiffApp {
         let Some(pos) = self.output_pos_for_point(event.position, window, cx) else {
             return;
         };
+        self.inline_anchor = Some(InlinePointerAnchor {
+            surface: InlineSurface::Output,
+            position: event.position,
+        });
         self.cancel_pending_advance();
         self.toast = None;
         let extend = event.modifiers.shift;
@@ -2017,14 +2041,18 @@ impl RdiffApp {
     // ---- merge choices ----
 
     fn choose_current(&mut self, side: Side, cx: &mut Context<Self>) {
+        let Some(group) = self.current_group else {
+            return;
+        };
+        self.choose_group(group, side, cx);
+    }
+
+    fn choose_group(&mut self, group: usize, side: Side, cx: &mut Context<Self>) {
         if self.modal_open() {
             return;
         }
         self.cancel_pending_advance();
         self.toast = None;
-        let Some(group) = self.current_group else {
-            return;
-        };
         let outcome = {
             let Some(doc) = self.session.doc.as_mut() else {
                 return;
@@ -2177,6 +2205,7 @@ impl RdiffApp {
     fn recompute_alignment(&mut self, cx: &mut Context<Self>) {
         self.text_selection = None;
         self.input_drag = None;
+        self.inline_anchor = None;
         if let Err(err) = self.session.compute(&self.manual_anchors) {
             self.toast = Some(err);
             cx.notify();
@@ -4812,6 +4841,191 @@ impl RdiffApp {
         bar.into_any_element()
     }
 
+    fn render_unsolved_nav_buttons(
+        &mut self,
+        prefix: &str,
+        unsolved: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let prev_label = self.tr("上一个未解决冲突");
+        let next_label = self.tr("下一个未解决冲突");
+        let prev_tooltip = format!("{prev_label} ({})", self.key_hint("prev_unsolved"));
+        let next_tooltip = format!("{next_label} ({})", self.key_hint("next_unsolved"));
+        h_flex()
+            .items_center()
+            .gap_1()
+            .child(
+                style::icon_button(
+                    format!("{prefix}-prev-unsolved-btn"),
+                    style::icons::PREV_UNSOLVED,
+                    prev_tooltip,
+                )
+                .disabled(unsolved == 0)
+                .on_click(cx.listener(|this, _, _window, cx| this.nav_group(-1, true, cx))),
+            )
+            .child(
+                style::icon_button(
+                    format!("{prefix}-next-unsolved-btn"),
+                    style::icons::NEXT_UNSOLVED,
+                    next_tooltip,
+                )
+                .disabled(unsolved == 0)
+                .on_click(cx.listener(|this, _, _window, cx| this.nav_group(1, true, cx))),
+            )
+    }
+
+    fn input_inline_bar_placement(&self, side: usize) -> Option<InlineBarPlacement> {
+        let side = side.min(2);
+        let group = self.current_group?;
+        let model = self.output_model.as_ref()?;
+        let meta = model.groups.get(group)?;
+        if meta.kind == GroupKind::Stable {
+            return None;
+        }
+        let bounds = self.input_bounds.borrow()[side];
+        let width = bounds.map(|b| b.size.width.as_f32()).unwrap_or(600.0);
+        let height = bounds
+            .map(|b| b.size.height.as_f32())
+            .filter(|height| *height > 1.0)
+            .unwrap_or_else(|| self.input_viewport_height());
+        let pointer = bounds.and_then(|bounds| {
+            let anchor = self.inline_anchor?;
+            (anchor.surface == InlineSurface::Input(side)).then(|| {
+                (
+                    (anchor.position.x - bounds.origin.x).as_f32(),
+                    (anchor.position.y - bounds.origin.y).as_f32(),
+                )
+            })
+        });
+        let metrics = self.input_metrics.borrow().metrics.clone();
+        inline_conflict_bar_placement(
+            &metrics,
+            &meta.rows,
+            self.model.rows.len(),
+            self.input_scroll_y,
+            width,
+            height,
+            pointer,
+            paint::input_text_offset(self.show_line_numbers) + 24.0,
+        )
+    }
+
+    fn output_inline_bar_placement(&self) -> Option<InlineBarPlacement> {
+        let group = self.current_group?;
+        let model = self.output_model.as_ref()?;
+        let meta = model.groups.get(group)?;
+        if meta.kind == GroupKind::Stable {
+            return None;
+        }
+        let rows = model.group_rows.get(group)?;
+        let bounds = *self.output_bounds.borrow();
+        let width = bounds.map(|b| b.size.width.as_f32()).unwrap_or(800.0);
+        let height = bounds
+            .map(|b| b.size.height.as_f32())
+            .filter(|height| *height > 1.0)
+            .unwrap_or_else(|| self.output_viewport_height());
+        let pointer = bounds.and_then(|bounds| {
+            let anchor = self.inline_anchor?;
+            (anchor.surface == InlineSurface::Output).then(|| {
+                (
+                    (anchor.position.x - bounds.origin.x).as_f32(),
+                    (anchor.position.y - bounds.origin.y).as_f32(),
+                )
+            })
+        });
+        let metrics = self.output_metrics.borrow().metrics.clone();
+        inline_conflict_bar_placement(
+            &metrics,
+            rows,
+            model.rows.len(),
+            self.output_scroll_y,
+            width,
+            height,
+            pointer,
+            30.0 + 24.0,
+        )
+    }
+
+    fn render_inline_conflict_bar(
+        &mut self,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.modal_open() {
+            return None;
+        }
+        let (unsolved, chosen, unresolved) = {
+            let model = self.output_model.as_ref()?;
+            let group = self.current_group?;
+            let meta = model.groups.get(group)?;
+            if meta.kind == GroupKind::Stable {
+                return None;
+            }
+            (
+                model.unsolved,
+                meta.chosen.clone(),
+                meta.is_unresolved_conflict(),
+            )
+        };
+        let three_way = self.is_three_way();
+        let border = if unresolved {
+            cx.theme().danger
+        } else {
+            cx.theme().border
+        };
+        let mut bar = h_flex()
+            .id("conflict-inline-bar")
+            .w(px(width))
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py_1()
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(border)
+            .shadow_md()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(self.render_unsolved_nav_buttons("inline", unsolved, cx))
+            .child(style::divider_v(cx));
+        for (idx, side) in [Side::A, Side::B, Side::C].into_iter().enumerate() {
+            if idx == 2 && !three_way {
+                continue;
+            }
+            let label = self.trf("采用 %{side}", &[("side", side.label())]);
+            let key_id = match side {
+                Side::A => "choose_a",
+                Side::B => "choose_b",
+                Side::C => "choose_c",
+            };
+            let tooltip = format!("{label} ({})", self.key_hint(key_id));
+            let button = style::choice_button(
+                Button::new(format!("inline-choose-{}-btn", side.label()))
+                    .small()
+                    .ghost()
+                    .flex_1()
+                    .h(px(24.))
+                    .label(label.clone())
+                    .tooltip(tooltip.clone())
+                    .accessibility_label(tooltip),
+                chosen.contains(&side),
+            )
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                if let Some(group) = this.current_group {
+                    this.choose_group(group, side, cx);
+                }
+            }));
+            bar = bar.child(button);
+        }
+        Some(bar.into_any_element())
+    }
+
     fn render_merge_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let (unsolved, solved, whitespace) = match &self.output_model {
             Some(model) => (model.unsolved, model.solved, model.whitespace_conflicts),
@@ -4841,7 +5055,7 @@ impl RdiffApp {
         let warning = cx.theme().warning;
         let warning_bg = style::tint(warning, 0.12);
 
-        let stats = h_flex()
+        let mut stats = h_flex()
             .items_center()
             .gap_1()
             .child(style::pill(
@@ -4849,6 +5063,8 @@ impl RdiffApp {
                 unsolved_fg,
                 unsolved_bg,
             ))
+            .child(self.render_unsolved_nav_buttons("merge", unsolved, cx));
+        stats = stats
             .child(style::pill(
                 self.trf("已解决 %{count}", &[("count", &solved.to_string())]),
                 muted,
@@ -5090,6 +5306,7 @@ impl RdiffApp {
         side: usize,
         palette: &Palette,
         mono: &SharedString,
+        inline_actions: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let paint_data = paint::InputPaint {
@@ -5113,6 +5330,38 @@ impl RdiffApp {
             bounds_cell: self.input_bounds.clone(),
             visible_cell: self.input_visible.clone(),
         };
+        let inline_overlay = if inline_actions {
+            self.input_inline_bar_placement(side).and_then(|placement| {
+                self.render_inline_conflict_bar(placement.width, cx)
+                    .map(|bar| (placement, bar))
+            })
+        } else {
+            None
+        };
+        let mut content = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(paint::render_input_pane(paint_data))
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _window, cx| {
+                this.on_input_scroll(side, event, cx)
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.on_input_click(side, event, window, cx)
+                }),
+            );
+        if let Some((placement, bar)) = inline_overlay {
+            content = content.child(
+                div()
+                    .absolute()
+                    .top(px(placement.y))
+                    .left(px(placement.x))
+                    .child(bar),
+            );
+        }
         v_flex()
             .flex_1()
             .min_w_0()
@@ -5120,23 +5369,7 @@ impl RdiffApp {
             .border_r_1()
             .border_color(cx.theme().border)
             .child(self.render_pane_header(side, cx))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(paint::render_input_pane(paint_data))
-                    .on_scroll(cx.listener(move |this, event: &ScrollEvent, _window, cx| {
-                        this.on_input_scroll(side, event, cx)
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            this.on_input_click(side, event, window, cx)
-                        }),
-                    ),
-            )
+            .child(content)
             .into_any_element()
     }
 
@@ -5250,6 +5483,16 @@ impl RdiffApp {
             return div().into_any_element();
         };
         let editor_focused = self.output_focus.is_focused(window);
+        let show_inline_actions =
+            editor_focused || !self.visible_input_sides().iter().any(|visible| *visible);
+        let inline_overlay = if show_inline_actions {
+            self.output_inline_bar_placement().and_then(|placement| {
+                self.render_inline_conflict_bar(placement.width, cx)
+                    .map(|bar| (placement, bar))
+            })
+        } else {
+            None
+        };
         let selection = self
             .editor
             .has_selection()
@@ -5338,6 +5581,7 @@ impl RdiffApp {
                 stats_fg,
                 style::tint(stats_fg, 0.12),
             ))
+            .child(self.render_unsolved_nav_buttons("output", model.unsolved, cx))
             .child(
                 style::icon_button(
                     "edit-line-btn",
@@ -5376,73 +5620,68 @@ impl RdiffApp {
             visible_cell: self.output_visible.clone(),
         };
 
+        let mut editor = div()
+            .id("output-editor")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .track_focus(&self.output_focus)
+            .key_context("OutputEditor")
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                this.on_output_key_down(event, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OutputSelectAll, window, cx| {
+                this.output_select_all(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OutputCopy, _window, cx| this.output_copy(cx)))
+            .on_action(cx.listener(|this, _: &OutputCut, window, cx| this.output_cut(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OutputPaste, window, cx| this.output_paste(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &OutputUndo, window, cx| this.output_undo(window, cx)))
+            .on_action(cx.listener(|this, _: &OutputRedo, window, cx| this.output_redo(window, cx)))
+            .on_action(cx.listener(|this, _: &OutputLineBelow, window, cx| {
+                this.output_insert_line_below(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OutputDeleteLine, window, cx| {
+                this.output_delete_current_line(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OutputTab, _window, cx| this.output_tab(cx)))
+            .child(paint::render_output_pane(paint_data))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                this.on_output_scroll(event, cx)
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.on_output_click(event, window, cx)
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.on_output_drag(event, window, cx)
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| this.on_output_drag_end(cx)),
+            );
+        if let Some((placement, bar)) = inline_overlay {
+            editor = editor.child(
+                div()
+                    .absolute()
+                    .top(px(placement.y))
+                    .left(px(placement.x))
+                    .child(bar),
+            );
+        }
+
         v_flex()
             .flex_1()
             .min_h_0()
             .border_t_1()
             .border_color(cx.theme().border)
             .child(header)
-            .child(
-                div()
-                    .id("output-editor")
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .track_focus(&self.output_focus)
-                    .key_context("OutputEditor")
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                        this.on_output_key_down(event, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &OutputSelectAll, window, cx| {
-                        this.output_select_all(window, cx)
-                    }))
-                    .on_action(
-                        cx.listener(|this, _: &OutputCopy, _window, cx| this.output_copy(cx)),
-                    )
-                    .on_action(
-                        cx.listener(|this, _: &OutputCut, window, cx| this.output_cut(window, cx)),
-                    )
-                    .on_action(cx.listener(|this, _: &OutputPaste, window, cx| {
-                        this.output_paste(window, cx)
-                    }))
-                    .on_action(
-                        cx.listener(|this, _: &OutputUndo, window, cx| {
-                            this.output_undo(window, cx)
-                        }),
-                    )
-                    .on_action(
-                        cx.listener(|this, _: &OutputRedo, window, cx| {
-                            this.output_redo(window, cx)
-                        }),
-                    )
-                    .on_action(cx.listener(|this, _: &OutputLineBelow, window, cx| {
-                        this.output_insert_line_below(window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &OutputDeleteLine, window, cx| {
-                        this.output_delete_current_line(window, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &OutputTab, _window, cx| this.output_tab(cx)))
-                    .child(paint::render_output_pane(paint_data))
-                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
-                        this.on_output_scroll(event, cx)
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            this.on_output_click(event, window, cx)
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                        this.on_output_drag(event, window, cx)
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseUpEvent, _window, cx| {
-                            this.on_output_drag_end(cx)
-                        }),
-                    ),
-            )
+            .child(editor)
             .into_any_element()
     }
 
@@ -5469,9 +5708,19 @@ impl RdiffApp {
             SplitOrientation::SideBySide => h_flex().flex_1().min_w_0().min_h_0().items_stretch(),
             SplitOrientation::Stacked => v_flex().flex_1().min_w_0().min_h_0(),
         };
+        let active_inline_side = if self.output_focus.is_focused(window) || !self.is_merge() {
+            None
+        } else {
+            let active = self.active_pane.min(2);
+            if active < count && visible_sides[active] {
+                Some(active)
+            } else {
+                (0..count).find(|side| visible_sides[*side])
+            }
+        };
         if count == 1 {
             let pane0 = if visible_sides[0] {
-                self.render_input_pane(0, palette, mono, cx)
+                self.render_input_pane(0, palette, mono, active_inline_side == Some(0), cx)
             } else {
                 self.render_hidden_panes_notice(cx)
             };
@@ -5506,7 +5755,13 @@ impl RdiffApp {
                             panes.child(self.render_pane_splitter(prev, *side, orientation, cx));
                     }
                     let weight = self.settings.pane_ratio(*side).max(0.01) / total_weight;
-                    let pane = self.render_input_pane(*side, palette, mono, cx);
+                    let pane = self.render_input_pane(
+                        *side,
+                        palette,
+                        mono,
+                        active_inline_side == Some(*side),
+                        cx,
+                    );
                     panes = panes.child(
                         div()
                             .flex_grow(weight)
@@ -7929,6 +8184,82 @@ fn modal_overlay(cx: &Context<RdiffApp>) -> gpui_kit::Div {
         .bg(cx.theme().overlay)
 }
 
+const INLINE_CONFLICT_BAR_HEIGHT: f32 = 32.0;
+const INLINE_CONFLICT_BAR_WIDTH: f32 = 284.0;
+const INLINE_BAR_MARGIN: f32 = 8.0;
+const INLINE_BAR_GAP: f32 = 12.0;
+const INLINE_BAR_VERTICAL_GAP: f32 = 6.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InlineBarPlacement {
+    x: f32,
+    y: f32,
+    width: f32,
+}
+
+/// Place the inline conflict bar near the last content click while keeping it
+/// above or below the whole current group (never over the group's rows).
+#[allow(clippy::too_many_arguments)]
+fn inline_conflict_bar_placement(
+    metrics: &crate::row_metrics::RowMetrics,
+    rows: &std::ops::Range<usize>,
+    row_count: usize,
+    scroll_y: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    pointer: Option<(f32, f32)>,
+    fallback_x: f32,
+) -> Option<InlineBarPlacement> {
+    if rows.is_empty() || rows.start >= row_count {
+        return None;
+    }
+    let available = viewport_width - 2.0 * INLINE_BAR_MARGIN;
+    if available < 200.0 || viewport_height < INLINE_CONFLICT_BAR_HEIGHT + 2.0 * INLINE_BAR_MARGIN {
+        return None;
+    }
+    let width = INLINE_CONFLICT_BAR_WIDTH.min(available);
+    let end_row = rows.end.min(row_count).saturating_sub(1);
+    let block_top = metrics.row_top(rows.start) - scroll_y;
+    let block_bottom = metrics.row_top(end_row) + metrics.row_height(end_row) - scroll_y;
+    if block_bottom <= 0.0 || block_top >= viewport_height {
+        return None;
+    }
+    let above = (block_top - INLINE_BAR_VERTICAL_GAP - INLINE_CONFLICT_BAR_HEIGHT
+        >= INLINE_BAR_MARGIN)
+        .then_some(block_top - INLINE_BAR_VERTICAL_GAP - INLINE_CONFLICT_BAR_HEIGHT);
+    let below = (block_bottom + INLINE_BAR_VERTICAL_GAP + INLINE_CONFLICT_BAR_HEIGHT
+        <= viewport_height - INLINE_BAR_MARGIN)
+        .then_some(block_bottom + INLINE_BAR_VERTICAL_GAP);
+    let y = match (above, below) {
+        (Some(a), Some(b)) => match pointer {
+            Some((_, pointer_y)) => {
+                if (pointer_y - block_top).abs() <= (block_bottom - pointer_y).abs() {
+                    a
+                } else {
+                    b
+                }
+            }
+            None => b,
+        },
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let anchor_x = pointer.map(|(x, _)| x).unwrap_or(fallback_x);
+    let min_x = INLINE_BAR_MARGIN;
+    let max_x = (viewport_width - width - INLINE_BAR_MARGIN).max(min_x);
+    let right_x = anchor_x + INLINE_BAR_GAP;
+    let left_x = anchor_x - INLINE_BAR_GAP - width;
+    let x = if right_x >= min_x && right_x <= max_x {
+        right_x
+    } else if left_x >= min_x && left_x <= max_x {
+        left_x
+    } else {
+        (anchor_x - width / 2.0).clamp(min_x, max_x)
+    };
+    Some(InlineBarPlacement { x, y, width })
+}
+
 fn point_in_bounds(bounds: Bounds<Pixels>, point: gpui_kit::Point<Pixels>) -> bool {
     point.x >= bounds.origin.x
         && point.x <= bounds.origin.x + bounds.size.width
@@ -8141,6 +8472,412 @@ mod tests {
         })
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_conflict_bar_placement_tracks_pointer_and_avoids_group() {
+        use crate::row_metrics::RowMetrics;
+
+        let metrics = RowMetrics::from_counts(vec![2, 1, 1, 1]);
+        // Rows 2..3 sit at 66..88; viewport is wide and tall enough for both
+        // sides, so the pointer's vertical position chooses above or below.
+        let near_top = inline_conflict_bar_placement(
+            &metrics,
+            &(2..3),
+            4,
+            0.0,
+            1000.0,
+            400.0,
+            Some((100.0, 70.0)),
+            80.0,
+        )
+        .unwrap();
+        assert_eq!(near_top.x, 112.0);
+        assert_eq!(near_top.y, 28.0);
+        assert_eq!(near_top.width, INLINE_CONFLICT_BAR_WIDTH);
+        assert!(near_top.y + INLINE_CONFLICT_BAR_HEIGHT < 66.0);
+
+        let near_bottom = inline_conflict_bar_placement(
+            &metrics,
+            &(2..3),
+            4,
+            0.0,
+            1000.0,
+            400.0,
+            Some((100.0, 86.0)),
+            80.0,
+        )
+        .unwrap();
+        assert_eq!(near_bottom.y, 94.0);
+        assert!(near_bottom.y > 88.0);
+
+        // Near the right edge the bar flips to the pointer's left side.
+        let flipped = inline_conflict_bar_placement(
+            &metrics,
+            &(2..3),
+            4,
+            0.0,
+            1000.0,
+            400.0,
+            Some((900.0, 86.0)),
+            80.0,
+        )
+        .unwrap();
+        assert!((flipped.x - (900.0 - INLINE_BAR_GAP - flipped.width)).abs() < 0.01);
+
+        // Narrow pane clamps the bar inside the content width.
+        let narrow = inline_conflict_bar_placement(
+            &metrics,
+            &(2..3),
+            4,
+            0.0,
+            320.0,
+            400.0,
+            Some((160.0, 86.0)),
+            80.0,
+        )
+        .unwrap();
+        assert!(narrow.x >= INLINE_BAR_MARGIN);
+        assert!(narrow.x + narrow.width <= 320.0 - INLINE_BAR_MARGIN + 0.01);
+
+        // No pointer uses the fallback anchor near the group's text start.
+        let fallback =
+            inline_conflict_bar_placement(&metrics, &(2..3), 4, 0.0, 1000.0, 400.0, None, 80.0)
+                .unwrap();
+        assert_eq!(fallback.x, 92.0);
+        assert_eq!(fallback.y, 94.0);
+
+        // Fully scrolled-off or blocked-by-viewport groups hide the bar.
+        assert!(
+            inline_conflict_bar_placement(&metrics, &(0..2), 4, 100.0, 1000.0, 400.0, None, 80.0)
+                .is_none()
+        );
+        assert!(
+            inline_conflict_bar_placement(&metrics, &(0..2), 4, 0.0, 1000.0, 70.0, None, 80.0)
+                .is_none()
+        );
+        assert!(
+            inline_conflict_bar_placement(&metrics, &(2..3), 4, 0.0, 180.0, 400.0, None, 80.0)
+                .is_none()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn merge_inline_conflict_actions_and_visible_unsolved_nav(cx: &mut TestAppContext) {
+        let mut session = file_session(&[
+            ("base.txt", "line1\nconflictA\nline3\nconflictB\nline5\n"),
+            ("local.txt", "line1\nA-local\nline3\nB-local\nline5\n"),
+            ("remote.txt", "line1\nA-remote\nline3\nB-remote\nline5\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, saved_ok) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                let model = app.output_model.as_ref().unwrap();
+                assert_eq!(model.unsolved, 2);
+                assert_eq!(app.current_group, Some(1));
+            });
+            for id in [
+                "inline-prev-unsolved-btn",
+                "inline-next-unsolved-btn",
+                "inline-choose-A-btn",
+                "inline-choose-B-btn",
+                "inline-choose-C-btn",
+                "merge-prev-unsolved-btn",
+                "merge-next-unsolved-btn",
+                "output-prev-unsolved-btn",
+                "output-next-unsolved-btn",
+            ] {
+                assert!(window.try_find(id).is_some(), "missing {id}");
+            }
+            assert!(
+                window
+                    .find("merge-next-unsolved-btn")
+                    .description()
+                    .unwrap_or_default()
+                    .contains("F7")
+            );
+            assert!(
+                window
+                    .find("inline-choose-A-btn")
+                    .description()
+                    .unwrap_or_default()
+                    .contains("Alt+1")
+            );
+
+            // Visible navigation buttons move between unresolved conflicts.
+            window.click("merge-next-unsolved-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_group, Some(3)));
+            window.click("merge-prev-unsolved-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_group, Some(1)));
+            window.click("output-next-unsolved-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_group, Some(3)));
+            window.click("output-prev-unsolved-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_group, Some(1)));
+            window.click("inline-next-unsolved-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_group, Some(3)));
+            window.click("inline-prev-unsolved-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_group, Some(1)));
+
+            // Clicking the inline choice resolves the group directly without
+            // firing the pane's row selection click handler.
+            app.update(cx, |app, cx| {
+                app.selection = Some((1, 2));
+                app.selection_anchor = Some(1);
+                app.text_selection = Some(InputTextSelection {
+                    side: 0,
+                    anchor: InputPos { row: 1, col: 0 },
+                    focus: InputPos { row: 1, col: 3 },
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("inline-choose-B-btn", cx);
+            app.read_with(cx, |app, _| {
+                let doc = app.session.doc.as_ref().unwrap();
+                assert_eq!(doc.groups[1].chosen, vec![Side::B]);
+                assert_eq!(app.output_model.as_ref().unwrap().unsolved, 1);
+                assert_eq!(app.current_group, Some(1));
+                assert_eq!(app.selection, Some((1, 2)));
+                assert_eq!(
+                    app.text_selection.map(|selection| selection.bounds()),
+                    Some((InputPos { row: 1, col: 0 }, InputPos { row: 1, col: 3 }))
+                );
+                assert!(!saved_ok.get());
+            });
+
+            // Output-focused surface shows the inline bar in the output pane;
+            // choosing C resolves the second conflict.
+            window.press("f2", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inline-choose-C-btn").is_some());
+            window.click("inline-next-unsolved-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_group, Some(3)));
+            window.render_frame(cx);
+            window.click("inline-choose-C-btn", cx);
+            app.read_with(cx, |app, _| {
+                let doc = app.session.doc.as_ref().unwrap();
+                assert_eq!(doc.groups[3].chosen, vec![Side::C]);
+                assert_eq!(
+                    doc.output_lines().unwrap(),
+                    vec!["line1", "A-local", "line3", "B-remote", "line5"]
+                );
+                assert_eq!(app.output_model.as_ref().unwrap().unsolved, 0);
+            });
+            window.render_frame(cx);
+            for id in [
+                "inline-prev-unsolved-btn",
+                "inline-next-unsolved-btn",
+                "merge-prev-unsolved-btn",
+                "merge-next-unsolved-btn",
+                "output-prev-unsolved-btn",
+                "output-next-unsolved-btn",
+            ] {
+                assert_eq!(
+                    window.find(id).disabled(),
+                    Some(true),
+                    "{id} should be disabled with no unsolved conflicts"
+                );
+            }
+
+            // Stable groups do not show the inline conflict action bar.
+            app.update(cx, |app, cx| app.select_group(0, cx));
+            window.render_frame(cx);
+            assert!(window.try_find("inline-choose-A-btn").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn inline_conflict_bar_hides_third_side_and_diff_mode(cx: &mut TestAppContext) {
+        // Two-file merge: only A/B choices.
+        let mut session = file_session(&[
+            ("local.txt", "one\nlocal\n"),
+            ("remote.txt", "one\nremote\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("inline-choose-A-btn").is_some());
+            assert!(window.try_find("inline-choose-B-btn").is_some());
+            assert!(window.try_find("inline-choose-C-btn").is_none());
+            assert!(window.try_find("merge-next-unsolved-btn").is_some());
+            assert!(window.try_find("output-next-unsolved-btn").is_some());
+            window.click("inline-choose-B-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.output_model.as_ref().unwrap().unsolved, 0);
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["one", "remote"]
+                );
+            });
+        })
+        .unwrap();
+
+        // Diff mode (not merge): no inline bar and no merge-only nav buttons.
+        let session = file_session(&[("a.txt", "one\ntwo\n"), ("b.txt", "one\nTWO\n")]);
+        let (handle, _app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("inline-choose-A-btn").is_none());
+            assert!(window.try_find("merge-next-unsolved-btn").is_none());
+            assert!(window.try_find("output-next-unsolved-btn").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn inline_conflict_bar_tracks_pointer_and_avoids_current_group(cx: &mut TestAppContext) {
+        let mut session = file_session(&[
+            ("base.txt", "line1\nconflictA\nline3\nconflictB\nline5\n"),
+            ("local.txt", "line1\nA-local\nline3\nB-local\nline5\n"),
+            ("remote.txt", "line1\nA-remote\nline3\nB-remote\nline5\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app_sized(cx, session, Settings::default(), 1600., 800.);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let bounds = app.read_with(cx, |app, _| app.input_bounds.borrow()[0].unwrap());
+            let (block_top, block_bottom) = app.read_with(cx, |app, _| {
+                let model = app.output_model.as_ref().unwrap();
+                let rows = &model.groups[app.current_group.unwrap()].rows;
+                let metrics = app.input_metrics.borrow().metrics.clone();
+                (
+                    metrics.row_top(rows.start),
+                    metrics.row_top(rows.end.saturating_sub(1)) + metrics.row_height(rows.end.saturating_sub(1)),
+                )
+            });
+            let text_x = bounds.origin.x + px(paint::input_text_offset(true));
+            let y = bounds.origin.y + px(block_top + ROW_HEIGHT * 0.5);
+            let click_left = text_x + px(30.);
+            window.drag(
+                gpui_kit::point(click_left, y),
+                gpui_kit::point(click_left, y),
+                cx,
+            );
+            window.render_frame(cx);
+            let bar_metrics = |window: &Window| {
+                let first = window.find("inline-prev-unsolved-btn").bounds();
+                let last = window.find("inline-choose-C-btn").bounds();
+                (
+                    first.origin.x - px(7.0),
+                    last.origin.x + last.size.width + px(7.0),
+                    first.origin.y.min(last.origin.y) - px(5.0),
+                    (first.origin.y + first.size.height)
+                        .max(last.origin.y + last.size.height)
+                        + px(5.0),
+                )
+            };
+            let (bar_left, bar_right, bar_top, bar_bottom) = bar_metrics(window);
+            let click_left_rel = (click_left - bounds.origin.x).as_f32();
+            let bar_left_rel = (bar_left - bounds.origin.x).as_f32();
+            let bar_top_rel = (bar_top - bounds.origin.y).as_f32();
+            let bar_bottom_rel = (bar_bottom - bounds.origin.y).as_f32();
+            assert!(
+                (bar_left_rel - (click_left_rel + INLINE_BAR_GAP)).abs() < 3.0,
+                "bar starts next to click: click {click_left_rel}, bar {bar_left_rel}"
+            );
+            assert!(
+                bar_bottom_rel <= block_top + 0.5 || bar_top_rel >= block_bottom - 0.5,
+                "bar {bar_top_rel}..{bar_bottom_rel} must not cover group {block_top}..{block_bottom}"
+            );
+            assert!(bar_left_rel >= INLINE_BAR_MARGIN - 0.5);
+            assert!(
+                (bar_right - bounds.origin.x).as_f32()
+                    <= bounds.size.width.as_f32() - INLINE_BAR_MARGIN + 0.5
+            );
+            // The bar's own buttons fit within its bounded width.
+            let last_button = window.find("inline-choose-C-btn").bounds();
+            assert!(
+                last_button.origin.x + last_button.size.width
+                    <= bar_left + px(INLINE_CONFLICT_BAR_WIDTH) + px(0.5)
+            );
+
+            // Clicking near the right edge flips the bar to the pointer's left.
+            let click_right = bounds.origin.x + bounds.size.width - px(40.);
+            window.drag(
+                gpui_kit::point(click_right, y),
+                gpui_kit::point(click_right, y),
+                cx,
+            );
+            window.render_frame(cx);
+            let (flipped_left, flipped_right, _, _) = bar_metrics(window);
+            let click_right_rel = (click_right - bounds.origin.x).as_f32();
+            let flipped_left_rel = (flipped_left - bounds.origin.x).as_f32();
+            let flipped_right_rel = (flipped_right - bounds.origin.x).as_f32();
+            assert!(
+                (flipped_right_rel - (click_right_rel - INLINE_BAR_GAP)).abs() < 3.0,
+                "bar flips left of click: click {click_right_rel}, bar {flipped_left_rel}..{flipped_right_rel}"
+            );
+
+            // Clicking an inline action keeps the pointer anchor unchanged.
+            let anchor_before = app.read_with(cx, |app, _| {
+                app.inline_anchor
+                    .map(|anchor| (anchor.surface, anchor.position.x.as_f32(), anchor.position.y.as_f32()))
+            });
+            window.click("inline-choose-B-btn", cx);
+            let anchor_after = app.read_with(cx, |app, _| {
+                app.inline_anchor
+                    .map(|anchor| (anchor.surface, anchor.position.x.as_f32(), anchor.position.y.as_f32()))
+            });
+            assert_eq!(anchor_before, anchor_after);
+
+            // Output surface uses its own content click anchor and avoids its group.
+            app.update(cx, |app, cx| {
+                app.inline_anchor = None;
+                cx.notify();
+            });
+            window.press("f2", cx);
+            window.render_frame(cx);
+            let out_bounds = app.read_with(cx, |app, _| app.output_bounds.borrow().unwrap());
+            let (out_top, out_bottom) = app.read_with(cx, |app, _| {
+                let model = app.output_model.as_ref().unwrap();
+                let rows = &model.group_rows[app.current_group.unwrap()];
+                let metrics = app.output_metrics.borrow().metrics.clone();
+                (
+                    metrics.row_top(rows.start),
+                    metrics.row_top(rows.end.saturating_sub(1)) + metrics.row_height(rows.end.saturating_sub(1)),
+                )
+            });
+            let out_click = out_bounds.origin.x + out_bounds.size.width - px(60.);
+            let out_y = out_bounds.origin.y + px(out_top + ROW_HEIGHT * 0.5);
+            window.drag(
+                gpui_kit::point(out_click, out_y),
+                gpui_kit::point(out_click, out_y),
+                cx,
+            );
+            window.render_frame(cx);
+            let out_first = window.find("inline-prev-unsolved-btn").bounds();
+            let out_last = window.find("inline-choose-C-btn").bounds();
+            let out_bar_left = out_first.origin.x - px(7.0);
+            let out_bar_right = out_last.origin.x + out_last.size.width + px(7.0);
+            let out_bar_top = (out_first.origin.y.min(out_last.origin.y) - px(5.0)
+                - out_bounds.origin.y)
+                .as_f32();
+            let out_bar_bottom = ((out_first.origin.y + out_first.size.height)
+                .max(out_last.origin.y + out_last.size.height)
+                + px(5.0)
+                - out_bounds.origin.y)
+                .as_f32();
+            assert!(
+                (out_bar_right - (out_click - px(INLINE_BAR_GAP)))
+                    .as_f32()
+                    .abs()
+                    < 3.0,
+                "output bar right {out_bar_right:?}, click {out_click:?}, left {out_bar_left:?}"
+            );
+            assert!(out_bar_left >= out_bounds.origin.x + px(INLINE_BAR_MARGIN - 0.5));
+            assert!(
+                out_bar_bottom <= out_top + 0.5 || out_bar_top >= out_bottom - 0.5,
+                "output bar {out_bar_top}..{out_bar_bottom} must not cover group {out_top}..{out_bottom}"
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -10499,6 +11236,15 @@ mod tests {
             "choose-A-btn",
             "choose-B-btn",
             "choose-C-btn",
+            "inline-prev-unsolved-btn",
+            "inline-next-unsolved-btn",
+            "inline-choose-A-btn",
+            "inline-choose-B-btn",
+            "inline-choose-C-btn",
+            "merge-prev-unsolved-btn",
+            "merge-next-unsolved-btn",
+            "output-prev-unsolved-btn",
+            "output-next-unsolved-btn",
             "global-menu-btn",
             "auto-solve-btn",
             "split-diff-btn",

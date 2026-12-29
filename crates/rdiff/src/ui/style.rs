@@ -36,6 +36,8 @@ pub mod icons {
     pub const RELOAD: IconName = IconName::RefreshCw;
     pub const PREV_DELTA: IconName = IconName::ChevronUp;
     pub const NEXT_DELTA: IconName = IconName::ChevronDown;
+    pub const PREV_UNSOLVED: IconName = IconName::ChevronUp;
+    pub const NEXT_UNSOLVED: IconName = IconName::ChevronDown;
     pub const SEARCH: IconName = IconName::Search;
     pub const MERGE: IconName = IconName::GitMerge;
     pub const CURRENT_DELTA: IconName = IconName::LocateFixed;
