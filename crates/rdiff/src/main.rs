@@ -1,5 +1,7 @@
 //! rdiff — native file diff and three-way merge tool (KDiff3-style).
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 rust_i18n::i18n!("locales", fallback = "zh-CN");
 
 mod cli;
@@ -19,7 +21,47 @@ mod view_model;
 use settings::Settings;
 
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console_if_needed();
     std::process::exit(run());
+}
+
+/// Windows GUI-subsystem binaries have no console attached by default. When a
+/// CLI caller invokes us from a terminal without redirected stdio, attach to
+/// the parent console so `--help`, `--confighelp`, `--auto` errors, etc. remain
+/// visible. Redirected/piped handles are already valid, and attaching would
+/// replace them, so leave those invocations untouched.
+#[cfg(windows)]
+fn attach_parent_console_if_needed() {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetFileType(h_file: *mut c_void) -> u32;
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+    }
+
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const FILE_TYPE_UNKNOWN: u32 = 0;
+    let invalid_handle = -1isize as *mut c_void;
+
+    let is_invalid = |handle: *mut c_void| unsafe {
+        handle.is_null() || handle == invalid_handle || GetFileType(handle) == FILE_TYPE_UNKNOWN
+    };
+
+    // SAFETY: GetStdHandle/GetFileType/AttachConsole are infallible Win32
+    // queries/actions with no pointer ownership; only called when neither
+    // remote stdio handle is valid.
+    unsafe {
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        let stderr = GetStdHandle(STD_ERROR_HANDLE);
+        if is_invalid(stdout) && is_invalid(stderr) {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 }
 
 fn run() -> i32 {

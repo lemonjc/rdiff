@@ -36,6 +36,8 @@ cargo build --release
 cargo test --workspace
 ```
 
+Windows 产物使用 GUI 子系统：双击或从启动器打开不会弹出控制台窗口；在 `cmd`/PowerShell/Git Bash 中执行 `rdiff --help`、`--confighelp`、`--auto` 等 CLI 用法时，若标准输出未重定向会自动附着到父控制台（重定向/管道输出保持原样）。
+
 首次构建需要编译 GPUI 相关 crate，耗时较长。
 
 ## 用法
