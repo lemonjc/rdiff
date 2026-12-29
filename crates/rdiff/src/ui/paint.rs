@@ -2,21 +2,27 @@
 //! output pane.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
     AnyElement, App, BorderStyle, Bounds, ContentMask, Font, FontFeatures, FontStyle, FontWeight,
-    Hsla, IntoElement, Pixels, Point, SharedString, Styled as _, TextAlign, TextRun, Window,
-    canvas, px, quad, size, transparent_black,
+    Hsla, IndentAdjustment, IntoElement, LineFragment, LineWrapperHandle, Pixels, Point,
+    SharedString, Styled as _, TextAlign, TextRun, Window, canvas, px, quad, size,
+    transparent_black,
 };
 use rdiff_core::{GroupKind, Side};
 
 use crate::editor::{EditorPos, clamp_col};
+use crate::row_metrics::{InputWrapStore, OutputWrapStore};
 use crate::view_model::{InputModel, OutputModel, highlight_ranges, row_line};
 
-pub const ROW_HEIGHT: f32 = 22.0;
+pub use crate::row_metrics::ROW_HEIGHT;
 pub const FONT_SIZE: f32 = 13.0;
+const SCROLLBAR_THICKNESS: f32 = 8.0;
+const MIN_SCROLLBAR_THUMB: f32 = 24.0;
+const TEXT_PAD_RIGHT: f32 = 12.0;
 pub const SUMMARY_WIDTH: f32 = 18.0;
 pub const GUTTER_WIDTH: f32 = 46.0;
 pub const TEXT_PAD: f32 = 8.0;
@@ -197,16 +203,306 @@ fn build_runs(
     runs
 }
 
+/// Left offset of input text (summary column + optional line-number gutter + pad).
+pub fn input_text_offset(show_line_numbers: bool) -> f32 {
+    SUMMARY_WIDTH + if show_line_numbers { GUTTER_WIDTH } else { 0.0 } + TEXT_PAD
+}
+
+pub fn input_wrap_width(bounds_width: f32, show_line_numbers: bool) -> f32 {
+    (bounds_width - input_text_offset(show_line_numbers) - TEXT_PAD_RIGHT).max(24.0)
+}
+
+pub fn output_wrap_width(bounds_width: f32) -> f32 {
+    (bounds_width - 30.0 - TEXT_PAD_RIGHT).max(24.0)
+}
+
+fn make_wrapper(window: &Window, family: &SharedString) -> LineWrapperHandle {
+    let font = mono_font(family);
+    let system: &std::sync::Arc<gpui_kit::TextSystem> = window.text_system();
+    system.line_wrapper(font, px(FONT_SIZE))
+}
+
+fn measure_char_width(window: &Window, family: &SharedString) -> f32 {
+    let font = mono_font(family);
+    let shaped = window.text_system().shape_line(
+        SharedString::from("M"),
+        px(FONT_SIZE),
+        &[run(1, &font, transparent_black(), None)],
+        None,
+    );
+    shaped.width().as_f32().max(1.0)
+}
+
+fn wrap_count(wrapper: &mut LineWrapperHandle, text: &str, width: Pixels) -> u16 {
+    if text.is_empty() {
+        return 1;
+    }
+    let fragments = [LineFragment::text(text)];
+    let count = wrapper
+        .wrap_line(&fragments, width, IndentAdjustment::NoIndent)
+        .count()
+        + 1;
+    count.min(u16::MAX as usize) as u16
+}
+
+fn single_segment(len: usize) -> Vec<Range<usize>> {
+    std::iter::once(0..len).collect()
+}
+
+/// Byte ranges of `text` laid out as wrapped visual segments.
+pub fn wrapped_segments(
+    wrapper: &mut LineWrapperHandle,
+    text: &str,
+    width: Pixels,
+) -> Vec<Range<usize>> {
+    if text.is_empty() {
+        return single_segment(0);
+    }
+    let fragments = [LineFragment::text(text)];
+    let mut segments = Vec::new();
+    let mut prev = 0usize;
+    for boundary in wrapper.wrap_line(&fragments, width, IndentAdjustment::NoIndent) {
+        let ix = boundary.ix.min(text.len());
+        if ix > prev && text.is_char_boundary(ix) {
+            segments.push(prev..ix);
+            prev = ix;
+        }
+    }
+    if prev < text.len() || segments.is_empty() {
+        segments.push(prev..text.len());
+    }
+    segments
+}
+
+/// Scrollbar track/thumb geometry shared by painting and pointer hit-testing.
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollbarGeom {
+    pub track: Bounds<Pixels>,
+    pub thumb: Bounds<Pixels>,
+    pub max_scroll: f32,
+}
+
+pub fn vertical_scrollbar(
+    bounds: Bounds<Pixels>,
+    content_h: f32,
+    scroll_y: f32,
+) -> Option<ScrollbarGeom> {
+    let viewport = bounds.size.height.as_f32();
+    if viewport <= 1.0 || content_h <= viewport + 0.5 {
+        return None;
+    }
+    let track_size = px(SCROLLBAR_THICKNESS);
+    let track = Bounds {
+        origin: Point {
+            x: bounds.origin.x + bounds.size.width - track_size,
+            y: bounds.origin.y,
+        },
+        size: size(track_size, bounds.size.height),
+    };
+    let thumb_h = (viewport / content_h * viewport)
+        .max(MIN_SCROLLBAR_THUMB)
+        .min(viewport);
+    let max_scroll = (content_h - viewport).max(0.0);
+    let frac = if max_scroll > 0.0 {
+        (scroll_y / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let thumb = Bounds {
+        origin: Point {
+            x: track.origin.x + px(1.),
+            y: bounds.origin.y + px(frac * (viewport - thumb_h)),
+        },
+        size: size(track_size - px(2.), px(thumb_h)),
+    };
+    Some(ScrollbarGeom {
+        track,
+        thumb,
+        max_scroll,
+    })
+}
+
+pub fn horizontal_scrollbar(
+    bounds: Bounds<Pixels>,
+    content_w: f32,
+    scroll_x: f32,
+) -> Option<ScrollbarGeom> {
+    let viewport = bounds.size.width.as_f32();
+    if viewport <= 1.0 || content_w <= viewport + 0.5 {
+        return None;
+    }
+    let track_size = px(SCROLLBAR_THICKNESS);
+    let track = Bounds {
+        origin: Point {
+            x: bounds.origin.x,
+            y: bounds.origin.y + bounds.size.height - track_size,
+        },
+        size: size(bounds.size.width, track_size),
+    };
+    let thumb_w = (viewport / content_w * viewport)
+        .max(MIN_SCROLLBAR_THUMB)
+        .min(viewport);
+    let max_scroll = (content_w - viewport).max(0.0);
+    let frac = if max_scroll > 0.0 {
+        (scroll_x / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let thumb = Bounds {
+        origin: Point {
+            x: bounds.origin.x + px(frac * (viewport - thumb_w)),
+            y: track.origin.y + px(1.),
+        },
+        size: size(px(thumb_w), track_size - px(2.)),
+    };
+    Some(ScrollbarGeom {
+        track,
+        thumb,
+        max_scroll,
+    })
+}
+
+fn paint_scrollbar(geom: &ScrollbarGeom, vertical: bool, palette: &Palette, window: &mut Window) {
+    let _ = vertical;
+    window.paint_quad(quad(
+        geom.track,
+        px(2.),
+        tint(palette.muted_fg, 0.10),
+        px(0.),
+        transparent_black(),
+        BorderStyle::default(),
+    ));
+    window.paint_quad(quad(
+        geom.thumb,
+        px(2.),
+        tint(palette.muted_fg, 0.55),
+        px(0.),
+        transparent_black(),
+        BorderStyle::default(),
+    ));
+}
+
+fn prepaint_input(
+    pane: &InputPaint,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> crate::row_metrics::RowMetrics {
+    let rows = pane.model.rows.len();
+    let width_px = input_wrap_width(bounds.size.width.as_f32(), pane.show_line_numbers);
+    let width = px(width_px);
+    let side = pane.side.min(2);
+    let needs_refresh;
+    let metrics = {
+        let mut store = pane.wrap_store.borrow_mut();
+        let layout_changed =
+            store.wrap != pane.wrap || store.show_line_numbers != pane.show_line_numbers;
+        if layout_changed {
+            store.wrap = pane.wrap;
+            store.show_line_numbers = pane.show_line_numbers;
+            store.invalidate_widths();
+        }
+        let width_key = if pane.wrap { width_px } else { 0.0 };
+        let need_counts = store.side_versions[side] != store.data_version
+            || store.side_widths[side] != width_key
+            || store.side_counts[side].len() != rows;
+        if need_counts {
+            let mut wrapper = pane.wrap.then(|| make_wrapper(window, &pane.font_family));
+            let mut counts = Vec::with_capacity(rows);
+            let mut max_chars = 0usize;
+            for row in 0..rows {
+                let text = row_line(&pane.model.rows[row], side)
+                    .and_then(|line_idx| pane.lines[side].get(line_idx))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                max_chars = max_chars.max(text.chars().count());
+                counts.push(match wrapper.as_mut() {
+                    Some(wrapper) => wrap_count(wrapper, text, width),
+                    None => 1,
+                });
+            }
+            let char_w = measure_char_width(window, &pane.font_family);
+            store.side_counts[side] = counts;
+            store.side_widths[side] = width_key;
+            store.side_versions[side] = store.data_version;
+            store.side_content_widths[side] = input_text_offset(pane.show_line_numbers)
+                + max_chars as f32 * char_w
+                + TEXT_PAD_RIGHT;
+        }
+        let changed = store.recompute_combined(rows);
+        needs_refresh = changed || layout_changed;
+        store.metrics.clone()
+    };
+    if needs_refresh {
+        window.defer(cx, |window, _| window.refresh());
+    }
+    metrics
+}
+
+fn prepaint_output(
+    output: &OutputPaint,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> crate::row_metrics::RowMetrics {
+    let rows = output.model.rows.len();
+    let width_px = output_wrap_width(bounds.size.width.as_f32());
+    let width = px(width_px);
+    let mut needs_refresh = false;
+    let metrics = {
+        let mut store = output.wrap_store.borrow_mut();
+        let wrap_changed = store.wrap != output.wrap;
+        if wrap_changed {
+            store.wrap = output.wrap;
+            store.invalidate();
+        }
+        let width_key = if output.wrap { width_px } else { 0.0 };
+        let need = wrap_changed
+            || store.width != width_key
+            || store.version != store.data_version
+            || store.counts.len() != rows;
+        if need {
+            let mut wrapper = output
+                .wrap
+                .then(|| make_wrapper(window, &output.font_family));
+            let mut counts = Vec::with_capacity(rows);
+            let mut max_chars = 0usize;
+            for row in &output.model.rows {
+                max_chars = max_chars.max(row.text.chars().count());
+                counts.push(match wrapper.as_mut() {
+                    Some(wrapper) => wrap_count(wrapper, &row.text, width),
+                    None => 1,
+                });
+            }
+            let char_w = measure_char_width(window, &output.font_family);
+            store.counts = counts;
+            store.content_width = 30.0 + max_chars as f32 * char_w + TEXT_PAD_RIGHT;
+            store.version = store.data_version;
+            store.width = width_key;
+            needs_refresh = store.recompute_combined(rows) || wrap_changed;
+        }
+        store.metrics.clone()
+    };
+    if needs_refresh {
+        window.defer(cx, |window, _| window.refresh());
+    }
+    metrics
+}
+
+#[derive(Clone)]
 pub struct InputPaint {
     pub model: Rc<InputModel>,
     pub lines: Rc<[Vec<String>; 3]>,
     pub side: usize,
-    pub first_row: usize,
+    pub scroll_y: f32,
     pub h_offset: f32,
     pub current_row: Option<usize>,
     pub selection: Option<(usize, usize)>,
     pub show_whitespace: bool,
     pub highlight_whitespace_delta: bool,
+    pub show_line_numbers: bool,
+    pub wrap: bool,
+    pub wrap_store: Rc<RefCell<InputWrapStore>>,
     pub font_family: SharedString,
     pub palette: Palette,
     pub bounds_cell: Rc<RefCell<[Option<Bounds<Pixels>>; 3]>>,
@@ -214,25 +510,36 @@ pub struct InputPaint {
 }
 
 pub fn render_input_pane(pane: InputPaint) -> AnyElement {
+    let prepaint_pane = pane.clone();
     canvas(
-        |_, _, _| (),
-        move |bounds, _, window, cx| paint_input(&pane, bounds, window, cx),
+        move |bounds, window, cx| prepaint_input(&prepaint_pane, bounds, window, cx),
+        move |bounds, metrics, window, cx| paint_input(&pane, &metrics, bounds, window, cx),
     )
     .size_full()
     .into_any_element()
 }
 
-fn paint_input(pane: &InputPaint, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+fn paint_input(
+    pane: &InputPaint,
+    metrics: &crate::row_metrics::RowMetrics,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     pane.bounds_cell.borrow_mut()[pane.side] = Some(bounds);
     let row_h = px(ROW_HEIGHT);
-    let visible = ((bounds.size.height / row_h).floor() as usize).max(1) + 1;
-    pane.visible_cell.set(visible);
+    let visible = metrics.visible_rows(pane.scroll_y, bounds.size.height.as_f32());
+    pane.visible_cell.set(visible.len().max(1));
 
     let font = mono_font(&pane.font_family);
+    let text_offset = input_text_offset(pane.show_line_numbers);
+    let wrap_width = px(input_wrap_width(
+        bounds.size.width.as_f32(),
+        pane.show_line_numbers,
+    ));
     let text_x =
-        bounds.origin.x + px(SUMMARY_WIDTH) + px(GUTTER_WIDTH) + px(TEXT_PAD) - px(pane.h_offset);
-    let total_rows = pane.model.rows.len();
-    let end_row = (pane.first_row + visible).min(total_rows);
+        bounds.origin.x + px(text_offset) - px(if pane.wrap { 0.0 } else { pane.h_offset });
+    let mut wrapper = pane.wrap.then(|| make_wrapper(window, &pane.font_family));
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         window.paint_quad(quad(
@@ -243,14 +550,15 @@ fn paint_input(pane: &InputPaint, bounds: Bounds<Pixels>, window: &mut Window, c
             transparent_black(),
             BorderStyle::default(),
         ));
-        for row in pane.first_row..end_row {
-            let y = bounds.origin.y + px((row - pane.first_row) as f32 * ROW_HEIGHT);
+        for row in visible {
+            let y = bounds.origin.y + px(metrics.row_top(row) - pane.scroll_y);
+            let row_height = px(metrics.row_height(row));
             let row_bounds = Bounds {
                 origin: Point {
                     x: bounds.origin.x,
                     y,
                 },
-                size: size(bounds.size.width, row_h),
+                size: size(bounds.size.width, row_height),
             };
             let in_selection = pane
                 .selection
@@ -301,7 +609,7 @@ fn paint_input(pane: &InputPaint, bounds: Bounds<Pixels>, window: &mut Window, c
                         x: summary_x,
                         y: y + px(3.),
                     },
-                    size: size(summary_w, row_h - px(6.)),
+                    size: size(summary_w, (row_height - px(6.)).max(px(6.))),
                 };
                 window.paint_quad(quad(
                     mark,
@@ -349,7 +657,7 @@ fn paint_input(pane: &InputPaint, bounds: Bounds<Pixels>, window: &mut Window, c
                         x: summary_x,
                         y: y + px(4.),
                     },
-                    size: size(px(3.), row_h - px(8.)),
+                    size: size(px(3.), (row_height - px(8.)).max(px(4.))),
                 };
                 window.paint_quad(quad(
                     mark,
@@ -362,23 +670,25 @@ fn paint_input(pane: &InputPaint, bounds: Bounds<Pixels>, window: &mut Window, c
             }
 
             // Gutter line number (1-based).
-            let number = SharedString::from(format!("{:>5}", line_idx + 1));
-            let number_run = run(number.len(), &font, pane.palette.gutter_fg, None);
-            let shaped =
-                window
-                    .text_system()
-                    .shape_line(number, px(FONT_SIZE), &[number_run], None);
-            let _ = shaped.paint(
-                Point {
-                    x: bounds.origin.x + px(SUMMARY_WIDTH) + px(2.),
-                    y,
-                },
-                row_h,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            if pane.show_line_numbers {
+                let number = SharedString::from(format!("{:>5}", line_idx + 1));
+                let number_run = run(number.len(), &font, pane.palette.gutter_fg, None);
+                let shaped =
+                    window
+                        .text_system()
+                        .shape_line(number, px(FONT_SIZE), &[number_run], None);
+                let _ = shaped.paint(
+                    Point {
+                        x: bounds.origin.x + px(SUMMARY_WIDTH) + px(2.),
+                        y,
+                    },
+                    row_h,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
 
             let Some(line) = pane.lines[pane.side].get(line_idx) else {
                 continue;
@@ -386,33 +696,96 @@ fn paint_input(pane: &InputPaint, bounds: Bounds<Pixels>, window: &mut Window, c
             if line.is_empty() {
                 continue;
             }
-            let display = if pane.show_whitespace {
-                whitespace_display(line)
-            } else {
-                line.clone()
-            };
             let ranges = highlight_ranges(&pane.model.rows[row], pane.side);
-            let runs = build_runs(
-                &display,
-                &ranges,
-                &font,
-                pane.palette.fg,
-                pane.palette.fine_bg,
-            );
-            let shaped = window.text_system().shape_line(
-                SharedString::from(display),
-                px(FONT_SIZE),
-                &runs,
-                None,
-            );
-            let _ = shaped.paint(
-                Point { x: text_x, y },
-                row_h,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            if let Some(wrapper) = wrapper.as_mut() {
+                let segments = wrapped_segments(wrapper, line, wrap_width);
+                for (seg_idx, seg) in segments.iter().enumerate() {
+                    let seg_text = &line[seg.clone()];
+                    let display = if pane.show_whitespace {
+                        whitespace_display(seg_text)
+                    } else {
+                        seg_text.to_owned()
+                    };
+                    if display.is_empty() {
+                        continue;
+                    }
+                    let base_chars = line[..seg.start].chars().count();
+                    let seg_chars = seg_text.chars().count();
+                    let seg_ranges: Vec<(usize, usize)> = ranges
+                        .iter()
+                        .filter_map(|&(start, end)| {
+                            if end <= base_chars || start >= base_chars + seg_chars {
+                                return None;
+                            }
+                            Some((
+                                start.saturating_sub(base_chars),
+                                (end - base_chars).min(seg_chars),
+                            ))
+                        })
+                        .collect();
+                    let runs = build_runs(
+                        &display,
+                        &seg_ranges,
+                        &font,
+                        pane.palette.fg,
+                        pane.palette.fine_bg,
+                    );
+                    let shaped = window.text_system().shape_line(
+                        SharedString::from(display),
+                        px(FONT_SIZE),
+                        &runs,
+                        None,
+                    );
+                    let _ = shaped.paint(
+                        Point {
+                            x: text_x,
+                            y: y + px(seg_idx as f32 * ROW_HEIGHT),
+                        },
+                        row_h,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            } else {
+                let display = if pane.show_whitespace {
+                    whitespace_display(line)
+                } else {
+                    line.clone()
+                };
+                let runs = build_runs(
+                    &display,
+                    &ranges,
+                    &font,
+                    pane.palette.fg,
+                    pane.palette.fine_bg,
+                );
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(display),
+                    px(FONT_SIZE),
+                    &runs,
+                    None,
+                );
+                let _ = shaped.paint(
+                    Point { x: text_x, y },
+                    row_h,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        }
+
+        if let Some(geom) = vertical_scrollbar(bounds, metrics.total_height(), pane.scroll_y) {
+            paint_scrollbar(&geom, true, &pane.palette, window);
+        }
+        if !pane.wrap {
+            let content_w = pane.wrap_store.borrow().side_content_widths[pane.side.min(2)];
+            if let Some(geom) = horizontal_scrollbar(bounds, content_w, pane.h_offset) {
+                paint_scrollbar(&geom, false, &pane.palette, window);
+            }
         }
     });
 }
@@ -496,13 +869,16 @@ fn paint_overview(overview: &OverviewPaint, bounds: Bounds<Pixels>, window: &mut
     ));
 }
 
+#[derive(Clone)]
 pub struct OutputPaint {
     pub model: Rc<OutputModel>,
-    pub first_row: usize,
+    pub scroll_y: f32,
     pub h_offset: f32,
     pub current_group: Option<usize>,
     pub current_output_row: Option<usize>,
     pub show_whitespace: bool,
+    pub wrap: bool,
+    pub wrap_store: Rc<RefCell<OutputWrapStore>>,
     pub editor_focused: bool,
     pub selection: Option<(EditorPos, EditorPos)>,
     pub cursor: EditorPos,
@@ -565,10 +941,29 @@ pub fn col_for_x(family: &SharedString, text: &str, rel_x: Pixels, window: &mut 
     best_col
 }
 
+/// Byte column for a point inside a wrapped output row (`rel_y` relative to
+/// the row's top, `rel_x` relative to the text origin).
+pub fn wrapped_col_for_point(
+    family: &SharedString,
+    text: &str,
+    wrap_width: Pixels,
+    rel_y: f32,
+    rel_x: Pixels,
+    window: &mut Window,
+) -> usize {
+    let mut wrapper = make_wrapper(window, family);
+    let segments = wrapped_segments(&mut wrapper, text, wrap_width);
+    let seg_idx = ((rel_y.max(0.0) / ROW_HEIGHT).floor() as usize).min(segments.len() - 1);
+    let seg = segments[seg_idx].clone();
+    let seg_text = &text[seg.clone()];
+    seg.start + col_for_x(family, seg_text, rel_x, window)
+}
+
 pub fn render_output_pane(output: OutputPaint) -> AnyElement {
+    let prepaint_output_paint = output.clone();
     canvas(
-        |_, _, _| (),
-        move |bounds, _, window, cx| paint_output(&output, bounds, window, cx),
+        move |bounds, window, cx| prepaint_output(&prepaint_output_paint, bounds, window, cx),
+        move |bounds, metrics, window, cx| paint_output(&output, &metrics, bounds, window, cx),
     )
     .size_full()
     .into_any_element()
@@ -594,17 +989,23 @@ fn source_marker(
     Some((side.label(), false))
 }
 
-fn paint_output(output: &OutputPaint, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+fn paint_output(
+    output: &OutputPaint,
+    metrics: &crate::row_metrics::RowMetrics,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     output.bounds_cell.borrow_mut().replace(bounds);
     let row_h = px(ROW_HEIGHT);
-    let visible = ((bounds.size.height / row_h).floor() as usize).max(1) + 1;
-    output.visible_cell.set(visible);
+    let visible = metrics.visible_rows(output.scroll_y, bounds.size.height.as_f32());
+    output.visible_cell.set(visible.len().max(1));
 
     let font = mono_font(&output.font_family);
-    let total_rows = output.model.rows.len();
-    let end_row = (output.first_row + visible).min(total_rows);
-    let text_x = bounds.origin.x + px(30.) - px(output.h_offset);
+    let text_x = bounds.origin.x + px(30.) - px(if output.wrap { 0.0 } else { output.h_offset });
+    let wrap_width = px(output_wrap_width(bounds.size.width.as_f32()));
     let palette = &output.palette;
+    let selection_range = output.selection;
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         window.paint_quad(quad(
@@ -615,15 +1016,19 @@ fn paint_output(output: &OutputPaint, bounds: Bounds<Pixels>, window: &mut Windo
             transparent_black(),
             BorderStyle::default(),
         ));
-        for row_idx in output.first_row..end_row {
+        let mut wrapper = output
+            .wrap
+            .then(|| make_wrapper(window, &output.font_family));
+        for row_idx in visible.clone() {
             let row = &output.model.rows[row_idx];
-            let y = bounds.origin.y + px((row_idx - output.first_row) as f32 * ROW_HEIGHT);
+            let y = bounds.origin.y + px(metrics.row_top(row_idx) - output.scroll_y);
+            let row_height = px(metrics.row_height(row_idx));
             let row_bounds = Bounds {
                 origin: Point {
                     x: bounds.origin.x,
                     y,
                 },
-                size: size(bounds.size.width, row_h),
+                size: size(bounds.size.width, row_height),
             };
             let group = &output.model.groups[row.group];
             let mut bg = palette.output_bg;
@@ -665,7 +1070,7 @@ fn paint_output(output: &OutputPaint, bounds: Bounds<Pixels>, window: &mut Windo
                     x: bounds.origin.x,
                     y,
                 },
-                size: size(px(4.), row_h),
+                size: size(px(4.), row_height),
             };
             window.paint_quad(quad(
                 bar,
@@ -728,87 +1133,146 @@ fn paint_output(output: &OutputPaint, bounds: Bounds<Pixels>, window: &mut Windo
                 );
             }
 
-            // Selection highlight for this row.
-            if let Some((sel_start, sel_end)) = output.selection
+            let segments: Vec<Range<usize>> = match wrapper.as_mut() {
+                Some(wrapper) => wrapped_segments(wrapper, &row.text, wrap_width),
+                None => single_segment(row.text.len()),
+            };
+
+            // Selection highlight for this row (per wrapped segment).
+            if let Some((sel_start, sel_end)) = selection_range
                 && row_idx >= sel_start.row
                 && row_idx <= sel_end.row
             {
                 let start_col = if row_idx == sel_start.row {
-                    sel_start.col
+                    clamp_col(&row.text, sel_start.col)
                 } else {
                     0
                 };
                 let end_col = if row_idx == sel_end.row {
-                    sel_end.col
+                    clamp_col(&row.text, sel_end.col)
                 } else {
                     row.text.len()
                 };
-                let start_col = clamp_col(&row.text, start_col);
-                let end_col = clamp_col(&row.text, end_col).max(start_col);
-                let start_x = prefix_width(window, &font, &row.text, start_col);
-                let end_x = prefix_width(window, &font, &row.text, end_col);
-                let width = (end_x - start_x).max(px(2.));
-                let sel = Bounds {
-                    origin: Point {
-                        x: text_x + start_x,
-                        y: y + px(2.),
-                    },
-                    size: size(width, row_h - px(4.)),
-                };
-                window.paint_quad(quad(
-                    sel,
-                    px(1.),
-                    palette.editor_selection,
-                    px(0.),
-                    transparent_black(),
-                    BorderStyle::default(),
-                ));
+                if row.text.is_empty() {
+                    window.paint_quad(quad(
+                        Bounds {
+                            origin: Point {
+                                x: text_x,
+                                y: y + px(2.),
+                            },
+                            size: size(px(2.), row_h - px(4.)),
+                        },
+                        px(1.),
+                        palette.editor_selection,
+                        px(0.),
+                        transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                }
+                for (seg_idx, seg) in segments.iter().enumerate() {
+                    if row.text.is_empty() {
+                        break;
+                    }
+                    let inter_start = start_col.max(seg.start);
+                    let inter_end = end_col.min(seg.end);
+                    if inter_start >= inter_end {
+                        continue;
+                    }
+                    let seg_text = &row.text[seg.clone()];
+                    let local_start = inter_start - seg.start;
+                    let local_end = inter_end - seg.start;
+                    let start_x = prefix_width(window, &font, seg_text, local_start);
+                    let end_x = prefix_width(window, &font, seg_text, local_end);
+                    let sel = Bounds {
+                        origin: Point {
+                            x: text_x + start_x,
+                            y: y + px(seg_idx as f32 * ROW_HEIGHT + 2.),
+                        },
+                        size: size((end_x - start_x).max(px(2.)), row_h - px(4.)),
+                    };
+                    window.paint_quad(quad(
+                        sel,
+                        px(1.),
+                        palette.editor_selection,
+                        px(0.),
+                        transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                }
             }
 
-            let display = if output.show_whitespace && !row.placeholder {
-                whitespace_display(&row.text)
-            } else {
-                row.text.clone()
-            };
-            if display.is_empty() {
-                continue;
+            // Text (possibly wrapped into multiple visual segments).
+            for (seg_idx, seg) in segments.iter().enumerate() {
+                let seg_text = &row.text[seg.clone()];
+                if seg_text.is_empty() {
+                    continue;
+                }
+                let display = if output.show_whitespace && !row.placeholder {
+                    whitespace_display(seg_text)
+                } else {
+                    seg_text.to_owned()
+                };
+                if display.is_empty() {
+                    continue;
+                }
+                let color = if row.conflict {
+                    palette.danger
+                } else if row.placeholder {
+                    palette.muted_fg
+                } else {
+                    palette.fg
+                };
+                let text_run = run(display.len(), &font, color, None);
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(display),
+                    px(FONT_SIZE),
+                    &[text_run],
+                    None,
+                );
+                let _ = shaped.paint(
+                    Point {
+                        x: text_x,
+                        y: y + px(seg_idx as f32 * ROW_HEIGHT),
+                    },
+                    row_h,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
-            let color = if row.conflict {
-                palette.danger
-            } else if row.placeholder {
-                palette.muted_fg
-            } else {
-                palette.fg
-            };
-            let text_run = run(display.len(), &font, color, None);
-            let shaped = window.text_system().shape_line(
-                SharedString::from(display),
-                px(FONT_SIZE),
-                &[text_run],
-                None,
-            );
-            let _ = shaped.paint(
-                Point { x: text_x, y },
-                row_h,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
         }
+
         // Caret on its own after text so it stays visible over glyphs.
         if output.editor_focused
-            && output.cursor.row >= output.first_row
-            && output.cursor.row < end_row
+            && output.cursor.row >= visible.start
+            && output.cursor.row < visible.end
+            && let Some(row) = output.model.rows.get(output.cursor.row)
         {
             let row_idx = output.cursor.row;
-            let row = &output.model.rows[row_idx];
-            let y = bounds.origin.y + px((row_idx - output.first_row) as f32 * ROW_HEIGHT);
-            let caret_x = text_x + prefix_width(window, &font, &row.text, output.cursor.col);
+            let y = bounds.origin.y + px(metrics.row_top(row_idx) - output.scroll_y);
+            let segments: Vec<Range<usize>> = match wrapper.as_mut() {
+                Some(wrapper) => wrapped_segments(wrapper, &row.text, wrap_width),
+                None => single_segment(row.text.len()),
+            };
+            let col = clamp_col(&row.text, output.cursor.col);
+            let mut seg_idx = 0usize;
+            let mut local_col = 0usize;
+            for (idx, seg) in segments.iter().enumerate() {
+                seg_idx = idx;
+                let is_last = idx + 1 == segments.len();
+                if col < seg.end || is_last || seg.is_empty() {
+                    local_col = col.saturating_sub(seg.start).min(seg.len());
+                    break;
+                }
+            }
+            let seg = &segments[seg_idx];
+            let seg_text = &row.text[seg.clone()];
+            let caret_x = text_x + prefix_width(window, &font, seg_text, local_col);
             let caret = Bounds {
                 origin: Point {
                     x: caret_x,
-                    y: y + px(2.),
+                    y: y + px(seg_idx as f32 * ROW_HEIGHT + 2.),
                 },
                 size: size(px(2.), row_h - px(4.)),
             };
@@ -820,6 +1284,16 @@ fn paint_output(output: &OutputPaint, bounds: Bounds<Pixels>, window: &mut Windo
                 transparent_black(),
                 BorderStyle::default(),
             ));
+        }
+
+        if let Some(geom) = vertical_scrollbar(bounds, metrics.total_height(), output.scroll_y) {
+            paint_scrollbar(&geom, true, palette, window);
+        }
+        if !output.wrap {
+            let content_w = output.wrap_store.borrow().content_width;
+            if let Some(geom) = horizontal_scrollbar(bounds, content_w, output.h_offset) {
+                paint_scrollbar(&geom, false, palette, window);
+            }
         }
     });
 }

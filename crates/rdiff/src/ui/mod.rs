@@ -43,8 +43,13 @@ pub fn run(session: Session, settings: Settings) -> i32 {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            let (window_w, window_h) = settings.window_size();
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1320.), px(880.)), cx)),
+                window_bounds: Some(WindowBounds::centered(
+                    None,
+                    size(px(window_w), px(window_h)),
+                    cx,
+                )),
                 window_min_size: Some(size(px(1000.), px(640.))),
                 app_id: Some("rdiff".into()),
                 ..TitleBar::window_options()

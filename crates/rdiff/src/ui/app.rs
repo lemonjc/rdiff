@@ -24,8 +24,9 @@ use gpui_kit::{
 use rdiff_core::{AlignAnchor, GlobalScope, GroupKind, Side, TextEncoding, validate_anchors};
 
 use crate::editor::{EditorError, EditorPos, OutputEditor};
+use crate::row_metrics::{InputWrapStore, OutputWrapStore};
 use crate::session::{InputSlot, LineEndingChoice, OutputEncodingChoice, Session};
-use crate::settings::{Settings, ThemePref};
+use crate::settings::{Settings, SplitOrientation, ThemePref};
 use crate::ui::paint::{self, Palette, ROW_HEIGHT};
 use crate::view_model::{InputModel, OutputModel, row_line};
 
@@ -61,11 +62,44 @@ mod actions {
             OutputUndo,
             OutputRedo,
             OutputLineBelow,
-            OutputDeleteLine
+            OutputDeleteLine,
+            CurrentDelta,
+            FirstDelta,
+            LastDelta
         ]
     );
 }
 use actions::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitKind {
+    Vertical,
+    Panes { left: usize, right: usize },
+}
+
+#[derive(Clone, Debug)]
+struct SplitDrag {
+    kind: SplitKind,
+    start: f32,
+    input_total: f32,
+    output_total: f32,
+    pane_sizes: [Option<f32>; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollKind {
+    InputV(usize),
+    InputH(usize),
+    OutputV,
+    OutputH,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScrollDrag {
+    kind: ScrollKind,
+    grab: f32,
+    geom: paint::ScrollbarGeom,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Picker {
@@ -137,9 +171,17 @@ pub struct RdiffApp {
     output_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     overview_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     first_row: usize,
+    input_scroll_y: f32,
     h_offset: f32,
     output_first_row: usize,
+    output_scroll_y: f32,
     output_h_offset: f32,
+    input_metrics: Rc<RefCell<InputWrapStore>>,
+    output_metrics: Rc<RefCell<OutputWrapStore>>,
+    word_wrap: bool,
+    show_line_numbers: bool,
+    split_drag: Option<SplitDrag>,
+    scroll_drag: Option<ScrollDrag>,
     current_row: usize,
     current_group: Option<usize>,
     current_output_row: Option<usize>,
@@ -203,11 +245,16 @@ impl RdiffApp {
             KeyBinding::new("ctrl-y", OutputRedo, Some("OutputEditor")),
             KeyBinding::new("ctrl-enter", OutputLineBelow, Some("OutputEditor")),
             KeyBinding::new("ctrl-d", OutputDeleteLine, Some("OutputEditor")),
+            KeyBinding::new("ctrl-space", CurrentDelta, None),
+            KeyBinding::new("ctrl-home", FirstDelta, None),
+            KeyBinding::new("ctrl-end", LastDelta, None),
         ]);
 
         let show_whitespace_chars = settings.show_whitespace_chars;
         let highlight_whitespace_delta = settings.highlight_whitespace_delta;
         let auto_advance = settings.auto_advance;
+        let word_wrap = settings.word_wrap;
+        let show_line_numbers = settings.show_line_numbers;
         let lines = lines_from_session(&session);
         let model = Rc::new(InputModel::build(
             &session.rows,
@@ -223,6 +270,16 @@ impl RdiffApp {
         } else {
             None
         };
+        let input_metrics = Rc::new(RefCell::new(InputWrapStore::new(session.rows.len())));
+        let output_metrics = Rc::new(RefCell::new(OutputWrapStore::new(
+            output_model
+                .as_ref()
+                .map(|model| model.rows.len())
+                .unwrap_or(0),
+        )));
+        input_metrics.borrow_mut().wrap = word_wrap;
+        input_metrics.borrow_mut().show_line_numbers = show_line_numbers;
+        output_metrics.borrow_mut().wrap = word_wrap;
 
         let regex_value = settings.regex_auto_merge.clone();
         let regex_input = cx.new(|cx| {
@@ -246,9 +303,17 @@ impl RdiffApp {
             output_bounds: Rc::new(RefCell::new(None)),
             overview_bounds: Rc::new(RefCell::new(None)),
             first_row: 0,
+            input_scroll_y: 0.0,
             h_offset: 0.0,
             output_first_row: 0,
+            output_scroll_y: 0.0,
             output_h_offset: 0.0,
+            input_metrics,
+            output_metrics,
+            word_wrap,
+            show_line_numbers,
+            split_drag: None,
+            scroll_drag: None,
             current_row: 0,
             current_group: None,
             current_output_row: None,
@@ -442,6 +507,59 @@ impl RdiffApp {
 
     fn refresh_lines(&mut self) {
         self.lines = lines_from_session(&self.session);
+        let mut store = self.input_metrics.borrow_mut();
+        store.data_version = store.data_version.wrapping_add(1);
+    }
+
+    fn visible_input_sides(&self) -> [bool; 3] {
+        let mut visible = [false; 3];
+        let count = self.session.inputs.len().min(3);
+        for (side, flag) in visible.iter_mut().enumerate().take(count) {
+            *flag = !self.settings.pane_is_hidden(side);
+        }
+        visible
+    }
+
+    fn input_viewport_height(&self) -> f32 {
+        let bounds = self.input_bounds.borrow();
+        let visible = self.visible_input_sides();
+        let mut min: Option<f32> = None;
+        for side in 0..3 {
+            if !visible[side] {
+                continue;
+            }
+            if let Some(b) = bounds[side] {
+                let h = b.size.height.as_f32();
+                if h > 1.0 {
+                    min = Some(min.map_or(h, |current: f32| current.min(h)));
+                }
+            }
+        }
+        min.unwrap_or(220.0)
+    }
+
+    fn output_viewport_height(&self) -> f32 {
+        self.output_bounds
+            .borrow()
+            .map(|b| b.size.height.as_f32())
+            .filter(|h| *h > 1.0)
+            .unwrap_or(160.0)
+    }
+
+    fn input_max_h_scroll(&self, side: usize) -> f32 {
+        let Some(bounds) = self.input_bounds.borrow()[side.min(2)] else {
+            return 0.0;
+        };
+        let content = self.input_metrics.borrow().side_content_widths[side.min(2)];
+        (content - bounds.size.width.as_f32()).max(0.0)
+    }
+
+    fn output_max_h_scroll(&self) -> f32 {
+        let Some(bounds) = *self.output_bounds.borrow() else {
+            return 0.0;
+        };
+        let content = self.output_metrics.borrow().content_width;
+        (content - bounds.size.width.as_f32()).max(0.0)
     }
 
     fn sync_models(&mut self, _cx: &mut Context<Self>) {
@@ -462,27 +580,44 @@ impl RdiffApp {
         let rows = self.model.rows.len();
         if rows == 0 {
             self.current_row = 0;
+            self.input_scroll_y = 0.0;
             self.first_row = 0;
-        } else {
-            if self.current_row >= rows {
-                self.current_row = rows - 1;
-            }
-            if self.first_row >= rows {
-                self.first_row = rows - 1;
-            }
+        } else if self.current_row >= rows {
+            self.current_row = rows - 1;
+        }
+        let visible = self.visible_input_sides();
+        let input_metrics = {
+            let mut store = self.input_metrics.borrow_mut();
+            store.set_visible(visible, rows);
+            store.recompute_combined(rows);
+            store.metrics.clone()
+        };
+        let input_viewport = self.input_viewport_height();
+        self.input_scroll_y = input_metrics.clamp_scroll(self.input_scroll_y, input_viewport);
+        self.first_row = input_metrics.row_at_y(self.input_scroll_y).unwrap_or(0);
+
+        let out_rows = self
+            .output_model
+            .as_ref()
+            .map(|model| model.rows.len())
+            .unwrap_or(0);
+        {
+            let mut store = self.output_metrics.borrow_mut();
+            store.data_version = store.data_version.wrapping_add(1);
+            store.recompute_combined(out_rows);
         }
         if let Some(model) = &self.output_model {
             let count = model.groups.len();
             if self.current_group.is_none_or(|group| group >= count) {
                 self.current_group = if count == 0 { None } else { Some(0) };
             }
-            let out_rows = model.rows.len();
             if out_rows == 0 {
+                self.output_scroll_y = 0.0;
                 self.output_first_row = 0;
                 self.current_output_row = None;
             } else {
-                if self.output_first_row >= out_rows {
-                    self.output_first_row = out_rows - 1;
+                if self.output_scroll_y <= 0.0 {
+                    self.output_first_row = 0;
                 }
                 if self.current_output_row.is_none_or(|row| row >= out_rows) {
                     self.current_output_row = self.current_group.map(|g| model.group_first_row(g));
@@ -491,6 +626,18 @@ impl RdiffApp {
         } else {
             self.current_group = None;
             self.current_output_row = None;
+            self.output_scroll_y = 0.0;
+            self.output_first_row = 0;
+        }
+        let output_viewport = self.output_viewport_height();
+        {
+            let store = self.output_metrics.borrow();
+            if out_rows > 0 {
+                self.output_scroll_y = store
+                    .metrics
+                    .clamp_scroll(self.output_scroll_y, output_viewport);
+                self.output_first_row = store.metrics.row_at_y(self.output_scroll_y).unwrap_or(0);
+            }
         }
     }
 
@@ -498,8 +645,10 @@ impl RdiffApp {
     /// first row.
     fn pick_initial_selection(&mut self) {
         self.first_row = 0;
+        self.input_scroll_y = 0.0;
         self.h_offset = 0.0;
         self.output_first_row = 0;
+        self.output_scroll_y = 0.0;
         self.output_h_offset = 0.0;
         self.current_row = 0;
         self.current_group = None;
@@ -900,102 +1049,102 @@ impl RdiffApp {
         self.input_visible.get().max(1)
     }
 
-    fn output_visible_rows(&self) -> usize {
-        self.output_visible.get().max(1)
-    }
-
     fn scroll_to_row(&mut self, row: usize) {
         let total = self.model.rows.len();
         if total == 0 {
             return;
         }
         let row = row.min(total - 1);
-        let visible = self.input_visible_rows();
-        if row < self.first_row {
-            self.first_row = row;
-        } else if row >= self.first_row + visible.saturating_sub(1) {
-            self.first_row = row.saturating_sub(visible.saturating_sub(1) / 2);
-        }
-        self.first_row = self.first_row.min(total.saturating_sub(1));
+        let viewport = self.input_viewport_height();
+        let store = self.input_metrics.borrow();
+        let next = store
+            .metrics
+            .scroll_to_show(self.input_scroll_y, viewport, row);
+        self.input_scroll_y = next;
+        self.first_row = store.metrics.row_at_y(next).unwrap_or(0);
     }
 
     fn scroll_output_to_group(&mut self, group: usize) {
-        let Some(model) = &self.output_model else {
+        let Some(first) = self.output_model.as_ref().and_then(|model| {
+            model
+                .rows
+                .get(model.group_first_row(group))
+                .map(|_| model.group_first_row(group))
+        }) else {
             return;
         };
-        let total = model.rows.len();
-        if total == 0 {
-            return;
-        }
-        let first = model.group_first_row(group);
-        let last = model.group_last_row(group);
-        let visible = self.output_visible_rows();
-        if first < self.output_first_row {
-            self.output_first_row = first;
-        } else if last >= self.output_first_row + visible.saturating_sub(1) {
-            self.output_first_row = first.saturating_sub(1);
-        }
-        self.output_first_row = self.output_first_row.min(total.saturating_sub(1));
+        self.scroll_output_to_row(first);
     }
 
     fn scroll_output_to_row(&mut self, row: usize) {
-        let Some(model) = &self.output_model else {
-            return;
-        };
-        let total = model.rows.len();
+        let total = self
+            .output_model
+            .as_ref()
+            .map(|model| model.rows.len())
+            .unwrap_or(0);
         if total == 0 {
             return;
         }
         let row = row.min(total - 1);
-        let visible = self.output_visible_rows();
-        if row < self.output_first_row {
-            self.output_first_row = row;
-        } else if row >= self.output_first_row + visible.saturating_sub(1) {
-            self.output_first_row = row.saturating_sub(visible.saturating_sub(1) / 2);
-        }
-        self.output_first_row = self.output_first_row.min(total.saturating_sub(1));
+        let viewport = self.output_viewport_height();
+        let store = self.output_metrics.borrow();
+        let next = store
+            .metrics
+            .scroll_to_show(self.output_scroll_y, viewport, row);
+        self.output_scroll_y = next;
+        self.output_first_row = store.metrics.row_at_y(next).unwrap_or(0);
     }
 
-    fn on_input_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+    fn on_input_scroll(&mut self, side: usize, event: &ScrollEvent, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(ROW_HEIGHT));
-        let dy = delta.y / px(ROW_HEIGHT);
-        let dx = delta.x / px(ROW_HEIGHT);
-        if event.modifiers.shift {
-            self.h_offset = (self.h_offset - dy * ROW_HEIGHT).max(0.0);
+        let dx = delta.x.as_f32();
+        let dy = delta.y.as_f32();
+        if !self.word_wrap {
+            if event.modifiers.shift {
+                self.h_offset -= dy;
+            } else if dx != 0.0 {
+                self.h_offset -= dx;
+            }
+            let max_h = self.input_max_h_scroll(side);
+            self.h_offset = self.h_offset.clamp(0.0, max_h);
         } else {
-            if dx != 0.0 {
-                self.h_offset = (self.h_offset - dx * ROW_HEIGHT).max(0.0);
-            }
-            let total = self.model.rows.len();
-            if total > 0 {
-                let visible = self.input_visible_rows();
-                let max_first = total.saturating_sub(visible.saturating_sub(1));
-                let next = self.first_row as i64 - dy.round() as i64;
-                self.first_row = next.clamp(0, max_first as i64) as usize;
-            }
+            self.h_offset = 0.0;
+        }
+        if !event.modifiers.shift {
+            let viewport = self.input_viewport_height();
+            let store = self.input_metrics.borrow();
+            let next = store
+                .metrics
+                .clamp_scroll(self.input_scroll_y - dy, viewport);
+            self.input_scroll_y = next;
+            self.first_row = store.metrics.row_at_y(next).unwrap_or(0);
         }
         cx.notify();
     }
 
     fn on_output_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(ROW_HEIGHT));
-        let dy = delta.y / px(ROW_HEIGHT);
-        let dx = delta.x / px(ROW_HEIGHT);
-        if event.modifiers.shift {
-            self.output_h_offset = (self.output_h_offset - dy * ROW_HEIGHT).max(0.0);
+        let dx = delta.x.as_f32();
+        let dy = delta.y.as_f32();
+        if !self.word_wrap {
+            if event.modifiers.shift {
+                self.output_h_offset -= dy;
+            } else if dx != 0.0 {
+                self.output_h_offset -= dx;
+            }
+            let max_h = self.output_max_h_scroll();
+            self.output_h_offset = self.output_h_offset.clamp(0.0, max_h);
         } else {
-            if dx != 0.0 {
-                self.output_h_offset = (self.output_h_offset - dx * ROW_HEIGHT).max(0.0);
-            }
-            if let Some(model) = &self.output_model {
-                let total = model.rows.len();
-                if total > 0 {
-                    let visible = self.output_visible_rows();
-                    let max_first = total.saturating_sub(visible.saturating_sub(1));
-                    let next = self.output_first_row as i64 - dy.round() as i64;
-                    self.output_first_row = next.clamp(0, max_first as i64) as usize;
-                }
-            }
+            self.output_h_offset = 0.0;
+        }
+        if !event.modifiers.shift {
+            let viewport = self.output_viewport_height();
+            let store = self.output_metrics.borrow();
+            let next = store
+                .metrics
+                .clamp_scroll(self.output_scroll_y - dy, viewport);
+            self.output_scroll_y = next;
+            self.output_first_row = store.metrics.row_at_y(next).unwrap_or(0);
         }
         cx.notify();
     }
@@ -1093,14 +1242,17 @@ impl RdiffApp {
         let Some(bounds) = self.input_bounds.borrow()[side] else {
             return;
         };
+        if self.try_start_input_scroll_drag(side, bounds, event.position, cx) {
+            return;
+        }
         if self.model.rows.is_empty() {
             return;
         }
-        let offset = (event.position.y - bounds.origin.y) / px(ROW_HEIGHT);
-        if offset < 0.0 {
+        let content_y = (event.position.y - bounds.origin.y).as_f32() + self.input_scroll_y;
+        let metrics = self.input_metrics.borrow().metrics.clone();
+        let Some(row) = metrics.row_at_y(content_y) else {
             return;
-        }
-        let row = self.first_row + offset.floor() as usize;
+        };
         let row = row.min(self.model.rows.len() - 1);
         self.select_row(row, event.modifiers.shift, cx);
         cx.notify();
@@ -1117,13 +1269,17 @@ impl RdiffApp {
         if model.rows.is_empty() {
             return None;
         }
-        let offset = (position.y - bounds.origin.y) / px(ROW_HEIGHT);
-        let row = if offset < 0.0 {
-            self.output_first_row
-        } else {
-            (self.output_first_row + offset.floor() as usize).min(model.rows.len() - 1)
-        };
-        let rel_x = position.x - (bounds.origin.x + px(30.) - px(self.output_h_offset));
+        let metrics = self.output_metrics.borrow().metrics.clone();
+        let content_y = (position.y - bounds.origin.y).as_f32() + self.output_scroll_y;
+        let row = metrics.row_at_y(content_y)?.min(model.rows.len() - 1);
+        let rel_y_in_row = (content_y - metrics.row_top(row)).max(0.0);
+        let rel_x = position.x
+            - (bounds.origin.x + px(30.)
+                - px(if self.word_wrap {
+                    0.0
+                } else {
+                    self.output_h_offset
+                }));
         let rows = self
             .session
             .doc
@@ -1137,7 +1293,19 @@ impl RdiffApp {
             .and_then(|doc| crate::editor::row_text(doc, &rows, row))
             .unwrap_or_default();
         let family = cx.theme().mono_font_family.clone();
-        let col = paint::col_for_x(&family, &text, rel_x, window);
+        let col = if self.word_wrap {
+            let wrap_width = paint::output_wrap_width(bounds.size.width.as_f32());
+            paint::wrapped_col_for_point(
+                &family,
+                &text,
+                px(wrap_width),
+                rel_y_in_row,
+                rel_x,
+                window,
+            )
+        } else {
+            paint::col_for_x(&family, &text, rel_x, window)
+        };
         Some(EditorPos { row, col })
     }
 
@@ -1147,6 +1315,12 @@ impl RdiffApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let output_bounds = *self.output_bounds.borrow();
+        if let Some(bounds) = output_bounds
+            && self.try_start_output_scroll_drag(bounds, event.position, cx)
+        {
+            return;
+        }
         let Some(pos) = self.output_pos_for_point(event.position, window, cx) else {
             return;
         };
@@ -1501,6 +1675,11 @@ impl RdiffApp {
             cx.notify();
             return;
         }
+        {
+            let mut store = self.input_metrics.borrow_mut();
+            store.data_version = store.data_version.wrapping_add(1);
+            store.invalidate_widths();
+        }
         if self.session.merge_active() {
             self.mark_unsaved();
         }
@@ -1578,6 +1757,529 @@ impl RdiffApp {
         }
         self.sync_cursor_to_output_row();
         self.scroll_output_to_row(self.editor.cursor.row);
+        cx.notify();
+    }
+
+    // ---- layout, wrapping and scrollbars ----
+
+    fn toggle_word_wrap(&mut self, cx: &mut Context<Self>) {
+        let input_top = self
+            .input_metrics
+            .borrow()
+            .metrics
+            .row_at_y(self.input_scroll_y)
+            .unwrap_or(0);
+        let output_top = self
+            .output_metrics
+            .borrow()
+            .metrics
+            .row_at_y(self.output_scroll_y)
+            .unwrap_or(0);
+        self.word_wrap = !self.word_wrap;
+        self.settings.word_wrap = self.word_wrap;
+        self.settings.save();
+        self.h_offset = 0.0;
+        self.output_h_offset = 0.0;
+        {
+            let mut store = self.input_metrics.borrow_mut();
+            store.wrap = self.word_wrap;
+            store.invalidate_widths();
+            let rows = self.model.rows.len();
+            store.recompute_combined(rows);
+            let metrics = store.metrics.clone();
+            let top = input_top.min(metrics.row_count().saturating_sub(1));
+            self.input_scroll_y = metrics.row_top(top);
+            self.first_row = top;
+        }
+        {
+            let mut store = self.output_metrics.borrow_mut();
+            store.wrap = self.word_wrap;
+            store.invalidate();
+            let rows = self
+                .output_model
+                .as_ref()
+                .map(|model| model.rows.len())
+                .unwrap_or(0);
+            store.recompute_combined(rows);
+            let metrics = store.metrics.clone();
+            let top = output_top.min(metrics.row_count().saturating_sub(1));
+            self.output_scroll_y = metrics.row_top(top);
+            self.output_first_row = top;
+        }
+        cx.notify();
+    }
+
+    fn toggle_line_numbers(&mut self, cx: &mut Context<Self>) {
+        self.show_line_numbers = !self.show_line_numbers;
+        self.settings.show_line_numbers = self.show_line_numbers;
+        self.settings.save();
+        {
+            let mut store = self.input_metrics.borrow_mut();
+            store.show_line_numbers = self.show_line_numbers;
+            store.invalidate_widths();
+        }
+        cx.notify();
+    }
+
+    fn toggle_split_orientation(&mut self, cx: &mut Context<Self>) {
+        self.settings.split_orientation = match self.settings.split_orientation {
+            SplitOrientation::SideBySide => SplitOrientation::Stacked,
+            SplitOrientation::Stacked => SplitOrientation::SideBySide,
+        };
+        self.settings.save();
+        self.input_metrics.borrow_mut().invalidate_widths();
+        cx.notify();
+    }
+
+    fn toggle_pane_visibility(&mut self, side: usize, cx: &mut Context<Self>) {
+        if side >= self.session.inputs.len() {
+            return;
+        }
+        let top = self
+            .input_metrics
+            .borrow()
+            .metrics
+            .row_at_y(self.input_scroll_y)
+            .unwrap_or(0);
+        self.settings.toggle_pane_hidden(side);
+        self.settings.save();
+        let visible = self.visible_input_sides();
+        let rows = self.model.rows.len();
+        {
+            let mut store = self.input_metrics.borrow_mut();
+            store.set_visible(visible, rows);
+            store.recompute_combined(rows);
+            let metrics = store.metrics.clone();
+            let top = top.min(metrics.row_count().saturating_sub(1));
+            self.input_scroll_y = metrics.row_top(top);
+            self.first_row = top;
+        }
+        if self.settings.pane_is_hidden(self.active_pane)
+            && let Some(next) =
+                (0..self.session.inputs.len()).find(|side| !self.settings.pane_is_hidden(*side))
+        {
+            self.active_pane = next;
+        }
+        cx.notify();
+    }
+
+    fn reset_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.reset_layout_defaults();
+        self.settings.save();
+        self.input_metrics.borrow_mut().invalidate_widths();
+        self.output_metrics.borrow_mut().invalidate();
+        window.resize(gpui_kit::size(px(1320.), px(880.)));
+        cx.notify();
+    }
+
+    fn try_start_input_scroll_drag(
+        &mut self,
+        side: usize,
+        bounds: Bounds<Pixels>,
+        position: gpui_kit::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let side = side.min(2);
+        let metrics = self.input_metrics.borrow().metrics.clone();
+        if let Some(geom) =
+            paint::vertical_scrollbar(bounds, metrics.total_height(), self.input_scroll_y)
+            && point_in_bounds(geom.track, position)
+        {
+            let grab = if point_in_bounds(geom.thumb, position) {
+                (position.y - geom.thumb.origin.y).as_f32()
+            } else {
+                geom.thumb.size.height.as_f32() / 2.0
+            };
+            self.scroll_drag = Some(ScrollDrag {
+                kind: ScrollKind::InputV(side),
+                grab,
+                geom,
+            });
+            self.apply_scroll_drag(position, cx);
+            return true;
+        }
+        if !self.word_wrap {
+            let content_w = self.input_metrics.borrow().side_content_widths[side];
+            if let Some(geom) = paint::horizontal_scrollbar(bounds, content_w, self.h_offset)
+                && point_in_bounds(geom.track, position)
+            {
+                let grab = if point_in_bounds(geom.thumb, position) {
+                    (position.x - geom.thumb.origin.x).as_f32()
+                } else {
+                    geom.thumb.size.width.as_f32() / 2.0
+                };
+                self.scroll_drag = Some(ScrollDrag {
+                    kind: ScrollKind::InputH(side),
+                    grab,
+                    geom,
+                });
+                self.apply_scroll_drag(position, cx);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn try_start_output_scroll_drag(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        position: gpui_kit::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let metrics = self.output_metrics.borrow().metrics.clone();
+        if let Some(geom) =
+            paint::vertical_scrollbar(bounds, metrics.total_height(), self.output_scroll_y)
+            && point_in_bounds(geom.track, position)
+        {
+            let grab = if point_in_bounds(geom.thumb, position) {
+                (position.y - geom.thumb.origin.y).as_f32()
+            } else {
+                geom.thumb.size.height.as_f32() / 2.0
+            };
+            self.scroll_drag = Some(ScrollDrag {
+                kind: ScrollKind::OutputV,
+                grab,
+                geom,
+            });
+            self.apply_scroll_drag(position, cx);
+            return true;
+        }
+        if !self.word_wrap {
+            let content_w = self.output_metrics.borrow().content_width;
+            if let Some(geom) = paint::horizontal_scrollbar(bounds, content_w, self.output_h_offset)
+                && point_in_bounds(geom.track, position)
+            {
+                let grab = if point_in_bounds(geom.thumb, position) {
+                    (position.x - geom.thumb.origin.x).as_f32()
+                } else {
+                    geom.thumb.size.width.as_f32() / 2.0
+                };
+                self.scroll_drag = Some(ScrollDrag {
+                    kind: ScrollKind::OutputH,
+                    grab,
+                    geom,
+                });
+                self.apply_scroll_drag(position, cx);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn apply_scroll_drag(&mut self, position: gpui_kit::Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.scroll_drag else {
+            return;
+        };
+        match drag.kind {
+            ScrollKind::InputV(_) | ScrollKind::OutputV => {
+                let track_top = drag.geom.track.origin.y.as_f32();
+                let track_len = drag.geom.track.size.height.as_f32();
+                let thumb_len = drag.geom.thumb.size.height.as_f32();
+                let travel = (track_len - thumb_len).max(0.001);
+                let thumb_top = (position.y.as_f32() - track_top - drag.grab).clamp(0.0, travel);
+                let scroll = (thumb_top / travel) * drag.geom.max_scroll;
+                if drag.kind == ScrollKind::OutputV {
+                    self.output_scroll_y = scroll;
+                    self.output_first_row = self
+                        .output_metrics
+                        .borrow()
+                        .metrics
+                        .row_at_y(scroll)
+                        .unwrap_or(0);
+                } else {
+                    self.input_scroll_y = scroll;
+                    self.first_row = self
+                        .input_metrics
+                        .borrow()
+                        .metrics
+                        .row_at_y(scroll)
+                        .unwrap_or(0);
+                }
+            }
+            ScrollKind::InputH(_) => {
+                let track_left = drag.geom.track.origin.x.as_f32();
+                let track_len = drag.geom.track.size.width.as_f32();
+                let thumb_len = drag.geom.thumb.size.width.as_f32();
+                let travel = (track_len - thumb_len).max(0.001);
+                let thumb_left = (position.x.as_f32() - track_left - drag.grab).clamp(0.0, travel);
+                self.h_offset = (thumb_left / travel) * drag.geom.max_scroll;
+            }
+            ScrollKind::OutputH => {
+                let track_left = drag.geom.track.origin.x.as_f32();
+                let track_len = drag.geom.track.size.width.as_f32();
+                let thumb_len = drag.geom.thumb.size.width.as_f32();
+                let travel = (track_len - thumb_len).max(0.001);
+                let thumb_left = (position.x.as_f32() - track_left - drag.grab).clamp(0.0, travel);
+                self.output_h_offset = (thumb_left / travel) * drag.geom.max_scroll;
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_pane_split_drag(
+        &mut self,
+        left: usize,
+        right: usize,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let horizontal = self.settings.split_orientation == SplitOrientation::SideBySide;
+        let visible = self.visible_input_sides();
+        let mut sizes = [None; 3];
+        {
+            let bounds = self.input_bounds.borrow();
+            for side in 0..3 {
+                if visible[side]
+                    && let Some(b) = bounds[side]
+                {
+                    sizes[side] = Some(if horizontal {
+                        b.size.width.as_f32()
+                    } else {
+                        b.size.height.as_f32()
+                    });
+                }
+            }
+        }
+        let start = if horizontal {
+            event.position.x.as_f32()
+        } else {
+            event.position.y.as_f32()
+        };
+        self.split_drag = Some(SplitDrag {
+            kind: SplitKind::Panes { left, right },
+            start,
+            input_total: 0.0,
+            output_total: 0.0,
+            pane_sizes: sizes,
+        });
+        self.cancel_pending_advance();
+        cx.notify();
+    }
+
+    fn start_vertical_split_drag(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let out_total = self
+            .output_bounds
+            .borrow()
+            .map(|b| b.size.height.as_f32() + 32.0)
+            .unwrap_or(220.0);
+        let in_total = {
+            let bounds = self.input_bounds.borrow();
+            let visible = self.visible_input_sides();
+            let mut total = 0.0f32;
+            let mut count = 0usize;
+            if self.settings.split_orientation == SplitOrientation::SideBySide {
+                for side in 0..3 {
+                    if visible[side]
+                        && let Some(b) = bounds[side]
+                    {
+                        total = b.size.height.as_f32() + 32.0;
+                        break;
+                    }
+                }
+            } else {
+                for side in 0..3 {
+                    if visible[side]
+                        && let Some(b) = bounds[side]
+                    {
+                        total += b.size.height.as_f32() + 32.0;
+                        count += 1;
+                    }
+                }
+                if count > 1 {
+                    total += 5.0 * (count as f32 - 1.0);
+                }
+            }
+            if total > 1.0 { total } else { 500.0 }
+        };
+        self.split_drag = Some(SplitDrag {
+            kind: SplitKind::Vertical,
+            start: event.position.y.as_f32(),
+            input_total: in_total,
+            output_total: out_total,
+            pane_sizes: [None; 3],
+        });
+        self.cancel_pending_advance();
+        cx.notify();
+    }
+
+    fn on_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        if let Some(drag) = self.split_drag.clone() {
+            match drag.kind {
+                SplitKind::Vertical => {
+                    let delta = event.position.y.as_f32() - drag.start;
+                    let total = (drag.input_total + drag.output_total).max(1.0);
+                    let max_out = (total - 140.0).max(120.0);
+                    let new_out = (drag.output_total - delta).clamp(120.0, max_out);
+                    self.settings.layout_output_ratio = (new_out / total).clamp(0.12, 0.6);
+                    cx.notify();
+                }
+                SplitKind::Panes { left, right } => {
+                    let horizontal =
+                        self.settings.split_orientation == SplitOrientation::SideBySide;
+                    let coord = if horizontal {
+                        event.position.x.as_f32()
+                    } else {
+                        event.position.y.as_f32()
+                    };
+                    let delta = coord - drag.start;
+                    let mut sizes = drag.pane_sizes;
+                    let left_size = sizes[left].unwrap_or(1.0);
+                    let right_size = sizes[right].unwrap_or(1.0);
+                    let pair = (left_size + right_size).max(2.0);
+                    let new_left = (left_size + delta).clamp(60.0, pair - 60.0);
+                    sizes[left] = Some(new_left);
+                    sizes[right] = Some(pair - new_left);
+                    let visible = self.visible_input_sides();
+                    let total: f32 = sizes
+                        .iter()
+                        .enumerate()
+                        .filter(|(side, _)| visible[*side])
+                        .filter_map(|(_, size)| *size)
+                        .sum();
+                    if total > 0.0 {
+                        let count = self.session.inputs.len().min(3);
+                        let mut ratios: Vec<f32> = (0..count)
+                            .map(|side| self.settings.pane_ratio(side))
+                            .collect();
+                        for side in 0..count {
+                            if visible[side]
+                                && let Some(size) = sizes[side]
+                            {
+                                ratios[side] = size / total;
+                            }
+                        }
+                        self.settings.layout_pane_ratios = ratios;
+                    }
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if self.scroll_drag.is_some() {
+            self.apply_scroll_drag(event.position, cx);
+            return;
+        }
+        let _ = window;
+    }
+
+    fn on_root_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut saved = false;
+        if self.split_drag.take().is_some() {
+            self.settings.save();
+            saved = true;
+        }
+        if self.scroll_drag.take().is_some() {
+            cx.notify();
+        }
+        if self.editor.dragging {
+            self.editor.dragging = false;
+            cx.notify();
+        }
+        let _ = saved;
+    }
+
+    fn on_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open()
+            || self.output_focus.is_focused(window)
+            || self.session.inputs.is_empty()
+        {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.alt {
+            return;
+        }
+        let total = self.model.rows.len();
+        if total == 0 {
+            return;
+        }
+        let visible = self.input_visible_rows().max(1) as i64;
+        let current = self.current_row.min(total - 1) as i64;
+        let target = match key {
+            "up" => (current - 1).max(0) as usize,
+            "down" => (current + 1).min(total as i64 - 1) as usize,
+            "pageup" => (current - visible).max(0) as usize,
+            "pagedown" => (current + visible).min(total as i64 - 1) as usize,
+            "home" => 0,
+            "end" => total - 1,
+            _ => return,
+        };
+        self.select_row(target, false, cx);
+        self.scroll_to_row(target);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn jump_first_delta(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = (0..self.model.rows.len())
+            .find(|row| self.model.changed[*row] || self.model.conflict[*row])
+        else {
+            self.toast = Some("没有差异".to_owned());
+            cx.notify();
+            return;
+        };
+        self.select_row(row, false, cx);
+        self.scroll_to_row(row);
+        cx.notify();
+    }
+
+    fn jump_last_delta(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = (0..self.model.rows.len())
+            .rev()
+            .find(|row| self.model.changed[*row] || self.model.conflict[*row])
+        else {
+            self.toast = Some("没有差异".to_owned());
+            cx.notify();
+            return;
+        };
+        self.select_row(row, false, cx);
+        self.scroll_to_row(row);
+        cx.notify();
+    }
+
+    fn jump_current_delta(&mut self, cx: &mut Context<Self>) {
+        if self.model.rows.is_empty() {
+            return;
+        }
+        let target = if self.model.merge
+            && let Some(group) = self.current_group
+            && let Some(meta) = self.model.groups.get(group)
+        {
+            Some(meta.rows.start)
+        } else if self.current_row < self.model.rows.len()
+            && (self.model.changed[self.current_row] || self.model.conflict[self.current_row])
+        {
+            Some(self.current_row)
+        } else {
+            (self.current_row..self.model.rows.len())
+                .find(|row| self.model.changed[*row] || self.model.conflict[*row])
+        };
+        let Some(row) = target else {
+            self.toast = Some("当前没有差异".to_owned());
+            cx.notify();
+            return;
+        };
+        self.select_row(row, false, cx);
+        self.scroll_to_row(row);
         cx.notify();
     }
 
@@ -1898,7 +2600,15 @@ impl RdiffApp {
         self.write_output_to(&path, cx);
     }
 
-    fn should_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let viewport = window.viewport_size();
+        let width = viewport.width.as_f32();
+        let height = viewport.height.as_f32();
+        if width >= 800.0 && height >= 500.0 {
+            self.settings.window_width = width;
+            self.settings.window_height = height;
+            self.settings.save();
+        }
         if self.is_merge() && !self.saved_ok.get() {
             self.modal = Some(Modal::CloseConfirm);
             cx.notify();
@@ -2418,7 +3128,8 @@ impl RdiffApp {
         let theme_label = self.theme_label();
         let has_selection = self.selection.is_some();
         let anchor_count = self.manual_anchors.len();
-        let has_diff_rows = self.model.changed.iter().any(|changed| *changed);
+        let has_diff_rows = self.model.changed.iter().any(|changed| *changed)
+            || self.model.conflict.iter().any(|conflict| *conflict);
 
         h_flex()
             .h_9()
@@ -2496,6 +3207,26 @@ impl RdiffApp {
                     .label("下一个差异")
                     .disabled(!has_diff_rows)
                     .on_click(cx.listener(|this, _, _window, cx| this.nav_delta(1, cx))),
+            )
+            .child(
+                Button::new("current-delta-btn")
+                    .small()
+                    .label("当前差异")
+                    .on_click(cx.listener(|this, _, _window, cx| this.jump_current_delta(cx))),
+            )
+            .child(
+                Button::new("first-delta-btn")
+                    .small()
+                    .label("首个差异")
+                    .disabled(!has_diff_rows)
+                    .on_click(cx.listener(|this, _, _window, cx| this.jump_first_delta(cx))),
+            )
+            .child(
+                Button::new("last-delta-btn")
+                    .small()
+                    .label("末个差异")
+                    .disabled(!has_diff_rows)
+                    .on_click(cx.listener(|this, _, _window, cx| this.jump_last_delta(cx))),
             )
             .child(div().flex_1())
             .child(
@@ -2733,12 +3464,15 @@ impl RdiffApp {
             model: self.model.clone(),
             lines: self.lines.clone(),
             side,
-            first_row: self.first_row,
+            scroll_y: self.input_scroll_y,
             h_offset: self.h_offset,
             current_row: Some(self.current_row),
             selection: self.selection,
             show_whitespace: self.show_whitespace_chars,
             highlight_whitespace_delta: self.highlight_whitespace_delta,
+            show_line_numbers: self.show_line_numbers,
+            wrap: self.word_wrap,
+            wrap_store: self.input_metrics.clone(),
             font_family: mono.clone(),
             palette: *palette,
             bounds_cell: self.input_bounds.clone(),
@@ -2758,8 +3492,8 @@ impl RdiffApp {
                     .min_h_0()
                     .overflow_hidden()
                     .child(paint::render_input_pane(paint_data))
-                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
-                        this.on_input_scroll(event, cx)
+                    .on_scroll(cx.listener(move |this, event: &ScrollEvent, _window, cx| {
+                        this.on_input_scroll(side, event, cx)
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2844,11 +3578,9 @@ impl RdiffApp {
                     this.on_overview_click(event, window, cx)
                 }),
             )
-            .on_scroll(
-                cx.listener(|this, event: &ScrollEvent, _window, cx| {
-                    this.on_input_scroll(event, cx)
-                }),
-            )
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                this.on_input_scroll(0, event, cx)
+            }))
             .into_any_element()
     }
 
@@ -2947,11 +3679,13 @@ impl RdiffApp {
 
         let paint_data = paint::OutputPaint {
             model,
-            first_row: self.output_first_row,
+            scroll_y: self.output_scroll_y,
             h_offset: self.output_h_offset,
             current_group: self.current_group,
             current_output_row: self.current_output_row,
             show_whitespace: self.show_whitespace_chars,
+            wrap: self.word_wrap,
+            wrap_store: self.output_metrics.clone(),
             editor_focused,
             selection,
             cursor,
@@ -2962,8 +3696,8 @@ impl RdiffApp {
         };
 
         v_flex()
-            .h(px(236.))
-            .flex_none()
+            .flex_1()
+            .min_h_0()
             .border_t_1()
             .border_color(cx.theme().border)
             .child(header)
@@ -3041,23 +3775,164 @@ impl RdiffApp {
             return self.render_binary_notice(cx);
         }
         let count = self.session.inputs.len();
-        let pane_count = count.max(2);
-        let mut panes = h_flex().flex_1().min_w_0().min_h_0().items_stretch();
-        for side in 0..pane_count {
-            if side < count {
-                panes = panes.child(self.render_input_pane(side, palette, mono, cx));
+        let visible_sides = self.visible_input_sides();
+        {
+            let rows = self.model.rows.len();
+            let mut store = self.input_metrics.borrow_mut();
+            store.set_visible(visible_sides, rows);
+            store.recompute_combined(rows);
+        }
+        let orientation = self.settings.split_orientation;
+        let mut panes = match orientation {
+            SplitOrientation::SideBySide => h_flex().flex_1().min_w_0().min_h_0().items_stretch(),
+            SplitOrientation::Stacked => v_flex().flex_1().min_w_0().min_h_0(),
+        };
+        if count == 1 {
+            let pane0 = if visible_sides[0] {
+                self.render_input_pane(0, palette, mono, cx)
             } else {
-                panes = panes.child(self.render_placeholder_pane(side, palette, cx));
+                self.render_hidden_panes_notice(cx)
+            };
+            panes = panes
+                .child(div().flex_1().min_w_0().min_h_0().flex().child(pane0))
+                .child(self.render_placeholder_pane(1, palette, cx));
+        } else {
+            let visible_list: Vec<usize> = (0..count).filter(|side| visible_sides[*side]).collect();
+            if visible_list.is_empty() {
+                panes = panes.child(
+                    v_flex().flex_1().items_center().justify_center().child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("所有输入窗格已隐藏（可在选项…中重新显示）"),
+                    ),
+                );
+            } else {
+                for (idx, side) in visible_list.iter().enumerate() {
+                    if idx > 0 {
+                        let prev = visible_list[idx - 1];
+                        panes =
+                            panes.child(self.render_pane_splitter(prev, *side, orientation, cx));
+                    }
+                    let weight = self.settings.pane_ratio(*side).max(0.01);
+                    let pane = self.render_input_pane(*side, palette, mono, cx);
+                    panes = panes.child(
+                        div()
+                            .flex_grow(weight)
+                            .flex_basis(px(0.))
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .child(pane),
+                    );
+                }
             }
         }
-        panes = panes.child(self.render_overview(palette, cx));
+        let panes_row = h_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .items_stretch()
+            .child(panes)
+            .child(self.render_overview(palette, cx));
 
         let mut column = v_flex().flex_1().min_w_0().min_h_0();
-        column = column.child(div().flex_1().min_h_0().flex().child(panes));
         if self.is_merge() {
-            column = column.child(self.render_output_area(palette, mono, window, cx));
+            let ratio = self.settings.output_ratio();
+            let input_ratio = (1.0 - ratio).max(0.1);
+            column = column
+                .child(
+                    div()
+                        .flex_grow(input_ratio)
+                        .flex_basis(px(0.))
+                        .min_h_0()
+                        .flex()
+                        .child(panes_row),
+                )
+                .child(self.render_vertical_splitter(cx))
+                .child(
+                    div()
+                        .flex_grow(ratio)
+                        .flex_basis(px(0.))
+                        .min_h_0()
+                        .flex()
+                        .child(self.render_output_area(palette, mono, window, cx)),
+                );
+        } else {
+            column = column.child(panes_row);
         }
         column.into_any_element()
+    }
+
+    fn render_hidden_panes_notice(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("输入窗格已隐藏（可在选项…中重新显示）"),
+            )
+            .into_any_element()
+    }
+
+    fn render_vertical_splitter(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .id("vertical-splitter")
+            .h(px(5.))
+            .w_full()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .bg(cx.theme().background)
+            .child(div().h(px(1.)).w_full().bg(cx.theme().border))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    this.start_vertical_split_drag(event, cx)
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn render_pane_splitter(
+        &mut self,
+        left: usize,
+        right: usize,
+        orientation: SplitOrientation,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let splitter = match orientation {
+            SplitOrientation::SideBySide => div()
+                .h_full()
+                .w(px(5.))
+                .flex_none()
+                .flex()
+                .justify_center()
+                .bg(cx.theme().background)
+                .child(div().w(px(1.)).h_full().bg(cx.theme().border)),
+            SplitOrientation::Stacked => div()
+                .w_full()
+                .h(px(5.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .bg(cx.theme().background)
+                .child(div().h(px(1.)).w_full().bg(cx.theme().border)),
+        };
+        splitter
+            .id(format!("pane-splitter-{left}-{right}"))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    this.start_pane_split_drag(left, right, event, cx)
+                }),
+            )
+            .into_any_element()
     }
 
     fn render_empty_state(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -3199,8 +4074,10 @@ impl RdiffApp {
                     .text_color(cx.theme().muted_foreground)
                     .child(if left_extra.is_empty() {
                         mode
-                    } else {
+                    } else if self.session.inputs.is_empty() {
                         format!("{mode} · {left_extra}")
+                    } else {
+                        format!("{mode} · {left_extra} · ↑↓/PgUp/PgDn 导航")
                     }),
             )
             .right(
@@ -3612,6 +4489,83 @@ impl RdiffApp {
                             ),
                     ),
             )
+            .child(div().border_t_1().border_color(cx.theme().border))
+            .child(div().text_xs().font_medium().child("布局与显示"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().text_xs().child("自动换行（长行折行）"))
+                    .child(
+                        Button::new("opt-word-wrap-btn")
+                            .small()
+                            .label(if self.word_wrap { "开" } else { "关" })
+                            .toggled(self.word_wrap)
+                            .on_click(
+                                cx.listener(|this, _, _window, cx| this.toggle_word_wrap(cx)),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().text_xs().child("显示行号"))
+                    .child(
+                        Button::new("opt-line-numbers-btn")
+                            .small()
+                            .label(if self.show_line_numbers { "开" } else { "关" })
+                            .toggled(self.show_line_numbers)
+                            .on_click(
+                                cx.listener(|this, _, _window, cx| this.toggle_line_numbers(cx)),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().text_xs().child("输入窗格方向"))
+                    .child(
+                        Button::new("opt-split-orientation-btn")
+                            .small()
+                            .label(match self.settings.split_orientation {
+                                SplitOrientation::SideBySide => "并排",
+                                SplitOrientation::Stacked => "上下",
+                            })
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.toggle_split_orientation(cx)
+                            })),
+                    ),
+            );
+        if self.session.inputs.len() >= 2 {
+            let mut row = h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().flex_1().text_xs().child("显示输入窗格"));
+            for side in 0..self.session.inputs.len().min(3) {
+                let visible = !self.settings.pane_is_hidden(side);
+                row = row.child(
+                    Button::new(format!("opt-pane-{side}-btn"))
+                        .small()
+                        .label(slot_letter(side))
+                        .toggled(visible)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.toggle_pane_visibility(side, cx)
+                        })),
+                );
+            }
+            panel = panel.child(row);
+        }
+        panel = panel
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("opt-reset-layout-btn")
+                        .small()
+                        .label("恢复默认布局")
+                        .on_click(cx.listener(|this, _, window, cx| this.reset_layout(window, cx))),
+                ),
+            )
             .child(
                 h_flex().justify_end().child(
                     Button::new("options-close-btn")
@@ -3753,6 +4707,18 @@ impl RdiffApp {
             .relative()
             .key_context("Rdiff")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.on_root_key_down(event, window, cx)
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.on_root_mouse_move(event, window, cx)
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.on_root_mouse_up(event, window, cx)
+                }),
+            )
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -3801,6 +4767,11 @@ impl RdiffApp {
                 cx.listener(|this, _: &ToggleTheme, window, cx| this.toggle_theme(window, cx)),
             )
             .on_action(cx.listener(|this, _: &Cancel, window, cx| this.on_cancel(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &CurrentDelta, _window, cx| this.jump_current_delta(cx)),
+            )
+            .on_action(cx.listener(|this, _: &FirstDelta, _window, cx| this.jump_first_delta(cx)))
+            .on_action(cx.listener(|this, _: &LastDelta, _window, cx| this.jump_last_delta(cx)))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.handle_drop(paths, window, cx)
             }))
@@ -3862,6 +4833,13 @@ fn modal_overlay(cx: &Context<RdiffApp>) -> gpui_kit::Div {
         .bg(cx.theme().overlay)
 }
 
+fn point_in_bounds(bounds: Bounds<Pixels>, point: gpui_kit::Point<Pixels>) -> bool {
+    point.x >= bounds.origin.x
+        && point.x <= bounds.origin.x + bounds.size.width
+        && point.y >= bounds.origin.y
+        && point.y <= bounds.origin.y + bounds.size.height
+}
+
 fn lines_from_session(session: &Session) -> Rc<[Vec<String>; 3]> {
     let mut lines: [Vec<String>; 3] = Default::default();
     for (idx, slot) in session.inputs.iter().take(3).enumerate() {
@@ -3897,7 +4875,7 @@ mod tests {
     use super::*;
     use gpui_kit::base::Root;
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{ClipboardItem, TestAppContext, WindowHandle, size};
+    use gpui_kit::{AnyWindowHandle, ClipboardItem, TestAppContext, WindowHandle, size};
     use rdiff_core::LineEnding;
 
     fn open_app(
@@ -4764,5 +5742,423 @@ mod tests {
         })
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn long_session_text(prefix: &str, long_len: usize, rows: usize) -> String {
+        let mut text = format!("{}\n", prefix.repeat(long_len));
+        for row in 1..rows {
+            text.push_str(&format!("line {row}\n"));
+        }
+        text
+    }
+
+    #[gpui_kit::test]
+    fn word_wrap_reflows_rows_click_mapping_and_persists(cx: &mut TestAppContext) {
+        let a_text = long_session_text("a", 160, 30);
+        let b_text = long_session_text("b", 180, 30);
+        let c_text = long_session_text("c", 6, 30);
+        let mut session = file_session(&[
+            ("base.txt", &a_text),
+            ("local.txt", &b_text),
+            ("remote.txt", &c_text),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.input_metrics.borrow().metrics.row_height(0), ROW_HEIGHT);
+                assert_eq!(
+                    app.output_metrics.borrow().metrics.row_height(0),
+                    ROW_HEIGHT
+                );
+            });
+            window.click("options-btn", cx);
+            window.click("opt-word-wrap-btn", cx);
+            window.click("options-close-btn", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.settings.word_wrap);
+                let store = app.input_metrics.borrow();
+                let metrics = &store.metrics;
+                let count_a = store.side_counts[0][0];
+                let count_b = store.side_counts[1][0];
+                let count_c = store.side_counts[2][0];
+                assert!(count_a >= 3, "long A line wraps: {count_a}");
+                assert!(count_b >= count_a.saturating_sub(1), "B wraps: {count_b}");
+                assert_eq!(count_c, 1, "short C line stays single");
+                let expected_h = count_a.max(count_b).max(1) as f32 * ROW_HEIGHT;
+                assert_eq!(metrics.row_height(0), expected_h);
+                assert_eq!(metrics.row_height(1), ROW_HEIGHT);
+            });
+            // Resolve the first conflict to B so the output holds B's long line;
+            // the output pane wraps it with variable row heights too.
+            window.press("alt-2", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap()[0]
+                        .chars()
+                        .count(),
+                    180
+                );
+                assert!(app.output_metrics.borrow().metrics.row_height(0) > ROW_HEIGHT);
+                assert!(app.output_metrics.borrow().metrics.total_height() > 0.0);
+            });
+            // Clicking the second visual segment of row 0 still selects row 0;
+            // clicking row 1 selects row 1 using accumulated variable heights.
+            let bounds = app.read_with(cx, |app, _| app.input_bounds.borrow()[0].unwrap());
+            let (row0_top, row1_top) = app.read_with(cx, |app, _| {
+                let store = app.input_metrics.borrow();
+                (store.metrics.row_top(0), store.metrics.row_top(1))
+            });
+            window.drag(
+                gpui_kit::point(
+                    bounds.origin.x + px(60.),
+                    bounds.origin.y + px(row0_top + ROW_HEIGHT * 1.5),
+                ),
+                gpui_kit::point(
+                    bounds.origin.x + px(60.),
+                    bounds.origin.y + px(row0_top + ROW_HEIGHT * 1.5),
+                ),
+                cx,
+            );
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 0));
+            window.drag(
+                gpui_kit::point(
+                    bounds.origin.x + px(60.),
+                    bounds.origin.y + px(row1_top + 5.0),
+                ),
+                gpui_kit::point(
+                    bounds.origin.x + px(60.),
+                    bounds.origin.y + px(row1_top + 5.0),
+                ),
+                cx,
+            );
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 1));
+            // Scroll to the last row: pixel scroll offset equals its row top.
+            let last_row = app.read_with(cx, |app, _| app.model.rows.len() - 1);
+            app.update(cx, |app, _| app.scroll_to_row(last_row));
+            app.read_with(cx, |app, _| {
+                let viewport = app.input_viewport_height();
+                let store = app.input_metrics.borrow();
+                assert!(app.input_scroll_y > 0.0);
+                assert!(
+                    store
+                        .metrics
+                        .visible_rows(app.input_scroll_y, viewport)
+                        .contains(&last_row)
+                );
+                assert_eq!(
+                    app.first_row,
+                    store.metrics.row_at_y(app.input_scroll_y).unwrap_or(0)
+                );
+            });
+            // Turning wrap off returns to uniform 22px rows and uniform output rows.
+            window.click("options-btn", cx);
+            window.click("opt-word-wrap-btn", cx);
+            window.click("options-close-btn", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.settings.word_wrap);
+                assert_eq!(app.input_metrics.borrow().metrics.row_height(0), ROW_HEIGHT);
+                assert_eq!(
+                    app.output_metrics.borrow().metrics.row_height(0),
+                    ROW_HEIGHT
+                );
+                let expected = app.input_metrics.borrow().metrics.row_top(app.first_row);
+                assert_eq!(app.input_scroll_y, expected);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn splitters_pane_toggles_orientation_and_layout_persist(cx: &mut TestAppContext) {
+        let mut session = file_session(&[
+            ("base.txt", "one\ntwo\nthree\n"),
+            ("local.txt", "ONE\ntwo\nthree\n"),
+            ("remote.txt", "one\ntwo\nthree\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        let handle: AnyWindowHandle = handle.into();
+        let config_path = app.read_with(cx, |app, _| {
+            app.settings
+                .path_override
+                .clone()
+                .expect("isolated settings path")
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let b0 = app.read_with(cx, |app, _| app.input_bounds.borrow()[0].unwrap());
+            let initial_ratio = app.read_with(cx, |app, _| app.settings.layout_output_ratio);
+            // Drag the vertical splitter up (grow output pane).
+            let split_x = b0.origin.x + b0.size.width / 2.0;
+            let split_y = b0.origin.y + b0.size.height + px(2.0);
+            window.drag(
+                gpui_kit::point(split_x, split_y),
+                gpui_kit::point(split_x, split_y - px(60.)),
+                cx,
+            );
+            app.read_with(cx, |app, _| {
+                assert!(app.split_drag.is_none());
+                assert!(
+                    app.settings.layout_output_ratio > initial_ratio + 0.01,
+                    "ratio {} -> {}",
+                    initial_ratio,
+                    app.settings.layout_output_ratio
+                );
+                let saved: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(app.settings.path_override.as_ref().unwrap()).unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    (saved["layout_output_ratio"].as_f64().unwrap()
+                        - f64::from(app.settings.layout_output_ratio))
+                    .abs()
+                        < 1e-4
+                );
+            });
+            window.render_frame(cx);
+            let b0 = app.read_with(cx, |app, _| app.input_bounds.borrow()[0].unwrap());
+            // Drag the splitter between input panes A and B to the right.
+            let pane_split_x = b0.origin.x + b0.size.width + px(2.0);
+            let pane_y = b0.origin.y + px(20.);
+            window.drag(
+                gpui_kit::point(pane_split_x, pane_y),
+                gpui_kit::point(pane_split_x + px(50.), pane_y),
+                cx,
+            );
+            app.read_with(cx, |app, _| {
+                assert!(app.split_drag.is_none());
+                let ratios = &app.settings.layout_pane_ratios;
+                assert_eq!(ratios.len(), 3);
+                assert!(ratios[0] > ratios[1], "A widened: {ratios:?}");
+                assert!(app.settings.pane_ratio(0) > app.settings.pane_ratio(1));
+                let saved: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(app.settings.path_override.as_ref().unwrap()).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(saved["layout_pane_ratios"].as_array().unwrap().len(), 3);
+            });
+
+            // Hide pane B, toggle line numbers and orientation.
+            window.click("options-btn", cx);
+            window.click("opt-pane-1-btn", cx);
+            window.click("opt-line-numbers-btn", cx);
+            window.click("opt-split-orientation-btn", cx);
+            window.click("options-close-btn", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.settings.pane_is_hidden(1));
+                assert_eq!(app.settings.split_orientation, SplitOrientation::Stacked);
+                assert!(!app.settings.show_line_numbers);
+                assert!(!app.input_metrics.borrow().visible[1]);
+                assert!(
+                    app.output_model.is_some(),
+                    "hiding pane keeps output intact"
+                );
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["ONE", "two", "three"]
+                );
+            });
+            // Show pane B back and check stacked geometry (same x, stacked y).
+            window.click("options-btn", cx);
+            window.click("opt-pane-1-btn", cx);
+            window.click("options-close-btn", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                let bounds = app.input_bounds.borrow();
+                let b0 = bounds[0].unwrap();
+                let b1 = bounds[1].unwrap();
+                assert_eq!(b0.origin.x, b1.origin.x);
+                assert!(b1.origin.y > b0.origin.y);
+            });
+            // Reset layout to defaults.
+            window.click("options-btn", cx);
+            window.click("opt-reset-layout-btn", cx);
+            window.click("options-close-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.settings.pane_is_hidden(1));
+                assert_eq!(app.settings.split_orientation, SplitOrientation::SideBySide);
+                assert!(app.settings.layout_pane_ratios.is_empty());
+                assert_eq!(app.settings.output_ratio(), 0.28);
+                assert_eq!(app.settings.window_size(), (1320.0, 880.0));
+            });
+        })
+        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(saved["word_wrap"], serde_json::Value::Bool(false));
+        assert_eq!(
+            saved["split_orientation"],
+            serde_json::Value::String("side_by_side".into())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn scrollbars_drag_input_and_output(cx: &mut TestAppContext) {
+        let base = long_session_text("a", 300, 60);
+        let local = long_session_text("b", 300, 60);
+        let remote = base.clone();
+        let mut session = file_session(&[
+            ("base.txt", &base),
+            ("local.txt", &local),
+            ("remote.txt", &remote),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            // Input vertical scrollbar drag.
+            let (bounds, geom) = app.read_with(cx, |app, _| {
+                let bounds = app.input_bounds.borrow()[0].unwrap();
+                let geom = paint::vertical_scrollbar(
+                    bounds,
+                    app.input_metrics.borrow().metrics.total_height(),
+                    app.input_scroll_y,
+                )
+                .expect("input vertical scrollbar");
+                (bounds, geom)
+            });
+            let _ = bounds;
+            let thumb_center = gpui_kit::point(
+                geom.thumb.origin.x + geom.thumb.size.width / 2.0,
+                geom.thumb.origin.y + geom.thumb.size.height / 2.0,
+            );
+            window.drag(
+                thumb_center,
+                gpui_kit::point(thumb_center.x, thumb_center.y + px(80.)),
+                cx,
+            );
+            app.read_with(cx, |app, _| {
+                assert!(app.input_scroll_y > 0.0, "input scrolled by thumb drag");
+                assert!(app.first_row > 0);
+                assert!(app.scroll_drag.is_none());
+            });
+            // Input horizontal scrollbar drag (wrap off, long lines).
+            let (hgeom, content_w) = app.read_with(cx, |app, _| {
+                let bounds = app.input_bounds.borrow()[0].unwrap();
+                let content_w = app.input_metrics.borrow().side_content_widths[0];
+                let geom = paint::horizontal_scrollbar(bounds, content_w, app.h_offset)
+                    .expect("input horizontal scrollbar");
+                (geom, content_w)
+            });
+            assert!(content_w > 0.0);
+            let hcenter = gpui_kit::point(
+                hgeom.thumb.origin.x + hgeom.thumb.size.width / 2.0,
+                hgeom.thumb.origin.y + hgeom.thumb.size.height / 2.0,
+            );
+            window.drag(hcenter, gpui_kit::point(hcenter.x + px(40.), hcenter.y), cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.h_offset > 0.0, "input scrolled horizontally");
+            });
+            // Output vertical scrollbar drag.
+            let ogeom = app.read_with(cx, |app, _| {
+                let bounds = (*app.output_bounds.borrow()).unwrap();
+                paint::vertical_scrollbar(
+                    bounds,
+                    app.output_metrics.borrow().metrics.total_height(),
+                    app.output_scroll_y,
+                )
+                .expect("output vertical scrollbar")
+            });
+            let ocenter = gpui_kit::point(
+                ogeom.thumb.origin.x + ogeom.thumb.size.width / 2.0,
+                ogeom.thumb.origin.y + ogeom.thumb.size.height / 2.0,
+            );
+            window.drag(ocenter, gpui_kit::point(ocenter.x, ocenter.y + px(60.)), cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.output_scroll_y > 0.0, "output scrolled by thumb drag");
+                assert!(app.output_first_row > 0);
+            });
+            // Output horizontal scrollbar drag.
+            let ohgeom = app.read_with(cx, |app, _| {
+                let bounds = (*app.output_bounds.borrow()).unwrap();
+                let content_w = app.output_metrics.borrow().content_width;
+                paint::horizontal_scrollbar(bounds, content_w, app.output_h_offset)
+                    .expect("output horizontal scrollbar")
+            });
+            let ohcenter = gpui_kit::point(
+                ohgeom.thumb.origin.x + ohgeom.thumb.size.width / 2.0,
+                ohgeom.thumb.origin.y + ohgeom.thumb.size.height / 2.0,
+            );
+            window.drag(
+                ohcenter,
+                gpui_kit::point(ohcenter.x + px(30.), ohcenter.y),
+                cx,
+            );
+            app.read_with(cx, |app, _| {
+                assert!(app.output_h_offset > 0.0, "output scrolled horizontally");
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn navigation_actions_and_pane_keyboard(cx: &mut TestAppContext) {
+        let mut base_text = String::new();
+        let mut local_text = String::new();
+        for row in 0..9 {
+            base_text.push_str(&format!("row{row}\n"));
+            if matches!(row, 1 | 3 | 5) {
+                local_text.push_str(&format!("ROW{row}\n"));
+            } else {
+                local_text.push_str(&format!("row{row}\n"));
+            }
+        }
+        let mut session = file_session(&[
+            ("base.txt", &base_text),
+            ("local.txt", &local_text),
+            ("remote.txt", &base_text),
+        ]);
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-end", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 5));
+            window.press("ctrl-home", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 1));
+            window.press("ctrl-space", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 1));
+            // Pane keyboard navigation (root focused, not output editor).
+            window.press("down", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 2));
+            window.press("end", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 8));
+            window.press("home", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 0));
+            window.press("pagedown", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 8));
+            window.press("pageup", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 0));
+            window.click("last-delta-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 5));
+            window.click("first-delta-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 1));
+            // Current diff from an unchanged row jumps forward to the next delta.
+            window.press("down", cx);
+            window.press("down", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 3));
+            window.press("down", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 4));
+            window.click("current-delta-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 5));
+        })
+        .unwrap();
     }
 }

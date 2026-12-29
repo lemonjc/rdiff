@@ -228,13 +228,6 @@ impl OutputModel {
     pub fn group_first_row(&self, group: usize) -> usize {
         self.group_rows.get(group).map(|r| r.start).unwrap_or(0)
     }
-
-    pub fn group_last_row(&self, group: usize) -> usize {
-        self.group_rows
-            .get(group)
-            .map(|r| r.end.saturating_sub(1))
-            .unwrap_or(0)
-    }
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 mod cli;
 mod editor;
 mod engine;
+mod row_metrics;
 mod session;
 mod settings;
 mod ui;

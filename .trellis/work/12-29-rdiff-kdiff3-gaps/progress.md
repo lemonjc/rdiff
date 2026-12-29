@@ -65,3 +65,18 @@
   - editor 单测：冲突占位只读（编辑/退格/换行/删行/全选替换均拒绝且无历史）；行内编辑、多行粘贴拆分、退格合并行、Enter 拆分；连续键入合并一步撤销与导航后分组撤销；跨行选择复制/替换、Ctrl+A 替换跨分组折叠单行；插行/删行/撤销重做/删空恢复；两文件冲突选择后可编辑；外部重建裁剪光标并清空历史。
   - 无头 GPUI 测试：F2 聚焦键入/换行/新行输入/Ctrl+S 保存文件内容一致/Home+Backspace 合并行/撤销重做；剪切复制粘贴、Ctrl+A+替换、撤销重做；鼠标点击定位、鼠标拖选、选区替换、Ctrl+Enter 插行与 Ctrl+D 删行；冲突占位只读提示与未解决禁存（不写文件）、Alt+2 解决后可编辑并保存；`m` 标记对应 `OutputRowView { edited: true, source: Some(B) }`。
   - 环境限制：18:49 工作站仍锁定（`LogonUI.exe` 运行），S4 真实窗口截图未重拍；由无头 GPUI 键鼠/剪贴板事件与文件字节断言替代。
+
+### S5 完成（G6/G7 布局、折行显示与导航）
+
+- 路线调整（相对计划拟议 gpui-component `h_resizable/v_resizable`）：采用自管比例布局（`flex_grow` + 5px 分隔条 + root 鼠标拖动），以获得精确的比值持久化、与窗口缩放同步、统一折行宽度计算及无头可测；用户可见验收（可拖分栏、比例/窗口尺寸持久化、重置布局）不变，记录于此。
+- 实现：
+  - `rdiff/src/row_metrics.rs`（新模块）：`RowMetrics`（counts/heights/tops、`row_at_y`、`visible_rows`、`scroll_to_show`、`clamp_scroll`、`counts_combined`）；`InputWrapStore`（按侧折行段数缓存，键为 data_version + 折行宽度，合并可见侧最大段数，水平内容宽度）；`OutputWrapStore`；单测 5 项。
+  - `rdiff/src/settings.rs`：新增 `word_wrap`、`show_line_numbers`、`split_orientation`（`side_by_side`/`stacked`）、`pane_hidden`、`layout_output_ratio`（默认 0.28，归一化 0.12–0.6）、`layout_pane_ratios`（归一化、无效值修正）、`window_width`/`window_height`（默认 0→1320×880，裁剪 1000–8000 / 640–8000）；`reset_layout_defaults`、`pane_is_hidden/toggle_pane_hidden`、`output_ratio`、`pane_ratio`、`window_size`；布局往返/归一化单测。
+  - `rdiff/src/ui/paint.rs`：使用 GPUI `TextSystem::line_wrapper` + `LineFragment`/`wrap_line` 计算折行段（`wrap_count`/`wrapped_segments`）；输入/输出画布改为 `canvas(prepaint, paint)`：prepaint 在拿到实际 `bounds` 后更新共享 wrap store、合并 `RowMetrics` 并在高度变化时 `window.refresh()` 触发同步帧；按可变行高绘制折行段（高亮区间按字符偏移映射到段）、摘要列/行号槽（行号可关）、选区/光标（按折行段定位，`wrapped_col_for_point`/`ShapedLine::split_at`）；输入与输出画布内绘制可拖动垂直/水平滚动条（`vertical_scrollbar`/`horizontal_scrollbar` 几何与命中共用），换行开启时隐藏水平滚动条并忽略水平偏移。
+  - `rdiff/src/ui/app.rs`：像素滚动 `input_scroll_y`/`output_scroll_y` + `RowMetrics` 统一滚动/命中/概览/导航；`scroll_to_row`/`scroll_output_to_row` 以 `scroll_to_show` 计算；滚轮/Shift+滚轮按像素滚动；自管布局：输入区/输出区 `flex_grow` 比例（`render_workspace`），相邻可见输入窗格间 5px 分隔条（并排拖宽/上下拖高），垂直分隔条拖动输出比例，高亮拖动使用 `on_root_mouse_move`/`on_root_mouse_up` 并在释放时保存设置；滚动条拖动状态机（起点命中 thumb/轨道，按轨道位置换算 scroll）；选项弹层新增「布局与显示」：自动换行、显示行号、并排/上下、A/B/C 窗格显隐、恢复默认布局；`toggle_word_wrap` 保留顶部行索引重算滚动，其余开关写设置并失效缓存；`should_close` 记录 `window.viewport_size()`，`ui/mod.rs` 启动按 `Settings::window_size()` 居中恢复。
+  - 导航：新增动作 `CurrentDelta`/`FirstDelta`/`LastDelta` 及绑定 `Ctrl+Space`/`Ctrl+Home`/`Ctrl+End`，命令栏新增「当前差异」「首个差异」「末个差异」按钮；root `on_key_down` 实现输入区键盘导航（↑/↓/PgUp/PgDn/Home/End 移动当前行并同步滚动，输出编辑器聚焦时不拦截）；状态栏追加 `↑↓/PgUp/PgDn 导航` 提示；README 快捷键表更新。
+- 验证：
+  - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿：75 rdiff（含 5 row_metrics 单测 + 4 项 S5 无头 GPUI 测试）+ 6 CLI + 59 core。
+  - 无头 GPUI 测试：选项开启换行后 A/B 长行多段、短行 1 段、合并行高取各侧最大段数；输出区折行（解决冲突为 B 后长行多段）；按第二折行段 y 点击仍选逻辑行 0、按累计行高点击选行 1；`scroll_to_row` 末行居中/可见；关闭换行恢复 22px 均一行高并保留顶部行索引。垂直分隔条拖动增大输出占比并写盘 `layout_output_ratio`；窗格分隔条拖动使 A 宽于 B 并写盘 `layout_pane_ratios`；隐藏 B 窗格输出不变、切上下后可见窗格同 x 纵排；行号关闭/并排切换/恢复默认布局（比例、方向、窗口尺寸归零默认）。输入垂直/水平滚动条、输出垂直/水平滚动条拖动分别改变 `input_scroll_y`/`h_offset`/`output_scroll_y`/`output_h_offset`。`Ctrl+End/Ctrl+Home/Ctrl+Space` 与按钮首/末/当前差异跳转；窗格 `↓/End/Home/PgDn/PgUp` 导航。
+  - 10k 对齐行性能探针（临时 ignored 测试，测后已删除）：3 文件各 10,001 行（每 10 行改 1 行）；compute+align 861 ms；关闭换行首帧 4.6 ms、次帧 4.9 ms；开启换行首帧（计算 3 侧 10k 行折行段数）824 ms、次帧 7.5 ms、第三帧 7.9 ms；换行开启滚动到末行帧 7.5 ms；折行缓存/RowMetrics 约 156 KiB（10k 行：3 侧 counts 60 KB + RowMetrics ~100 KB）。记录为观测值，不设硬阈值。
+  - 环境限制：19:10 工作站仍锁定（`LogonUI.exe` 运行），S5 真实窗口截图/实时拖动观感未重拍；由无头 GPUI 鼠标/滚轮/键盘事件、设置写盘断言与探针数据替代。

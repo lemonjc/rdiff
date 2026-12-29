@@ -15,6 +15,14 @@ pub enum ThemePref {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitOrientation {
+    #[default]
+    SideBySide,
+    Stacked,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -37,6 +45,20 @@ pub struct Settings {
     /// Auto-solve whitespace-only conflicts at merge start (0=off, 1=A, 2=B, 3=C).
     pub white_space_2file_default: u8,
     pub white_space_3file_default: u8,
+    /// Soft-wrap long lines in the input panes and output editor.
+    pub word_wrap: bool,
+    pub show_line_numbers: bool,
+    /// Input pane arrangement: side by side (columns) or stacked (rows).
+    pub split_orientation: SplitOrientation,
+    /// Per-input-pane hidden flags (A/B/C); hidden panes stay in the merge.
+    pub pane_hidden: Vec<bool>,
+    /// Fraction of workspace height assigned to the output pane.
+    pub layout_output_ratio: f32,
+    /// Relative widths/heights of the input panes (normalized when set).
+    pub layout_pane_ratios: Vec<f32>,
+    /// Last window viewport size; 0 uses the default size.
+    pub window_width: f32,
+    pub window_height: f32,
     /// Whole-line regular expression used by regex auto-merge.
     pub regex_auto_merge: String,
     /// Run regex auto-merge automatically when a merge starts.
@@ -63,6 +85,14 @@ impl Default for Settings {
             ignore_comments: false,
             white_space_2file_default: 0,
             white_space_3file_default: 0,
+            word_wrap: false,
+            show_line_numbers: true,
+            split_orientation: SplitOrientation::SideBySide,
+            pane_hidden: Vec::new(),
+            layout_output_ratio: 0.28,
+            layout_pane_ratios: Vec::new(),
+            window_width: 0.0,
+            window_height: 0.0,
             regex_auto_merge: String::new(),
             regex_on_merge_start: false,
             recent_inputs: Vec::new(),
@@ -101,11 +131,94 @@ impl Settings {
         }
     }
 
-    /// Clamp numeric ranges.
+    /// Clamp numeric ranges and sanitize layout values.
     pub fn normalize(&mut self) {
         self.auto_advance_delay_ms = self.auto_advance_delay_ms.min(2000);
         self.white_space_2file_default = self.white_space_2file_default.min(3);
         self.white_space_3file_default = self.white_space_3file_default.min(3);
+        if !self.layout_output_ratio.is_finite() || self.layout_output_ratio <= 0.0 {
+            self.layout_output_ratio = 0.28;
+        }
+        self.layout_output_ratio = self.layout_output_ratio.clamp(0.12, 0.6);
+        self.pane_hidden.truncate(3);
+        self.layout_pane_ratios.truncate(3);
+        for ratio in &mut self.layout_pane_ratios {
+            if !ratio.is_finite() || *ratio <= 0.0 {
+                *ratio = 1.0;
+            }
+        }
+        let sum: f32 = self.layout_pane_ratios.iter().sum();
+        if sum > 0.0 && !self.layout_pane_ratios.is_empty() {
+            for ratio in &mut self.layout_pane_ratios {
+                *ratio /= sum;
+            }
+        }
+        if !self.window_width.is_finite() || self.window_width <= 0.0 {
+            self.window_width = 0.0;
+        } else {
+            self.window_width = self.window_width.clamp(1000.0, 8000.0);
+        }
+        if !self.window_height.is_finite() || self.window_height <= 0.0 {
+            self.window_height = 0.0;
+        } else {
+            self.window_height = self.window_height.clamp(640.0, 8000.0);
+        }
+    }
+
+    pub fn output_ratio(&self) -> f32 {
+        if self.layout_output_ratio.is_finite() && self.layout_output_ratio > 0.0 {
+            self.layout_output_ratio.clamp(0.12, 0.6)
+        } else {
+            0.28
+        }
+    }
+
+    pub fn pane_ratio(&self, side: usize) -> f32 {
+        self.layout_pane_ratios
+            .get(side)
+            .copied()
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+            .unwrap_or(1.0)
+    }
+
+    pub fn pane_is_hidden(&self, side: usize) -> bool {
+        self.pane_hidden.get(side).copied().unwrap_or(false)
+    }
+
+    pub fn toggle_pane_hidden(&mut self, side: usize) {
+        if side >= 3 {
+            return;
+        }
+        if self.pane_hidden.len() < 3 {
+            self.pane_hidden.resize(3, false);
+        }
+        self.pane_hidden[side] = !self.pane_hidden[side];
+    }
+
+    /// Restore default split ratios, pane visibility, orientation and window
+    /// size (display toggles such as word wrap/line numbers stay untouched).
+    pub fn reset_layout_defaults(&mut self) {
+        self.pane_hidden.clear();
+        self.layout_output_ratio = 0.28;
+        self.layout_pane_ratios.clear();
+        self.split_orientation = SplitOrientation::SideBySide;
+        self.window_width = 0.0;
+        self.window_height = 0.0;
+    }
+
+    /// Window size to open with (width, height), falling back to 1320×880.
+    pub fn window_size(&self) -> (f32, f32) {
+        let width = if self.window_width.is_finite() && self.window_width > 0.0 {
+            self.window_width.clamp(1000.0, 8000.0)
+        } else {
+            1320.0
+        };
+        let height = if self.window_height.is_finite() && self.window_height > 0.0 {
+            self.window_height.clamp(640.0, 8000.0)
+        } else {
+            880.0
+        };
+        (width, height)
     }
 
     pub fn auto_advance_delay(&self) -> u64 {
@@ -231,6 +344,53 @@ mod tests {
             settings.whitespace_default(false),
             Some(rdiff_core::Side::B)
         );
+    }
+
+    #[test]
+    fn layout_settings_defaults_normalize_and_round_trip() {
+        let parsed: Settings = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
+        assert!(!parsed.word_wrap);
+        assert!(parsed.show_line_numbers);
+        assert_eq!(parsed.split_orientation, SplitOrientation::SideBySide);
+        assert!(!parsed.pane_is_hidden(1));
+        assert!((parsed.output_ratio() - 0.28).abs() < f32::EPSILON);
+        assert_eq!(parsed.pane_ratio(0), 1.0);
+        assert_eq!(parsed.window_size(), (1320.0, 880.0));
+
+        let mut settings = Settings {
+            word_wrap: true,
+            show_line_numbers: false,
+            split_orientation: SplitOrientation::Stacked,
+            pane_hidden: vec![true, false, true, true],
+            layout_output_ratio: 9.0,
+            layout_pane_ratios: vec![2.0, 2.0, -1.0],
+            window_width: 200.0,
+            window_height: 99999.0,
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.layout_output_ratio, 0.6);
+        assert_eq!(settings.pane_hidden, vec![true, false, true]);
+        assert_eq!(settings.layout_pane_ratios.len(), 3);
+        let sum: f32 = settings.layout_pane_ratios.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+        assert!((settings.window_width - 1000.0).abs() < f32::EPSILON);
+        assert!((settings.window_height - 8000.0).abs() < f32::EPSILON);
+
+        settings.toggle_pane_hidden(1);
+        assert!(settings.pane_is_hidden(1));
+        settings.reset_layout_defaults();
+        assert!(settings.pane_hidden.is_empty());
+        assert_eq!(settings.split_orientation, SplitOrientation::SideBySide);
+        assert_eq!(settings.output_ratio(), 0.28);
+        assert_eq!(settings.window_size(), (1320.0, 880.0));
+        assert!(settings.word_wrap, "display toggles untouched");
+        assert!(!settings.show_line_numbers);
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert!(back.word_wrap);
+        assert!(!back.show_line_numbers);
     }
 
     #[test]
