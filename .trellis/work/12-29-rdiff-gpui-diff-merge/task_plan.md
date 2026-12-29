@@ -6,7 +6,7 @@
 - 交付入口：`rdiff <fileA> <fileB>`（2 栏 diff）、`rdiff <a> <b> <c>`（三路 diff）、`rdiff --merge <base> <local> <remote> -o <out>`（三路合并）、`rdiff --auto ... -o <out>`（无头）、`cargo test --workspace`。
 - 已验证：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（45 core + 19 rdiff unit + 6 CLI integration）全绿；真实窗口交互与截图（`docs/screenshots/`）；临时 git 仓库中 `git mergetool --tool=rdiff`（选择 Local、保存、关闭退出 0，`git ls-files -u` 清空）与 `git difftool --tool=rdiff` 端到端通过。
 - 未验证项：Linux/macOS 实际运行；`另存为` 原生对话框的自动化点击（与保存共用 `write_output`，逻辑路径已测）；gpui headless 自动化测试未采用（以 view-model 单测 + 真实窗口验证替代）；10k+ 行滚动性能未做量化基准；英文界面未做（v1 界面为中文，D6 中的双语推迟）。
-- 下一步：v1 范围内无待办；后续候选见「不在 v1 内」清单。当前无阻塞。
+- 下一步：v1 范围内无待办；后续缺口 P1+P2 的分阶段计划见 [../12-29-rdiff-kdiff3-gaps/task_plan.md](../12-29-rdiff-kdiff3-gaps/task_plan.md)（2026-12-29 写入，待实施授权）。当前无阻塞。
 
 ## 已确认目标与边界（用户决策）
 
