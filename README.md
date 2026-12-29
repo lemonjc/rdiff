@@ -1,0 +1,122 @@
+# rdiff
+
+**Rust + GPUI 的原生文件 diff / 三路 merge 工具**，核心行为与交互参考 KDiff3，CLI 兼容 `git difftool` / `git mergetool`。
+
+- 单窗口、无标签页的现代化界面：顶部命令栏 + 对齐输入窗格（2 栏 diff / 3 栏 Base·Local·Remote）+ 右侧概览条 + 下方通栏合并输出编辑器。
+- 行级对齐 + 行内字符级高亮、缺失行占位、空白显示/忽略、概览跳转。
+- 三路自动合并与冲突分类（KDiff3 的 14 种结果类别）：逐组采用 A/B/C（可多选按顺序拼接）、全局选择、自动解决、全部设为冲突、自动前进。
+- 手动对齐行（修正自动对齐歧义）与正则自动合并（整行匹配冲突组）。
+- 输出编辑器支持按行编辑、多行拆分、修改标记、保存/另存；未解决冲突时禁止保存。
+- 编码/行尾检测与保持（UTF-8/BOM、UTF-16、chardetng 回退、LF/CRLF/CR），二进制文件检测。
+- `--auto` 无头模式：无冲突时直接写出结果并退出 0，适合 `git mergetool`。
+
+![三路合并（有冲突）](docs/screenshots/merge-conflict.png)
+
+| 2 文件 diff | 3 文件 diff | 解决并保存后 |
+|---|---|---|
+| ![2 文件 diff](docs/screenshots/diff-2.png) | ![3 文件 diff](docs/screenshots/diff-3.png) | ![解决并保存](docs/screenshots/merge-resolved.png) |
+
+## 构建
+
+要求：Rust 1.85+（开发使用 1.100.1，edition 2024）、Windows 10/11（MSVC，需 Visual Studio Build Tools + CMake）；代码保持跨平台但 Linux/macOS 未实测。
+
+```powershell
+cargo build --release
+# 产物: target\release\rdiff.exe
+cargo test --workspace
+```
+
+首次构建需要编译 GPUI 相关 crate，耗时较长。
+
+## 用法
+
+```text
+rdiff [选项] <文件1> <文件2> [文件3]
+
+rdiff a.txt b.txt                      双栏 diff
+rdiff a.txt b.txt c.txt                三路 diff
+rdiff --merge a.txt b.txt              两文件合并（每个差异都是冲突）
+rdiff --merge base.txt local.txt remote.txt -o merged.txt
+```
+
+| 选项 | 说明 |
+|---|---|
+| `-m, --merge` | 合并输入 |
+| `-o, --output <文件>` | 输出文件（隐含合并）；`--out` 为兼容别名 |
+| `-b, --base <文件>` | 显式指定 base 作为输入 A，位置参数依次为 B、C |
+| `--auto` | 无未解决冲突时不打开窗口，直接写输出并退出 0（需 `-o`） |
+| `--qall` | 不自动解决冲突（关闭合并开始时的自动解决/正则自动合并） |
+| `--L1/--L2/--L3 <别名>` | 替换输入 A/B/C 的显示名称 |
+| `-L, --fname <别名>` | 依次替换输入显示名称（可重复） |
+| `-h, --help` / `-V, --version` | 帮助 / 版本 |
+
+退出码：`0` 成功（合并已保存或纯 diff 查看）；`1` 取消/未保存/错误；`2` 命令行用法错误。
+
+## Git 集成
+
+`rdiff` 支持 Git 内置 kdiff3 工具模板的完整调用形态（选项与位置参数混排、`--L1/--L2/--L3`、`-o`、`--auto`、两文件无 base 合并）：
+
+```powershell
+# 把 C:/Tools/rdiff/rdiff.exe 换成实际路径
+git config --global difftool.rdiff.cmd '"C:/Tools/rdiff/rdiff.exe" --L1 "$MERGED (A)" --L2 "$MERGED (B)" "$LOCAL" "$REMOTE"'
+git config --global mergetool.rdiff.cmd '"C:/Tools/rdiff/rdiff.exe" --auto --L1 "$MERGED (Base)" --L2 "$MERGED (Local)" --L3 "$MERGED (Remote)" -o "$MERGED" "$BASE" "$LOCAL" "$REMOTE"'
+git config --global mergetool.rdiff.trustExitCode true
+
+git difftool --tool=rdiff
+git mergetool --tool=rdiff
+```
+
+也可以直接复用/替换现有的 kdiff3 配置（`difftool.kdiff3.cmd` / `mergetool.kdiff3.cmd`）。无共同祖先的两文件合并由 Git 自动使用 `--L1/--L2 -o "$MERGED" "$LOCAL" "$REMOTE"` 形态。
+
+`--auto` 语义与 KDiff3 一致：无未解决冲突时直接写输出、退出 0、不显示窗口；仍有冲突时打开界面，解决并保存后关闭窗口退出 0，取消/未保存退出 1。
+
+## 界面与快捷键
+
+- 顶部：标题栏（模式、输出路径、未保存标记）→ 命令栏（保存/另存、上一个/下一个差异、显示空白、手动对齐、主题）→ 合并操作栏（冲突计数、当前组采用 A/B/C、全局选择、自动解决、全部设为冲突、自动前进、正则自动合并）。
+- 输入窗格：角色色点（A 中性 / B 蓝 / C 绿）、文件名与编码/行尾；行号槽、对齐行、缺失行占位、字符级高亮。
+- 右侧概览条：蓝色刻度 = 差异行，红色刻度 = 未解决冲突；带视口指示，点击跳转。
+- 下方合并输出：左侧源色条 + 标记列（A/B/C 来源、`m` 手动编辑、`?` 冲突占位），点击行选中对应合并组。
+- 底部状态栏：当前行、冲突计数、输出编码与行尾。
+
+| 快捷键 | 动作 |
+|---|---|
+| `F8` / `Shift+F8` | 下一个 / 上一个差异 |
+| `F6` / `Shift+F6` | 下一个 / 上一个冲突（含已解决） |
+| `F7` / `Shift+F7` | 下一个 / 上一个未解决冲突 |
+| `Alt+1` / `Alt+2` / `Alt+3` | 当前组采用/取消 A / B / C（可组合按顺序拼接） |
+| `F2` | 编辑当前输出行（支持多行文本，提交后按行拆分） |
+| `Ctrl+Shift+C` | 复制当前输出行 |
+| `Ctrl+M` | 自动解决简单冲突（重置为自动合并结果） |
+| `Ctrl+S` / `Ctrl+Shift+S` | 保存 / 另存为 |
+| `Esc` | 取消编辑/关闭弹层 |
+| 单击 / `Shift`+单击 | 选中行 / 扩展行范围（用于手动对齐与全局查看） |
+| 滚轮 / `Shift`+滚轮 | 垂直滚动 / 水平滚动 |
+
+手动对齐：在输入窗格选择连续行范围（单击起点、`Shift`+单击终点，覆盖当前显示的所有输入侧），点击「添加手动对齐」。区间必须按行号递增且不重叠；重新计算会重置当前的手动选择与编辑。
+
+正则自动合并：在合并操作栏输入整行匹配的正则（如 `\$Id: .* \$`），点击「应用正则」。冲突组首行在 A/B/C 存在侧均完整匹配时自动采用 C（两文件合并采用 B）；可在设置文件 `regex_on_merge_start` 打开合并开始时自动运行。
+
+## 配置
+
+设置保存于 `%APPDATA%\rdiff\settings.json`（Windows）：
+
+```json
+{
+  "theme": "system",
+  "show_whitespace": false,
+  "auto_advance": false,
+  "regex_auto_merge": "",
+  "regex_on_merge_start": false
+}
+```
+
+## 限制（v1 未包含）
+
+- 目录比较/合并、历史/日志自动合并、预处理命令（sed 等）、打印、KIO/远程访问、资源管理器集成、跨栏 word wrap（当前水平滚动）。
+- 二进制文件仅支持相同字节直接复制（`--auto`）或提示差异，不提供二进制 diff/合并。
+- 界面文字为中文；`--L1/--L2/--L3` 别名照常显示。
+- Linux/macOS 未实测。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。核心算法为洁净室 Rust 实现，仅参考 KDiff3 0.9.98 的行为与交互，不包含 GPL 代码。
