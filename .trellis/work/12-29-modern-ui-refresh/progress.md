@@ -60,3 +60,11 @@
   - `cargo clippy --workspace --all-targets -- -D warnings`：通过。
   - `cargo test --workspace`：108 rdiff + 8 CLI + 60 core 全部通过（含 `display_keystroke_formats_combinations`、`modern_chrome_menus_tooltips_and_states`、`modern_chrome_renders_at_minimum_size_light_dark_english` 与词典覆盖测试）。
 - 未验证项：原生文件选择/保存对话框点击、OS 拖放事件、物理打印与 Linux/macOS 仍为未验证（沿用既有记录）；tooltip 的悬停视觉/窗口原生拖动按钮未手工逐项操作，由真实截图、无头事件与 `description()`/`accessibility_label` 断言覆盖。
+
+## 后续修复：标题栏图标点击无响应
+
+- 用户反馈：标题栏主题与设置两个图标点击无反应。
+- 根因：`gpui-component` 的 `TitleBar` 给包含 children 的 `h_flex` 挂了 `WindowControlArea::Drag` hitbox；Windows `WM_NCHITTEST` 回调按 hitbox 绘制顺序查找 `window_control_hitboxes`，父级 Drag hitbox 先于子按钮命中，返回 `HTCAPTION`，系统在标题栏拖拽循环中吞掉鼠标点击。无头测试直接按元素 id 派发点击，绕过平台 hit-test，因此此前未暴露。
+- 修复：把主题/设置包进 `.id("titlebar-actions").occlude()` 容器（`BlockMouse` 使父级 Drag hitbox 从 `mouse_hit_test.ids` 截断），其余标题栏区域保持拖动/双击行为。
+- 真实窗口验证（`--config` 临时配置，不污染用户设置）：点击主题图标由暗色切到亮色（太阳图标 + 亮底色），点击设置图标成功打开设置弹层；修复前同坐标点击仅显示 hover 无动作。
+- 回归：`cargo fmt --check`、clippy、`cargo test --workspace`（108+8+60）通过。

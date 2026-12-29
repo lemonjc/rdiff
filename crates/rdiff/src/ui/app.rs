@@ -4193,19 +4193,32 @@ impl RdiffApp {
                         )
                     })
                     .child(
-                        style::icon_button("theme-btn", theme_icon, theme_tooltip).on_click(
-                            cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)),
-                        ),
-                    )
-                    .child(
-                        style::icon_button(
-                            "settings-btn",
-                            style::icons::SETTINGS,
-                            settings_tooltip,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
-                        ),
+                        // TitleBar puts a WindowControlArea::Drag hitbox behind its children;
+                        // occluding this group keeps Windows caption hit-testing from
+                        // swallowing clicks on the two action buttons.
+                        h_flex()
+                            .id("titlebar-actions")
+                            .occlude()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                style::icon_button("theme-btn", theme_icon, theme_tooltip)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_theme(window, cx)
+                                    })),
+                            )
+                            .child(
+                                style::icon_button(
+                                    "settings-btn",
+                                    style::icons::SETTINGS,
+                                    settings_tooltip,
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_settings(window, cx)
+                                    }),
+                                ),
+                            ),
                     ),
             )
             .into_any_element()
