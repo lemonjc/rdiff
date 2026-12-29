@@ -204,6 +204,119 @@ fn row_changed(row: &AlignRow, three_way: bool) -> bool {
     row.fine_ab.is_some() || row.fine_bc.is_some() || row.fine_ac.is_some()
 }
 
+/// Character position inside one input pane: aligned row + character offset
+/// (not a byte offset) in that side's source line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InputPos {
+    pub row: usize,
+    pub col: usize,
+}
+
+/// Character-level selection inside one input pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputTextSelection {
+    pub side: usize,
+    pub anchor: InputPos,
+    pub focus: InputPos,
+}
+
+impl InputTextSelection {
+    /// Selection endpoints ordered start <= end.
+    pub fn bounds(&self) -> (InputPos, InputPos) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.focus
+    }
+}
+
+fn char_slice(line: &str, start: usize, end: usize) -> String {
+    if start >= end {
+        return String::new();
+    }
+    line.chars().skip(start).take(end - start).collect()
+}
+
+/// Plain text covered by `selection` on its side. Filler rows (aligned rows
+/// where that side has no source line) are skipped so remaining real lines
+/// stay separated by exactly one newline.
+pub fn input_selection_text(
+    rows: &[AlignRow],
+    lines: &[Vec<String>; 3],
+    selection: &InputTextSelection,
+) -> String {
+    let side = selection.side;
+    if side >= 3 || rows.is_empty() {
+        return String::new();
+    }
+    let Some(side_lines) = lines.get(side) else {
+        return String::new();
+    };
+    let (start, end) = selection.bounds();
+    let last_row = rows.len() - 1;
+    let start_row = start.row.min(last_row);
+    let end_row = end.row.min(last_row);
+    if start_row > end_row {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for (row, aligned) in rows.iter().enumerate().take(end_row + 1).skip(start_row) {
+        let Some(line_idx) = row_line(aligned, side) else {
+            continue;
+        };
+        let Some(line) = side_lines.get(line_idx) else {
+            continue;
+        };
+        let line_chars = line.chars().count();
+        let begin = if row == start_row {
+            start.col.min(line_chars)
+        } else {
+            0
+        };
+        let finish = if row == end_row {
+            end.col.min(line_chars)
+        } else {
+            line_chars
+        };
+        parts.push(char_slice(line, begin.min(finish), finish));
+    }
+    parts.join("\n")
+}
+
+/// Plain text of aligned rows `[start, end)` on one side, without role labels.
+pub fn input_rows_text(
+    rows: &[AlignRow],
+    lines: &[Vec<String>; 3],
+    side: usize,
+    start: usize,
+    end: usize,
+) -> String {
+    if side >= 3 || rows.is_empty() {
+        return String::new();
+    }
+    let Some(side_lines) = lines.get(side) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for aligned in rows
+        .iter()
+        .take(end.min(rows.len()))
+        .skip(start.min(rows.len()))
+    {
+        if let Some(line_idx) = row_line(aligned, side)
+            && let Some(line) = side_lines.get(line_idx)
+        {
+            parts.push(line.as_str());
+        }
+    }
+    parts.join("\n")
+}
+
 /// One visible row of the merge output pane.
 #[derive(Clone, Debug)]
 pub struct OutputRowView {
@@ -363,6 +476,84 @@ mod tests {
         assert_eq!(model.rows[0].text, "keep");
         assert_eq!(model.rows[0].group, 1);
         assert!(model.group_rows[0].is_empty());
+    }
+
+    fn input_rows() -> (Vec<AlignRow>, [Vec<String>; 3]) {
+        let rows = vec![
+            AlignRow {
+                a: Some(0),
+                b: Some(0),
+                ..Default::default()
+            },
+            AlignRow {
+                a: Some(1),
+                ..Default::default()
+            },
+            AlignRow {
+                b: Some(1),
+                ..Default::default()
+            },
+            AlignRow {
+                a: Some(2),
+                b: Some(2),
+                ..Default::default()
+            },
+        ];
+        let lines = [
+            lines(&["中文一行", "gone", "tail"]),
+            lines(&["中文一行", "", "tail"]),
+            Vec::new(),
+        ];
+        (rows, lines)
+    }
+
+    #[test]
+    fn input_selection_text_extracts_chars_across_rows_and_filler() {
+        let (rows, lines) = input_rows();
+        let selection = InputTextSelection {
+            side: 0,
+            anchor: InputPos { row: 0, col: 2 },
+            focus: InputPos { row: 3, col: 2 },
+        };
+        assert_eq!(
+            input_selection_text(&rows, &lines, &selection),
+            "一行\ngone\nta"
+        );
+
+        // Reversed drag normalizes to the same text.
+        let reversed = InputTextSelection {
+            anchor: selection.focus,
+            focus: selection.anchor,
+            ..selection
+        };
+        assert_eq!(
+            input_selection_text(&rows, &lines, &reversed),
+            "一行\ngone\nta"
+        );
+
+        // B has an empty real line at row 2 and no line at row 1.
+        let side_b = InputTextSelection {
+            side: 1,
+            anchor: InputPos { row: 0, col: 2 },
+            focus: InputPos { row: 3, col: 2 },
+        };
+        assert_eq!(input_selection_text(&rows, &lines, &side_b), "一行\n\nta");
+
+        // Single-row range clamps to the line length.
+        let whole = InputTextSelection {
+            side: 0,
+            anchor: InputPos { row: 0, col: 0 },
+            focus: InputPos { row: 0, col: 99 },
+        };
+        assert_eq!(input_selection_text(&rows, &lines, &whole), "中文一行");
+    }
+
+    #[test]
+    fn input_rows_text_skips_filler_rows_without_labels() {
+        let (rows, lines) = input_rows();
+        assert_eq!(input_rows_text(&rows, &lines, 0, 1, 3), "gone");
+        assert_eq!(input_rows_text(&rows, &lines, 1, 0, 4), "中文一行\n\ntail");
+        assert_eq!(input_rows_text(&rows, &lines, 2, 0, 4), "");
     }
 
     #[test]

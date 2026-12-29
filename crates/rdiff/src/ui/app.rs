@@ -31,7 +31,10 @@ use crate::session::{InputOrigin, InputSlot, LineEndingChoice, OutputEncodingCho
 use crate::settings::{Settings, SplitOrientation, ThemePref};
 use crate::ui::paint::{self, Palette, ROW_HEIGHT};
 use crate::ui::style;
-use crate::view_model::{InputModel, OutputModel, OverviewMode, row_line};
+use crate::view_model::{
+    InputModel, InputPos, InputTextSelection, OutputModel, OverviewMode, input_rows_text,
+    input_selection_text, row_line,
+};
 
 mod actions {
     gpui_kit::actions!(
@@ -53,6 +56,7 @@ mod actions {
             ChooseC,
             EditLine,
             CopyLine,
+            CopyInput,
             AutoSolve,
             DeltasToConflicts,
             ToggleWhitespace,
@@ -211,6 +215,13 @@ struct SplitDrag {
     input_total: f32,
     output_total: f32,
     pane_sizes: [Option<f32>; 3],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InputDrag {
+    side: usize,
+    anchor: InputPos,
+    moved: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -383,6 +394,8 @@ pub struct RdiffApp {
     active_pane: usize,
     selection: Option<(usize, usize)>,
     selection_anchor: Option<usize>,
+    text_selection: Option<InputTextSelection>,
+    input_drag: Option<InputDrag>,
     manual_anchors: Vec<AlignAnchor>,
     show_whitespace_chars: bool,
     highlight_whitespace_delta: bool,
@@ -414,6 +427,7 @@ impl RdiffApp {
         window.set_window_title("rdiff");
         let mut bindings = shortcut_bindings(&settings, &*cx);
         bindings.extend([
+            KeyBinding::new("ctrl-c", CopyInput, Some("Rdiff")),
             KeyBinding::new("ctrl-a", OutputSelectAll, Some("OutputEditor")),
             KeyBinding::new("ctrl-c", OutputCopy, Some("OutputEditor")),
             KeyBinding::new("ctrl-x", OutputCut, Some("OutputEditor")),
@@ -643,6 +657,8 @@ impl RdiffApp {
             active_pane: 0,
             selection: None,
             selection_anchor: None,
+            text_selection: None,
+            input_drag: None,
             manual_anchors: Vec::new(),
             show_whitespace_chars,
             highlight_whitespace_delta,
@@ -725,6 +741,8 @@ impl RdiffApp {
                 self.manual_anchors.push(anchor);
                 self.selection = None;
                 self.selection_anchor = None;
+                self.text_selection = None;
+                self.input_drag = None;
                 let count = self.manual_anchors.len();
                 self.recompute_alignment(cx);
                 self.toast = Some(self.trf(
@@ -1062,6 +1080,8 @@ impl RdiffApp {
         self.current_output_row = None;
         self.selection = None;
         self.selection_anchor = None;
+        self.text_selection = None;
+        self.input_drag = None;
         if self.is_merge()
             && let Some(model) = &self.output_model
             && !model.groups.is_empty()
@@ -1567,6 +1587,8 @@ impl RdiffApp {
         }
         self.cancel_pending_advance();
         self.toast = None;
+        self.text_selection = None;
+        self.input_drag = None;
         let row = row.min(self.model.rows.len() - 1);
         if shift {
             if let Some(anchor) = self.selection_anchor {
@@ -1610,6 +1632,8 @@ impl RdiffApp {
         };
         self.cancel_pending_advance();
         self.toast = None;
+        self.text_selection = None;
+        self.input_drag = None;
         self.current_group = Some(group);
         self.current_row = row.min(self.model.rows.len().saturating_sub(1));
         self.current_output_row = Some(out_row);
@@ -1661,14 +1685,71 @@ impl RdiffApp {
         if self.model.rows.is_empty() {
             return;
         }
-        let content_y = (event.position.y - bounds.origin.y).as_f32() + self.input_scroll_y;
-        let metrics = self.input_metrics.borrow().metrics.clone();
-        let Some(row) = metrics.row_at_y(content_y) else {
-            return;
+        let pos = self.input_pos_for_point(side, event.position, window, cx);
+        let row = if let Some(pos) = pos {
+            pos.row
+        } else {
+            let content_y = (event.position.y - bounds.origin.y).as_f32() + self.input_scroll_y;
+            let metrics = self.input_metrics.borrow().metrics.clone();
+            let Some(row) = metrics.row_at_y(content_y) else {
+                return;
+            };
+            row.min(self.model.rows.len() - 1)
         };
-        let row = row.min(self.model.rows.len() - 1);
         self.select_row(row, event.modifiers.shift, cx);
+        self.input_drag = pos.map(|anchor| InputDrag {
+            side,
+            anchor,
+            moved: false,
+        });
         cx.notify();
+    }
+
+    fn input_pos_for_point(
+        &self,
+        side: usize,
+        position: gpui_kit::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<InputPos> {
+        let side = side.min(2);
+        let bounds = self.input_bounds.borrow()[side]?;
+        if side >= self.session.inputs.len().min(3) {
+            return None;
+        }
+        let rows = self.model.rows.len();
+        if rows == 0 {
+            return None;
+        }
+        let metrics = self.input_metrics.borrow().metrics.clone();
+        let content_y = (position.y - bounds.origin.y).as_f32() + self.input_scroll_y;
+        let row = metrics.row_at_y(content_y)?.min(rows - 1);
+        let line_idx = row_line(&self.model.rows[row], side)?;
+        let line = self.lines[side].get(line_idx)?;
+        let text_x = bounds.origin.x + px(paint::input_text_offset(self.show_line_numbers))
+            - px(if self.word_wrap { 0.0 } else { self.h_offset });
+        let rel_x = position.x - text_x;
+        let family = self.ui_font_family(cx);
+        let font_size = self.settings.font_size();
+        let byte_col = if self.word_wrap {
+            let wrap_width =
+                paint::input_wrap_width(bounds.size.width.as_f32(), self.show_line_numbers);
+            let rel_y = (content_y - metrics.row_top(row)).max(0.0);
+            paint::wrapped_col_for_point(
+                &family,
+                font_size,
+                line,
+                px(wrap_width),
+                rel_y,
+                rel_x,
+                window,
+            )
+        } else {
+            paint::col_for_x(&family, font_size, line, rel_x, window)
+        };
+        let byte_col = clamp_col(line, byte_col);
+        let col = line[..byte_col].chars().count();
+        Some(InputPos { row, col })
     }
 
     fn output_pos_for_point(
@@ -2094,6 +2175,8 @@ impl RdiffApp {
     }
 
     fn recompute_alignment(&mut self, cx: &mut Context<Self>) {
+        self.text_selection = None;
+        self.input_drag = None;
         if let Err(err) = self.session.compute(&self.manual_anchors) {
             self.toast = Some(err);
             cx.notify();
@@ -2603,7 +2686,27 @@ impl RdiffApp {
             self.apply_scroll_drag(event.position, cx);
             return;
         }
-        let _ = window;
+        if let Some(mut drag) = self.input_drag
+            && let Some(pos) = self.input_pos_for_point(drag.side, event.position, window, cx)
+            && (drag.moved || pos != drag.anchor)
+        {
+            if !drag.moved {
+                drag.moved = true;
+                self.selection = None;
+                self.selection_anchor = None;
+                self.last_auto_copy_input = None;
+                self.cancel_pending_advance();
+                self.toast = None;
+            }
+            self.input_drag = Some(drag);
+            self.text_selection = Some(InputTextSelection {
+                side: drag.side,
+                anchor: drag.anchor,
+                focus: pos,
+            });
+            self.active_pane = drag.side.min(2);
+            cx.notify();
+        }
     }
 
     fn on_root_mouse_up(
@@ -2619,6 +2722,14 @@ impl RdiffApp {
             cx.notify();
         }
         if self.scroll_drag.take().is_some() {
+            cx.notify();
+        }
+        if self.input_drag.take().is_some() {
+            if let Some(selection) = self.text_selection
+                && selection.is_empty()
+            {
+                self.text_selection = None;
+            }
             cx.notify();
         }
         if self.editor.dragging {
@@ -3202,6 +3313,46 @@ impl RdiffApp {
             window,
             cx,
         );
+    }
+
+    fn copy_input(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() || self.session.inputs.is_empty() {
+            return;
+        }
+        let side = self.active_pane.min(2);
+        let text = self
+            .text_selection
+            .map(|selection| {
+                input_selection_text(&self.model.rows, self.lines.as_ref(), &selection)
+            })
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                self.selection
+                    .map(|(start, end)| {
+                        input_rows_text(&self.model.rows, self.lines.as_ref(), side, start, end)
+                    })
+                    .filter(|text| !text.is_empty())
+            })
+            .or_else(|| {
+                let rows = self.model.rows.len();
+                if rows == 0 {
+                    return None;
+                }
+                let row = self.current_row.min(rows - 1);
+                let text =
+                    input_rows_text(&self.model.rows, self.lines.as_ref(), side, row, row + 1);
+                (!text.is_empty()).then_some(text)
+            });
+        match text {
+            Some(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.toast = Some(self.tr("已复制选中文本"));
+            }
+            None => {
+                self.toast = Some(self.tr("请先选择要复制的文本"));
+            }
+        }
+        cx.notify();
     }
 
     fn input_selection_clipboard_text(&self, start: usize, end: usize) -> String {
@@ -4949,6 +5100,7 @@ impl RdiffApp {
             h_offset: self.h_offset,
             current_row: Some(self.current_row),
             selection: self.selection,
+            text_selection: self.text_selection,
             show_whitespace: self.show_whitespace_chars,
             highlight_whitespace_delta: self.highlight_whitespace_delta,
             show_line_numbers: self.show_line_numbers,
@@ -7679,6 +7831,7 @@ impl RdiffApp {
                 cx.listener(|this, _: &EditLine, window, cx| this.focus_output_editor(window, cx)),
             )
             .on_action(cx.listener(|this, _: &CopyLine, _window, cx| this.copy_current_line(cx)))
+            .on_action(cx.listener(|this, _: &CopyInput, _window, cx| this.copy_input(cx)))
             .on_action(cx.listener(|this, _: &AutoSolve, window, cx| this.reset_auto(window, cx)))
             .on_action(cx.listener(|this, _: &DeltasToConflicts, window, cx| {
                 this.deltas_to_conflicts(window, cx)
@@ -9551,6 +9704,205 @@ mod tests {
         })
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn diff_pane_drag_selects_text_and_ctrl_c_copies_plain_text(cx: &mut TestAppContext) {
+        let session = file_session(&[
+            ("a.txt", "hello world\n中文一行\nA-only\ntail\n"),
+            ("b.txt", "hello there\n中文一行\ntail\n"),
+        ]);
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let bounds_a = app.read_with(cx, |app, _| app.input_bounds.borrow()[0].unwrap());
+            let bounds_b = app.read_with(cx, |app, _| app.input_bounds.borrow()[1].unwrap());
+            let text_x_a = bounds_a.origin.x + px(paint::input_text_offset(true));
+            let text_x_b = bounds_b.origin.x + px(paint::input_text_offset(true));
+            let y_a = |row: f32| bounds_a.origin.y + px(row * ROW_HEIGHT + 6.0);
+            let y_b = |row: f32| bounds_b.origin.y + px(row * ROW_HEIGHT + 6.0);
+            let x_end_a = text_x_a + px(500.);
+            let x_end_b = text_x_b + px(500.);
+
+            // A plain click still selects the whole row and copies that row.
+            window.drag(
+                gpui_kit::point(text_x_a + px(12.), y_a(0.)),
+                gpui_kit::point(text_x_a + px(12.), y_a(0.)),
+                cx,
+            );
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.selection, Some((0, 1)));
+                assert!(app.text_selection.is_none());
+            });
+            window.press("ctrl-c", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("hello world".to_owned())
+            );
+
+            // Drag within one row selects only its text and clears row selection.
+            window.drag(
+                gpui_kit::point(text_x_a, y_a(0.)),
+                gpui_kit::point(x_end_a, y_a(0.)),
+                cx,
+            );
+            app.read_with(cx, |app, _| {
+                let selection = app.text_selection.expect("text selection");
+                assert_eq!(selection.side, 0);
+                assert_eq!(
+                    selection.bounds(),
+                    (InputPos { row: 0, col: 0 }, InputPos { row: 0, col: 11 })
+                );
+                assert!(app.selection.is_none(), "row highlight cleared on drag");
+            });
+            window.press("ctrl-c", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("hello world".to_owned())
+            );
+            app.read_with(cx, |app, _| {
+                assert!(
+                    app.toast
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("已复制选中文本")
+                );
+            });
+
+            // Cross-row drag copies UTF-8 text joined by one newline.
+            window.drag(
+                gpui_kit::point(text_x_a, y_a(0.)),
+                gpui_kit::point(x_end_a, y_a(1.)),
+                cx,
+            );
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.text_selection.unwrap().bounds(),
+                    (InputPos { row: 0, col: 0 }, InputPos { row: 1, col: 4 })
+                );
+            });
+            window.press("ctrl-c", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("hello world\n中文一行".to_owned())
+            );
+
+            // Reverse drag produces the same normalized selection.
+            window.drag(
+                gpui_kit::point(x_end_a, y_a(1.)),
+                gpui_kit::point(text_x_a, y_a(0.)),
+                cx,
+            );
+            window.press("ctrl-c", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("hello world\n中文一行".to_owned())
+            );
+
+            // Drag on pane B across the row where A has a line and B is filler:
+            // filler rows are skipped, real B lines remain newline-separated.
+            window.drag(
+                gpui_kit::point(text_x_b, y_b(1.)),
+                gpui_kit::point(x_end_b, y_b(3.)),
+                cx,
+            );
+            app.read_with(cx, |app, _| {
+                let selection = app.text_selection.expect("pane B selection");
+                assert_eq!(selection.side, 1);
+                assert_eq!(
+                    selection.bounds(),
+                    (InputPos { row: 1, col: 0 }, InputPos { row: 3, col: 4 })
+                );
+            });
+            window.press("ctrl-c", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("中文一行\ntail".to_owned())
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn input_selection_maps_wrapped_and_horizontally_scrolled_points(cx: &mut TestAppContext) {
+        let long_a = "A".repeat(240);
+        let long_b = "B".repeat(240);
+        let text_a = format!("{long_a}\ntail\n");
+        let text_b = format!("{long_b}\ntail\n");
+
+        // Wrapped: a drag into the second visual segment selects a prefix of
+        // the logical line rather than the whole line.
+        let session = file_session(&[("a.txt", &text_a), ("b.txt", &text_b)]);
+        let settings = Settings {
+            word_wrap: true,
+            ..Settings::default()
+        };
+        let (handle, app, _saved) = open_app(cx, session, settings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.input_metrics.borrow().metrics.row_height(0) > ROW_HEIGHT);
+            });
+            let bounds = app.read_with(cx, |app, _| app.input_bounds.borrow()[0].unwrap());
+            let text_x = bounds.origin.x + px(paint::input_text_offset(true));
+            window.drag(
+                gpui_kit::point(text_x, bounds.origin.y + px(4.)),
+                gpui_kit::point(text_x + px(200.), bounds.origin.y + px(ROW_HEIGHT * 1.5)),
+                cx,
+            );
+            let (start, end) = app.read_with(cx, |app, _| {
+                let selection = app.text_selection.expect("wrapped selection");
+                assert_eq!(selection.side, 0);
+                assert_eq!(selection.bounds().0, InputPos { row: 0, col: 0 });
+                selection.bounds()
+            });
+            assert!(start.col == 0 && end.col > 0 && end.col < long_a.chars().count());
+            window.press("ctrl-c", cx);
+            let expected: String = long_a.chars().take(end.col).collect();
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some(expected)
+            );
+        })
+        .unwrap();
+
+        // Horizontal scroll: the visible left edge maps to a shifted column.
+        let session = file_session(&[("a.txt", &text_a), ("b.txt", &text_b)]);
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |app, cx| {
+                app.h_offset = 120.0;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let bounds = app.read_with(cx, |app, _| app.input_bounds.borrow()[0].unwrap());
+            let visible_text_left = bounds.origin.x + px(paint::input_text_offset(true));
+            window.drag(
+                gpui_kit::point(visible_text_left, bounds.origin.y + px(6.)),
+                gpui_kit::point(visible_text_left + px(400.), bounds.origin.y + px(6.)),
+                cx,
+            );
+            let (start, end) = app.read_with(cx, |app, _| {
+                let selection = app.text_selection.expect("scrolled selection");
+                let (start, end) = selection.bounds();
+                assert_eq!(start.row, 0);
+                assert_eq!(end.row, 0);
+                (start.col, end.col)
+            });
+            assert!(
+                start > 0,
+                "visible left edge maps through horizontal scroll: {start}"
+            );
+            assert!(end > start);
+            window.press("ctrl-c", cx);
+            let expected: String = long_a.chars().skip(start).take(end - start).collect();
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some(expected)
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

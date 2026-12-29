@@ -19,7 +19,7 @@ use rdiff_core::{GroupKind, Side};
 use crate::editor::{EditorPos, clamp_col};
 use crate::row_metrics::{InputWrapStore, OutputWrapStore};
 use crate::search::{OutputRowMatches, SideRowMatches};
-use crate::view_model::{InputModel, OutputModel, highlight_ranges, row_line};
+use crate::view_model::{InputModel, InputTextSelection, OutputModel, highlight_ranges, row_line};
 
 pub use crate::row_metrics::ROW_HEIGHT;
 const SCROLLBAR_THICKNESS: f32 = 8.0;
@@ -599,6 +599,7 @@ pub struct InputPaint {
     pub h_offset: f32,
     pub current_row: Option<usize>,
     pub selection: Option<(usize, usize)>,
+    pub text_selection: Option<InputTextSelection>,
     pub show_whitespace: bool,
     pub highlight_whitespace_delta: bool,
     pub show_line_numbers: bool,
@@ -800,7 +801,43 @@ fn paint_input(
             let Some(line) = pane.lines[pane.side].get(line_idx) else {
                 continue;
             };
+            let selection_bounds = pane
+                .text_selection
+                .filter(|selection| selection.side == pane.side)
+                .map(|selection| selection.bounds());
+            let line_chars = line.chars().count();
+            let selection_range = selection_bounds.and_then(|(start, end)| {
+                (row >= start.row && row <= end.row).then(|| {
+                    let start_col = if row == start.row {
+                        start.col.min(line_chars)
+                    } else {
+                        0
+                    };
+                    let end_col = if row == end.row {
+                        end.col.min(line_chars)
+                    } else {
+                        line_chars
+                    };
+                    (start_col, end_col)
+                })
+            });
             if line.is_empty() {
+                if selection_bounds.is_some_and(|(start, end)| row >= start.row && row <= end.row) {
+                    window.paint_quad(quad(
+                        Bounds {
+                            origin: Point {
+                                x: text_x,
+                                y: y + px(2.),
+                            },
+                            size: size(px(2.), row_h - px(4.)),
+                        },
+                        px(1.),
+                        pane.palette.editor_selection,
+                        px(0.),
+                        transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                }
                 continue;
             }
             let ranges = highlight_ranges(&pane.model.rows[row], pane.side);
@@ -820,6 +857,24 @@ fn paint_input(
                     }
                     let base_chars = line[..seg.start].chars().count();
                     let seg_chars = seg_text.chars().count();
+                    let seg_y = y + px(seg_idx as f32 * ROW_HEIGHT);
+                    if let Some((sel_start, sel_end)) = selection_range {
+                        let sel_ranges = [(sel_start, sel_end)];
+                        paint_char_highlights(
+                            window,
+                            CharHighlights {
+                                font: &font,
+                                font_size: pane.font_size,
+                                text: seg_text,
+                                ranges: &sel_ranges,
+                                base_char: base_chars,
+                                x: text_x,
+                                y: seg_y,
+                                height: ROW_HEIGHT,
+                                color: pane.palette.editor_selection,
+                            },
+                        );
+                    }
                     let seg_ranges: Vec<(usize, usize)> = ranges
                         .iter()
                         .filter_map(|&(start, end)| {
@@ -832,7 +887,6 @@ fn paint_input(
                             ))
                         })
                         .collect();
-                    let seg_y = y + px(seg_idx as f32 * ROW_HEIGHT);
                     paint_char_highlights(
                         window,
                         CharHighlights {
@@ -873,6 +927,23 @@ fn paint_input(
                     );
                 }
             } else {
+                if let Some((sel_start, sel_end)) = selection_range {
+                    let sel_ranges = [(sel_start, sel_end)];
+                    paint_char_highlights(
+                        window,
+                        CharHighlights {
+                            font: &font,
+                            font_size: pane.font_size,
+                            text: line,
+                            ranges: &sel_ranges,
+                            base_char: 0,
+                            x: text_x,
+                            y,
+                            height: ROW_HEIGHT,
+                            color: pane.palette.editor_selection,
+                        },
+                    );
+                }
                 paint_char_highlights(
                     window,
                     CharHighlights {
