@@ -2,12 +2,12 @@
 
 ## 当前状态与下一步
 
-- 阶段：**实施中 — 阶段 1、2 完成，进入阶段 3**（2026-12-29 用户授权「按计划实施，记得及时commit」）。阶段 1（21d5c1ce21）与阶段 2 已提交；阶段 3 做视觉验收、截图更新与最终回归，详见 [progress.md](progress.md)。
+- 阶段：**全部完成**（2026-12-29 用户授权「按计划实施，记得及时commit」）。阶段 1（`21d5c1ce21`）、阶段 2（`30d16f1585`）与阶段 3（视觉验收/截图/最终回归）均已完成并验收，详见 [progress.md](progress.md)。
 - 已确认方向（用户回答）：
   - **布局**：`workbench` —— 窄标题栏 + 统一图标工具栏；合并模式显示上下文操作条；低频操作收进「更多」菜单。
   - **风格**：`modern-neutral` —— 8px 圆角、细边框、柔和 hover/选中底色、Lucide 图标；亮/暗主题一致并尊重现有自定义颜色。
   - **范围**：`chrome-only` —— 保留现有输入窗格 / 输出区 / 概览条几何、拖拽、快捷键与全部功能，只重做界面框架与控件（标题栏、工具栏、窗格头、查找条、状态栏、空态、弹层、toast）。
-- 下一步允许动作：执行阶段 3（真实窗口截图/亮暗/中英文/最小尺寸验收、更新 docs/screenshots、README/架构/进度文档与最终全量测试），完成后提交。
+- 下一步允许动作：无待实施项；R1–R6 已满足（真实窗口亮/暗、中文/English、1000×640、菜单/弹层截图与全量测试），仅 OS 文件对话框、物理打印与 Linux/macOS 等原有未验证项保持记录。
 - 过程与验证记录写入同目录 [progress.md](progress.md)；设计依据与代码现状见下文「现状与依据」。
 
 ## 现状与依据
@@ -106,6 +106,8 @@
 | R5 | 亮/暗主题、自定义颜色、中文/English、1000×640 下无硬编码错色/裁切/中文残留 | `cargo fmt --check`、clippy、`cargo test --workspace` 全绿；词典覆盖测试通过；亮/暗/英文截图与最小尺寸检查 |
 | R6 | diff/merge 引擎、布局几何、拖拽、滚动命中、设置 schema、CLI 行为无回归 | 全量测试通过；无引擎/CLI/设置结构变更 |
 
+**验收结论（2026-12-29）**：R1–R6 全部满足。R1/R3/R5 由真实窗口亮/暗、中文/English、1000×640 截图与无头可见性测试证明；R2 由菜单/差异计数/采用与保存的真实交互、既有快捷键测试及 `modern_chrome_menus_tooltips_and_states` 证明；R4 由真实设置弹层截图、无头弹层 X/关闭断言与既有确认/选项/统计/打开/设置测试证明；R6 由全量 `cargo test --workspace`（108+8+60）、`cargo fmt --check`、clippy 与既有 `--auto`/CLI 回归证明。证据与未验证项见 [progress.md](progress.md)。
+
 ## 推荐路线与工作包
 
 ### 阶段 1：设计基础与组件原语
@@ -129,6 +131,8 @@
 4. **弹层统一**：引入 `modal_shell` 应用到 `render_open_modal`、`render_options_modal`、`render_global_menu`、`render_close_confirm`、`render_confirm_modified`、`render_line_ending_confirm`、`render_stats_modal`、`render_settings_modal` 及 `find`/toast；保留所有交互逻辑与 id；确认/危险操作视觉区分；设置内部控件改为 Switch/chip/色块/页签样式（不改变设置字段与行为）。
 5. **本地化**：同步 `crates/rdiff/locales/en.yml`；新增 tooltip/菜单/空态/弹层字面量全部进 `tr/trf`；运行词典覆盖测试。
 - 验收：阶段 2 完成后运行 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、相关无头 GPUI 测试，再补全所有受影响的测试断言（更新因菜单收纳而改变点击路径的测试，保留行为断言）；不删减功能或静默跳过失败测试。
+
+> **状态（2026-12-29）**：阶段 3 已完成（真实窗口亮/暗/中文/English/1000×640、更多与差异菜单、设置/选项弹层、空态与保存后截图验收；替换 `docs/screenshots/` 四张截图；最终 `cargo fmt --check`、clippy、`cargo test --workspace` 全绿；见 [progress.md](progress.md)）。
 
 ### 阶段 3：视觉验收、文档与回归
 

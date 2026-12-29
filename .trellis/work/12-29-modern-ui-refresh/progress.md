@@ -39,3 +39,24 @@
 - 验证（阶段 2）：
   - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿：108 rdiff + 8 CLI + 60 core。
   - 真实窗口（C:/Users/Leon/AppData/Local/Temp/rdiff-ui-verify/，本机桌面已解锁）：启动三路 merge 窗口 2906×1717（2x DPI）截图确认标题栏/图标工具栏/合并上下文条/三窗格/输出头/状态栏渲染正常；`Ctrl+,` 打开设置弹层截图确认统一 modal（图标标题、分段页签、颜色色块/输入、底部恢复/关闭按钮）与遮罩层级；切到亮主题后主窗口截图确认亮/暗主题、pill/图标/自定义配色一致。阶段 3 继续补 diff 模式、更多菜单、英文/最小尺寸与 docs/screenshots 更新。
+
+### 阶段 3 完成（真实窗口视觉验收、截图更新与最终回归）
+
+- 真实窗口验收（本机桌面已解锁，Windows 2x DPI；应用均为当前二进制，`--config` 指向临时配置避免污染用户设置）：
+  - 亮/暗主题主窗口：2 文件 diff（DIFF 双栏、无合并条/输出区）、3 文件 diff（DIFF 三栏）、三路 merge（冲突未解决）截图确认标题栏、图标命令栏、合并上下文条、角色徽章/文件名/编码 chip/行尾 pill/图标更换清空、输出头、状态栏与 pill 配色一致；亮色截图确认对比度与自定义色板无异常。
+  - 设置弹层（`Ctrl+,`）：真实窗口截图确认统一 modal（图标标题、右上 X、分段页签容器、hex 输入 + 圆角色块、Switch 选项、底部恢复默认/重置布局/关闭）；Esc 关闭后主窗口恢复。
+  - 更多菜单：真实点击工具栏 `⋯` 打开受控 Popover，截图确认右侧对齐、图标+文字行、另存为快捷键提示、禁用项（未选中行时的手动对齐添加/清除）灰显；Esc 关闭。
+  - 差异计数菜单：真实点击 `3/3 ▾` 打开，截图确认首/当前/末差异行与快捷键提示、当前项图标；点击后跳转并关闭。
+  - 空态：无参数启动截图确认居中卡片、品牌图标、主/次按钮、纵向最近文件列表与拖放提示；英文界面文案完整。
+  - 1000×640 最小窗口（真实 `MoveWindow` 调整至 2000×1280 physical / 1000×640 logical，英文）：命令栏、合并条两行（统计+当前组+自动前进；全局/自动解决/拆分/合并/全部冲突 + 正则输入与应用）、三窗格头（A/B/C 徽章 + 完整文件名「Base/Local/Remote」+ 编码 chip + LF pill + 图标按钮）、输出头与状态栏全部可见无裁切；水平滚动条按既有行为出现。
+  - 交互文件断言：真实窗口 `Alt+2` 采用 B 后 `Ctrl+S` 保存 `out.txt`，内容为 Local 文本（`local_value`/`local`/`extra()`），截图显示已解决状态与保存 toast。
+  - 视觉验收后调整：窗格角色徽章从 `Base · A` 类长文本压缩为 `A/B/C` 字母（1000 宽下文件名不再截成单字）；正则输入宽度 190→140；`自动前进` 移到合并条第一行分组，1000×640 英文下合并条由 3 行降为 2 行；差异菜单「当前差异」改用 `LocateFixed` 图标。
+  - 清理：恢复被首次手测写入的 `%APPDATA%/rdiff/settings.json`（theme 回到 `system`，移除本次临时最近文件）与临时进程。
+- 文档/截图：
+  - 用最终二进制重拍并替换 `docs/screenshots/diff-2.png`、`diff-3.png`、`merge-conflict.png`、`merge-resolved.png`（暗色中文，README 原有图片链接继续有效）。
+  - `README.md` 更新界面/弹层/手动对齐入口/设置图标与快捷键格式说明；`docs/architecture.md` 增加 `ui/style.rs`、`AllAssets`、界面框架数据流 17、测试清单与设置面板入口。
+- 最终验证（最后一次代码编辑后）：
+  - `cargo fmt --check`：通过。
+  - `cargo clippy --workspace --all-targets -- -D warnings`：通过。
+  - `cargo test --workspace`：108 rdiff + 8 CLI + 60 core 全部通过（含 `display_keystroke_formats_combinations`、`modern_chrome_menus_tooltips_and_states`、`modern_chrome_renders_at_minimum_size_light_dark_english` 与词典覆盖测试）。
+- 未验证项：原生文件选择/保存对话框点击、OS 拖放事件、物理打印与 Linux/macOS 仍为未验证（沿用既有记录）；tooltip 的悬停视觉/窗口原生拖动按钮未手工逐项操作，由真实截图、无头事件与 `description()`/`accessibility_label` 断言覆盖。

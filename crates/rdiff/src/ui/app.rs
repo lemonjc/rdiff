@@ -4113,21 +4113,6 @@ impl RdiffApp {
         }
     }
 
-    fn side_role_label(&self, side: usize) -> &'static str {
-        let merge = self.session.merge;
-        let three = self.is_three_way();
-        match (merge, three, side) {
-            (true, true, 0) => "Base · A",
-            (true, true, 1) => "Local · B",
-            (true, true, 2) => "Remote · C",
-            (true, false, 0) => "Local · A",
-            (true, false, 1) => "Remote · B",
-            (false, _, 0) => "A",
-            (false, _, 1) => "B",
-            _ => "C",
-        }
-    }
-
     fn theme_label(&self) -> String {
         match self.settings.theme {
             ThemePref::System => self.tr("主题: 系统"),
@@ -4322,7 +4307,7 @@ impl RdiffApp {
                     fg,
                     muted,
                     "current-delta-btn",
-                    style::icons::SEARCH,
+                    style::icons::CURRENT_DELTA,
                     current_label.clone(),
                     Some(current_key.clone().into()),
                     false,
@@ -4708,6 +4693,14 @@ impl RdiffApp {
         let auto_advance_label = self.tr("自动前进");
         let regex_label = self.tr("应用正则");
         let regex_tooltip = regex_label.clone();
+        let auto_advance = style::label_button(
+            "auto-advance-btn",
+            style::icons::AUTO_ADVANCE,
+            auto_advance_label.clone(),
+            auto_advance_label,
+        )
+        .toggled(self.auto_advance)
+        .on_click(cx.listener(|this, _, _window, cx| this.toggle_auto_advance(cx)));
         let tools = h_flex()
             .items_center()
             .gap_1()
@@ -4758,16 +4751,6 @@ impl RdiffApp {
                     conflicts_label,
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.deltas_to_conflicts(window, cx))),
-            )
-            .child(
-                style::label_button(
-                    "auto-advance-btn",
-                    style::icons::AUTO_ADVANCE,
-                    auto_advance_label.clone(),
-                    auto_advance_label,
-                )
-                .toggled(self.auto_advance)
-                .on_click(cx.listener(|this, _, _window, cx| this.toggle_auto_advance(cx))),
             );
 
         let regex_group = h_flex()
@@ -4775,7 +4758,7 @@ impl RdiffApp {
             .gap_1()
             .child(
                 Input::new(&self.regex_input)
-                    .w(px(190.))
+                    .w(px(140.))
                     .prefix(style::icon(style::icons::REGEX, muted, 14.)),
             )
             .child(
@@ -4803,6 +4786,7 @@ impl RdiffApp {
             .child(style::divider_v(cx))
             .child(choices)
             .child(style::divider_v(cx))
+            .child(auto_advance)
             .child(tools)
             .child(regex_group)
             .into_any_element()
@@ -4810,7 +4794,6 @@ impl RdiffApp {
 
     fn render_pane_header(&mut self, side: usize, cx: &mut Context<Self>) -> AnyElement {
         let palette = paint::palette(cx, &self.settings.custom_colors);
-        let role = self.side_role_label(side);
         let labels = self.session.pane_labels();
         let present = side < self.session.inputs.len();
         let (name, meta) = if present {
@@ -4851,7 +4834,7 @@ impl RdiffApp {
                             .text_xs()
                             .font_medium()
                             .text_color(side_color)
-                            .child(role),
+                            .child(slot_letter(side)),
                     ),
             )
             .child(

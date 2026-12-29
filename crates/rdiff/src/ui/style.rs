@@ -33,6 +33,7 @@ pub mod icons {
     pub const NEXT_DELTA: IconName = IconName::ChevronDown;
     pub const SEARCH: IconName = IconName::Search;
     pub const MERGE: IconName = IconName::GitMerge;
+    pub const CURRENT_DELTA: IconName = IconName::LocateFixed;
     pub const WHITESPACE: IconName = IconName::Pilcrow;
     pub const OPTIONS: IconName = IconName::SlidersHorizontal;
     pub const MORE: IconName = IconName::Ellipsis;
