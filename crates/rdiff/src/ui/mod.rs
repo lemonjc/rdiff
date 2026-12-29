@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod paint;
+pub mod style;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -40,7 +41,7 @@ pub fn run(session: Session, settings: Settings) -> i32 {
     let result_flag = saved_ok.clone();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             let (window_w, window_h) = settings.window_size();

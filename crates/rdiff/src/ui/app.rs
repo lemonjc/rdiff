@@ -16,10 +16,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, ExternalPaths,
-    FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollEvent,
-    SharedString, Styled as _, Subscription, Window, div, px,
+    Anchor, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Entity,
+    ExternalPaths, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
+    ScrollEvent, SharedString, Styled as _, Subscription, Window, div, px,
 };
 use rdiff_core::{AlignAnchor, GlobalScope, GroupKind, Side, TextEncoding, validate_anchors};
 
@@ -29,6 +29,7 @@ use crate::search::{OutputRowMatches, SearchHit, SearchTarget, SideRowMatches};
 use crate::session::{InputOrigin, InputSlot, LineEndingChoice, OutputEncodingChoice, Session};
 use crate::settings::{Settings, SplitOrientation, ThemePref};
 use crate::ui::paint::{self, Palette, ROW_HEIGHT};
+use crate::ui::style;
 use crate::view_model::{InputModel, OutputModel, OverviewMode, row_line};
 
 mod actions {
@@ -89,6 +90,38 @@ fn translate_args(locale: &str, key: &str, args: &[(&str, &str)]) -> String {
         text = text.replace(&format!("%{{{name}}}"), value);
     }
     text
+}
+
+fn display_keystroke(raw: &str) -> String {
+    raw.split('-')
+        .map(|part| match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => "Ctrl".to_owned(),
+            "alt" => "Alt".to_owned(),
+            "shift" => "Shift".to_owned(),
+            "escape" => "Esc".to_owned(),
+            "space" => "Space".to_owned(),
+            "enter" | "return" => "Enter".to_owned(),
+            "tab" => "Tab".to_owned(),
+            "up" => "↑".to_owned(),
+            "down" => "↓".to_owned(),
+            "left" => "←".to_owned(),
+            "right" => "→".to_owned(),
+            "backspace" => "Backspace".to_owned(),
+            "delete" => "Delete".to_owned(),
+            "home" => "Home".to_owned(),
+            "end" => "End".to_owned(),
+            "pageup" => "PgUp".to_owned(),
+            "pagedown" => "PgDn".to_owned(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 fn visual_column(prefix: &str, tab_size: usize) -> usize {
@@ -199,6 +232,8 @@ enum Picker {
     InputEncoding(usize),
     OutputEncoding,
     OutputLineEnding,
+    DeltaMenu,
+    MoreMenu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4100,48 +4135,361 @@ impl RdiffApp {
     }
 
     fn render_title_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let mode = self.mode_name();
+        let mode_badge = if self.session.is_binary {
+            "BIN"
+        } else if self.is_merge() {
+            "MERGE"
+        } else {
+            "DIFF"
+        };
         let subtitle = if self.is_merge() {
             if let Some(output) = &self.session.output {
-                format!("{mode} · {}", output.display())
+                output.display().to_string()
             } else {
-                self.trf("%{mode} · 输出未保存", &[("mode", &mode)])
+                self.tr("输出未保存")
             }
+        } else if self.session.inputs.is_empty() {
+            self.tr("未打开文件")
         } else {
-            mode
+            self.session.pane_labels().join(" ↔ ")
         };
         let dirty = self.is_merge() && !self.saved_ok.get();
+        let theme_icon = match self.settings.theme {
+            ThemePref::System => style::icons::THEME_SYSTEM,
+            ThemePref::Light => style::icons::THEME_LIGHT,
+            ThemePref::Dark => style::icons::THEME_DARK,
+        };
+        let theme_tooltip = self.theme_label();
+        let settings_tooltip = format!("{} (Ctrl+,)", self.tr("设置…"));
         TitleBar::new()
+            .h(px(style::TITLE_BAR_HEIGHT))
+            .bg(cx.theme().background)
+            .border_color(cx.theme().border)
             .child(
                 h_flex()
                     .size_full()
                     .px_3()
-                    .gap_3()
+                    .gap_2()
                     .items_center()
-                    .child(div().text_sm().font_medium().child("rdiff"))
                     .child(
                         div()
+                            .size(px(24.))
+                            .rounded_md()
+                            .bg(style::tint(cx.theme().primary, 0.14))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(style::icon(style::icons::BRAND, cx.theme().primary, 14.)),
+                    )
+                    .child(div().text_sm().font_medium().child("rdiff"))
+                    .child(style::pill(
+                        mode_badge,
+                        cx.theme().primary,
+                        style::tint(cx.theme().primary, 0.12),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(subtitle),
                     )
                     .when(dirty, |this| {
                         this.child(
-                            div()
-                                .text_xs()
+                            h_flex()
+                                .h(px(20.))
+                                .px_2()
+                                .rounded_full()
+                                .gap_1()
+                                .items_center()
+                                .bg(style::tint(cx.theme().warning, 0.14))
                                 .text_color(cx.theme().warning)
-                                .child(self.tr("● 未保存")),
+                                .text_xs()
+                                .child(div().size(px(6.)).rounded_full().bg(cx.theme().warning))
+                                .child(self.tr("未保存")),
                         )
                     })
-                    .child(div().flex_1())
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.tr("Ctrl+O 打开 · F5 重载 · F8 下一个差异 · F7 下一个未解决 · Alt+1/2/3 采用 · Ctrl+S 保存")),
+                        style::icon_button("theme-btn", theme_icon, theme_tooltip).on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)),
+                        ),
+                    )
+                    .child(
+                        style::icon_button(
+                            "settings-btn",
+                            style::icons::SETTINGS,
+                            settings_tooltip,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                        ),
                     ),
             )
             .into_any_element()
+    }
+
+    fn key_hint(&self, action_id: &str) -> String {
+        display_keystroke(&crate::shortcuts::effective_keystroke(
+            action_id,
+            &self.settings.shortcuts,
+        ))
+    }
+
+    fn render_delta_menu(&self, cx: &mut Context<Self>) -> Popover {
+        let is_open = self.picker == Some(Picker::DeltaMenu);
+        let has_diff_rows = self.model.changed.iter().any(|changed| *changed)
+            || self.model.conflict.iter().any(|conflict| *conflict);
+        let total = self
+            .model
+            .changed
+            .iter()
+            .zip(self.model.conflict.iter())
+            .filter(|(changed, conflict)| **changed || **conflict)
+            .count();
+        let current = self
+            .model
+            .changed
+            .iter()
+            .zip(self.model.conflict.iter())
+            .enumerate()
+            .filter(|(row, (changed, conflict))| {
+                (**changed || **conflict) && *row <= self.current_row
+            })
+            .count();
+        let delta_label = format!("{current}/{total}");
+        let delta_tooltip = self.tr("差异跳转");
+        let first_label = self.tr("首个差异");
+        let current_label = self.tr("当前差异");
+        let last_label = self.tr("末个差异");
+        let first_key = self.key_hint("first_delta");
+        let current_key = self.key_hint("current_delta");
+        let last_key = self.key_hint("last_delta");
+        let entity = cx.entity();
+        let open_entity = entity.clone();
+        let first_entity = entity.clone();
+        let current_entity = entity.clone();
+        let last_entity = entity.clone();
+        Popover::new("delta-menu-popover")
+            .open(is_open)
+            .anchor(Anchor::TopRight)
+            .on_open_change(move |&now_open, window, cx| {
+                open_entity.update(cx, |app, cx| {
+                    if now_open {
+                        app.cancel_pending_advance();
+                        app.picker = Some(Picker::DeltaMenu);
+                        app.toast = None;
+                    } else if app.picker == Some(Picker::DeltaMenu) {
+                        app.picker = None;
+                        app.focus.focus(window, cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .trigger(
+                Button::new("delta-menu-btn")
+                    .small()
+                    .ghost()
+                    .h(px(28.))
+                    .label(delta_label)
+                    .dropdown_caret(true)
+                    .tooltip(delta_tooltip),
+            )
+            .content(move |_state, _window, cx| {
+                let fg = cx.theme().foreground;
+                let muted = cx.theme().muted_foreground;
+                let first_row = style::menu_item(
+                    fg,
+                    muted,
+                    "first-delta-btn",
+                    style::icons::PREV_DELTA,
+                    first_label.clone(),
+                    Some(first_key.clone().into()),
+                    !has_diff_rows,
+                );
+                let first_row = if has_diff_rows {
+                    let entity = first_entity.clone();
+                    first_row.on_click(move |_, window, cx| {
+                        entity.update(cx, |app, cx| {
+                            app.picker = None;
+                            app.focus.focus(window, cx);
+                            app.jump_first_delta(cx);
+                            cx.notify();
+                        });
+                    })
+                } else {
+                    first_row
+                };
+                let click_entity = current_entity.clone();
+                let current_row = style::menu_item(
+                    fg,
+                    muted,
+                    "current-delta-btn",
+                    style::icons::SEARCH,
+                    current_label.clone(),
+                    Some(current_key.clone().into()),
+                    false,
+                )
+                .on_click(move |_, window, cx| {
+                    click_entity.update(cx, |app, cx| {
+                        app.picker = None;
+                        app.focus.focus(window, cx);
+                        app.jump_current_delta(cx);
+                        cx.notify();
+                    });
+                });
+                let last_row = style::menu_item(
+                    fg,
+                    muted,
+                    "last-delta-btn",
+                    style::icons::NEXT_DELTA,
+                    last_label.clone(),
+                    Some(last_key.clone().into()),
+                    !has_diff_rows,
+                );
+                let last_row = if has_diff_rows {
+                    let entity = last_entity.clone();
+                    last_row.on_click(move |_, window, cx| {
+                        entity.update(cx, |app, cx| {
+                            app.picker = None;
+                            app.focus.focus(window, cx);
+                            app.jump_last_delta(cx);
+                            cx.notify();
+                        });
+                    })
+                } else {
+                    last_row
+                };
+                v_flex()
+                    .w(px(196.))
+                    .gap_1()
+                    .child(first_row)
+                    .child(current_row)
+                    .child(last_row)
+            })
+    }
+
+    fn render_more_menu(&self, cx: &mut Context<Self>) -> Popover {
+        let is_open = self.picker == Some(Picker::MoreMenu);
+        let merge = self.is_merge();
+        let unsolved = self
+            .output_model
+            .as_ref()
+            .map(|model| model.unsolved)
+            .unwrap_or(0);
+        let has_selection = self.selection.is_some();
+        let anchor_count = self.manual_anchors.len();
+        let save_as_label = self.tr("另存为");
+        let save_as_key = self.key_hint("save_as");
+        let manual_add_label = self.tr("添加手动对齐");
+        let manual_clear_label = self.trf(
+            "清除手动对齐 (%{count})",
+            &[("count", &anchor_count.to_string())],
+        );
+        let tooltip = self.tr("更多操作");
+        let entity = cx.entity();
+        let open_entity = entity.clone();
+        let save_as_entity = entity.clone();
+        let manual_add_entity = entity.clone();
+        let manual_clear_entity = entity;
+        Popover::new("more-menu-popover")
+            .open(is_open)
+            .anchor(Anchor::TopRight)
+            .on_open_change(move |&now_open, window, cx| {
+                open_entity.update(cx, |app, cx| {
+                    if now_open {
+                        app.cancel_pending_advance();
+                        app.picker = Some(Picker::MoreMenu);
+                        app.toast = None;
+                    } else if app.picker == Some(Picker::MoreMenu) {
+                        app.picker = None;
+                        app.focus.focus(window, cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .trigger(style::icon_button(
+                "more-menu-btn",
+                style::icons::MORE,
+                tooltip,
+            ))
+            .content(move |_state, _window, cx| {
+                let fg = cx.theme().foreground;
+                let muted = cx.theme().muted_foreground;
+                let border = cx.theme().border;
+                let mut menu = v_flex().w(px(224.)).gap_1();
+                if merge {
+                    let row = style::menu_item(
+                        fg,
+                        muted,
+                        "save-as-btn",
+                        style::icons::SAVE_AS,
+                        save_as_label.clone(),
+                        Some(save_as_key.clone().into()),
+                        unsolved > 0,
+                    );
+                    let row = if unsolved > 0 {
+                        row
+                    } else {
+                        let entity = save_as_entity.clone();
+                        row.on_click(move |_, window, cx| {
+                            entity.update(cx, |app, cx| {
+                                app.picker = None;
+                                app.focus.focus(window, cx);
+                                app.save_as(cx);
+                                cx.notify();
+                            });
+                        })
+                    };
+                    menu = menu.child(row).child(div().h(px(1.)).bg(border));
+                }
+                let add_row = style::menu_item(
+                    fg,
+                    muted,
+                    "manual-add-btn",
+                    style::icons::MANUAL_ADD,
+                    manual_add_label.clone(),
+                    None,
+                    !has_selection,
+                );
+                let add_row = if has_selection {
+                    let entity = manual_add_entity.clone();
+                    add_row.on_click(move |_, window, cx| {
+                        entity.update(cx, |app, cx| {
+                            app.picker = None;
+                            app.focus.focus(window, cx);
+                            app.add_manual_anchor(window, cx);
+                            cx.notify();
+                        });
+                    })
+                } else {
+                    add_row
+                };
+                let clear_row = style::menu_item(
+                    fg,
+                    muted,
+                    "manual-clear-btn",
+                    style::icons::MANUAL_CLEAR,
+                    manual_clear_label.clone(),
+                    None,
+                    anchor_count == 0,
+                );
+                let clear_row = if anchor_count > 0 {
+                    let entity = manual_clear_entity.clone();
+                    clear_row.on_click(move |_, window, cx| {
+                        entity.update(cx, |app, cx| {
+                            app.picker = None;
+                            app.focus.focus(window, cx);
+                            app.clear_manual_anchors(window, cx);
+                            cx.notify();
+                        });
+                    })
+                } else {
+                    clear_row
+                };
+                menu.child(add_row).child(clear_row)
+            })
     }
 
     fn render_command_bar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -4151,172 +4499,130 @@ impl RdiffApp {
             .as_ref()
             .map(|model| model.unsolved)
             .unwrap_or(0);
-        let theme_label = self.theme_label();
-        let has_selection = self.selection.is_some();
-        let anchor_count = self.manual_anchors.len();
         let has_diff_rows = self.model.changed.iter().any(|changed| *changed)
             || self.model.conflict.iter().any(|conflict| *conflict);
-
-        h_flex()
-            .h_9()
+        let open_label = self.tr("打开…");
+        let paste_tooltip = format!("{} ({})", self.tr("粘贴输入"), self.key_hint("paste_input"));
+        let reload_tooltip = format!("{} ({})", self.tr("重载"), self.key_hint("reload"));
+        let merge_tooltip = self.tr("合并视图");
+        let prev_tooltip = format!(
+            "{} ({})",
+            self.tr("上一个差异"),
+            self.key_hint("prev_delta")
+        );
+        let next_tooltip = format!(
+            "{} ({})",
+            self.tr("下一个差异"),
+            self.key_hint("next_delta")
+        );
+        let find_tooltip = format!("{} ({})", self.tr("查找"), self.key_hint("open_find"));
+        let whitespace_tooltip = self.tr("显示空白");
+        let options_tooltip = self.tr("选项…");
+        let delta_menu = self.render_delta_menu(cx);
+        let more_menu = self.render_more_menu(cx);
+        let mut bar = h_flex()
+            .h(px(style::COMMAND_BAR_HEIGHT))
             .flex_none()
             .px_3()
-            .gap_2()
+            .gap_1()
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
+            .bg(cx.theme().background)
             .child(
                 Button::new("open-btn")
                     .small()
-                    .label(self.tr("打开…"))
+                    .outline()
+                    .h(px(28.))
+                    .icon(style::icons::OPEN)
+                    .label(open_label.clone())
+                    .tooltip(format!("{open_label} ({})", self.key_hint("open")))
                     .on_click(cx.listener(|this, _, _window, cx| this.open_open_modal(cx))),
-            )
-            .child(
-                Button::new("paste-input-btn")
+            );
+        if merge {
+            let save_label = if self.saved_ok.get() {
+                self.tr("保存")
+            } else {
+                self.tr("保存*")
+            };
+            let save_tooltip = format!("{save_label} ({})", self.key_hint("save"));
+            bar = bar.child(
+                Button::new("save-btn")
                     .small()
-                    .label(self.tr("粘贴输入"))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.paste_into_pane(None, window, cx)),
-                    ),
+                    .primary()
+                    .h(px(28.))
+                    .icon(style::icons::SAVE)
+                    .label(save_label)
+                    .tooltip(save_tooltip)
+                    .disabled(unsolved > 0)
+                    .on_click(cx.listener(|this, _, _window, cx| this.save(cx))),
+            );
+        }
+        bar = bar
+            .child(
+                style::icon_button("paste-input-btn", style::icons::PASTE, paste_tooltip).on_click(
+                    cx.listener(|this, _, window, cx| this.paste_into_pane(None, window, cx)),
+                ),
             )
             .when(self.session.has_file_inputs(), |this| {
                 this.child(
-                    Button::new("reload-btn")
-                        .small()
-                        .label(self.tr("重载"))
+                    style::icon_button("reload-btn", style::icons::RELOAD, reload_tooltip)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.reload_inputs(window, cx)),
                         ),
                 )
-            })
-            .when(merge, |this| {
-                this.child(
-                    Button::new("save-btn")
-                        .small()
-                        .primary()
-                        .label(if self.saved_ok.get() {
-                            self.tr("保存")
-                        } else {
-                            self.tr("保存*")
-                        })
-                        .disabled(unsolved > 0)
-                        .on_click(cx.listener(|this, _, _window, cx| this.save(cx))),
+            });
+        if self.session.inputs.len() >= 2 && !self.session.is_binary {
+            bar = bar.child(
+                Button::new("merge-toggle-btn")
+                    .small()
+                    .ghost()
+                    .h(px(28.))
+                    .icon(style::icons::MERGE)
+                    .label(merge_tooltip.clone())
+                    .tooltip(merge_tooltip)
+                    .toggled(self.session.merge)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.toggle_merge_mode(window, cx)),
+                    ),
+            );
+        }
+        bar =
+            bar.child(style::divider_v(cx))
+                .child(
+                    style::icon_button("prev-delta-btn", style::icons::PREV_DELTA, prev_tooltip)
+                        .on_click(cx.listener(|this, _, _window, cx| this.nav_delta(-1, cx))),
                 )
                 .child(
-                    Button::new("save-as-btn")
-                        .small()
-                        .label(self.tr("另存为"))
-                        .disabled(unsolved > 0)
-                        .on_click(cx.listener(|this, _, _window, cx| this.save_as(cx))),
+                    style::icon_button("next-delta-btn", style::icons::NEXT_DELTA, next_tooltip)
+                        .disabled(!has_diff_rows)
+                        .on_click(cx.listener(|this, _, _window, cx| this.nav_delta(1, cx))),
                 )
-            })
-            .when(
-                self.session.inputs.len() >= 2 && !self.session.is_binary,
-                |this| {
-                    this.child(
-                        Button::new("merge-toggle-btn")
-                            .small()
-                            .label(self.tr("合并视图"))
-                            .toggled(self.session.merge)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_merge_mode(window, cx)
-                            })),
+                .child(delta_menu)
+                .child(
+                    style::icon_button("find-btn", style::icons::SEARCH, find_tooltip)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
+                )
+                .child(div().flex_1())
+                .child(style::divider_v(cx))
+                .child(
+                    style::icon_button(
+                        "whitespace-btn",
+                        style::icons::WHITESPACE,
+                        whitespace_tooltip,
                     )
-                },
-            )
-            .child(
-                Button::new("prev-delta-btn")
-                    .small()
-                    .label(self.tr("上一个差异"))
-                    .on_click(cx.listener(|this, _, _window, cx| this.nav_delta(-1, cx))),
-            )
-            .child(
-                Button::new("next-delta-btn")
-                    .small()
-                    .label(self.tr("下一个差异"))
-                    .disabled(!has_diff_rows)
-                    .on_click(cx.listener(|this, _, _window, cx| this.nav_delta(1, cx))),
-            )
-            .child(
-                Button::new("find-btn")
-                    .small()
-                    .label(self.tr("查找"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
-            )
-            .child(
-                Button::new("current-delta-btn")
-                    .small()
-                    .label(self.tr("当前差异"))
-                    .on_click(cx.listener(|this, _, _window, cx| this.jump_current_delta(cx))),
-            )
-            .child(
-                Button::new("first-delta-btn")
-                    .small()
-                    .label(self.tr("首个差异"))
-                    .disabled(!has_diff_rows)
-                    .on_click(cx.listener(|this, _, _window, cx| this.jump_first_delta(cx))),
-            )
-            .child(
-                Button::new("last-delta-btn")
-                    .small()
-                    .label(self.tr("末个差异"))
-                    .disabled(!has_diff_rows)
-                    .on_click(cx.listener(|this, _, _window, cx| this.jump_last_delta(cx))),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("options-btn")
-                    .small()
-                    .label(self.tr("选项…"))
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.modal = Some(Modal::Options);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("settings-btn")
-                    .small()
-                    .label(self.tr("设置…"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-            )
-            .child(
-                Button::new("whitespace-btn")
-                    .small()
-                    .label(self.tr("显示空白"))
                     .toggled(self.show_whitespace_chars)
                     .on_click(cx.listener(|this, _, _window, cx| this.toggle_whitespace(cx))),
-            )
-            .child(
-                Button::new("manual-add-btn")
-                    .small()
-                    .label(self.tr("添加手动对齐"))
-                    .disabled(!has_selection)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.add_manual_anchor(window, cx)),
-                    ),
-            )
-            .when(anchor_count > 0, |this| {
-                this.child(
-                    Button::new("manual-clear-btn")
-                        .small()
-                        .label(self.trf(
-                            "清除手动对齐 (%{count})",
-                            &[("count", &anchor_count.to_string())],
-                        ))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.clear_manual_anchors(window, cx)
-                            }),
-                        ),
                 )
-            })
-            .child(
-                Button::new("theme-btn")
-                    .small()
-                    .label(theme_label)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))),
-            )
-            .into_any_element()
+                .child(
+                    style::icon_button("options-btn", style::icons::OPTIONS, options_tooltip)
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.modal = Some(Modal::Options);
+                            cx.notify();
+                        })),
+                )
+                .child(more_menu);
+        bar.into_any_element()
     }
 
     fn render_merge_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -8462,9 +8768,16 @@ mod tests {
             app.read_with(cx, |app, _| assert_eq!(app.current_row, 8));
             window.press("pageup", cx);
             app.read_with(cx, |app, _| assert_eq!(app.current_row, 0));
+            window.click("delta-menu-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.picker, Some(Picker::DeltaMenu)));
+            window.render_frame(cx);
             window.click("last-delta-btn", cx);
+            window.render_frame(cx);
             app.read_with(cx, |app, _| assert_eq!(app.current_row, 5));
+            window.click("delta-menu-btn", cx);
+            window.render_frame(cx);
             window.click("first-delta-btn", cx);
+            window.render_frame(cx);
             app.read_with(cx, |app, _| assert_eq!(app.current_row, 1));
             // Current diff from an unchanged row jumps forward to the next delta.
             window.press("down", cx);
@@ -8472,7 +8785,10 @@ mod tests {
             app.read_with(cx, |app, _| assert_eq!(app.current_row, 3));
             window.press("down", cx);
             app.read_with(cx, |app, _| assert_eq!(app.current_row, 4));
+            window.click("delta-menu-btn", cx);
+            window.render_frame(cx);
             window.click("current-delta-btn", cx);
+            window.render_frame(cx);
             app.read_with(cx, |app, _| assert_eq!(app.current_row, 5));
         })
         .unwrap();
