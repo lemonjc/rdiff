@@ -17,10 +17,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Entity,
+    Anchor, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity,
     ExternalPaths, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
-    ScrollEvent, SharedString, Styled as _, Subscription, Window, div, px,
+    ScrollEvent, SharedString, Styled as _, Subscription, Window, canvas, div, px,
 };
 use rdiff_core::{AlignAnchor, GlobalScope, GroupKind, Side, TextEncoding, validate_anchors};
 
@@ -2527,6 +2527,17 @@ impl RdiffApp {
         cx.notify();
     }
 
+    fn drag_resize_cursor(&self) -> Option<CursorStyle> {
+        let drag = self.split_drag.as_ref()?;
+        Some(match drag.kind {
+            SplitKind::Vertical => CursorStyle::ResizeRow,
+            SplitKind::Panes { .. } => match self.settings.split_orientation {
+                SplitOrientation::SideBySide => CursorStyle::ResizeColumn,
+                SplitOrientation::Stacked => CursorStyle::ResizeRow,
+            },
+        })
+    }
+
     fn on_root_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -2605,6 +2616,7 @@ impl RdiffApp {
         if self.split_drag.take().is_some() {
             self.settings.save();
             saved = true;
+            cx.notify();
         }
         if self.scroll_drag.take().is_some() {
             cx.notify();
@@ -5399,15 +5411,50 @@ impl RdiffApp {
     }
 
     fn render_vertical_splitter(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let active = matches!(
+            self.split_drag.as_ref().map(|drag| &drag.kind),
+            Some(SplitKind::Vertical)
+        );
+        let primary = cx.theme().primary;
+        let active_bg = style::tint(primary, style::SPLITTER_ACTIVE_ALPHA);
+        let hover_bg = if active {
+            active_bg
+        } else {
+            style::tint(primary, style::SPLITTER_HOVER_ALPHA)
+        };
+        let line_color = if active { primary } else { cx.theme().border };
+        let line_height = if active {
+            style::SPLITTER_LINE_ACTIVE
+        } else {
+            style::SPLITTER_LINE_REST
+        };
+        let group: SharedString = "vertical-splitter-group".into();
+        let line_group = group.clone();
+        let line = div()
+            .h(px(line_height))
+            .w_full()
+            .bg(line_color)
+            .when(!active, move |line| {
+                line.group_hover(line_group, move |style| {
+                    style.h(px(style::SPLITTER_LINE_ACTIVE)).bg(primary)
+                })
+            });
         h_flex()
-            .id("vertical-splitter")
-            .h(px(5.))
+            .group(group)
+            .h(px(style::SPLITTER_HIT_SIZE))
             .w_full()
             .flex_none()
             .items_center()
             .justify_center()
-            .bg(cx.theme().background)
-            .child(div().h(px(1.)).w_full().bg(cx.theme().border))
+            .cursor_row_resize()
+            .bg(if active {
+                active_bg
+            } else {
+                cx.theme().background
+            })
+            .hover(move |style| style.bg(hover_bg))
+            .id("vertical-splitter")
+            .child(line)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _window, cx| {
@@ -5424,26 +5471,80 @@ impl RdiffApp {
         orientation: SplitOrientation,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let active = matches!(
+            self.split_drag.as_ref().map(|drag| &drag.kind),
+            Some(SplitKind::Panes {
+                left: active_left,
+                right: active_right,
+            }) if *active_left == left && *active_right == right
+        );
+        let primary = cx.theme().primary;
+        let active_bg = style::tint(primary, style::SPLITTER_ACTIVE_ALPHA);
+        let hover_bg = if active {
+            active_bg
+        } else {
+            style::tint(primary, style::SPLITTER_HOVER_ALPHA)
+        };
+        let base_bg = if active {
+            active_bg
+        } else {
+            cx.theme().background
+        };
+        let line_color = if active { primary } else { cx.theme().border };
+        let line_size = if active {
+            style::SPLITTER_LINE_ACTIVE
+        } else {
+            style::SPLITTER_LINE_REST
+        };
+        let group_name: SharedString = format!("pane-splitter-{left}-{right}").into();
+        let line = match orientation {
+            SplitOrientation::SideBySide => {
+                let line_group = group_name.clone();
+                div()
+                    .w(px(line_size))
+                    .h_full()
+                    .bg(line_color)
+                    .when(!active, move |line| {
+                        line.group_hover(line_group, move |style| {
+                            style.w(px(style::SPLITTER_LINE_ACTIVE)).bg(primary)
+                        })
+                    })
+            }
+            SplitOrientation::Stacked => {
+                let line_group = group_name.clone();
+                div()
+                    .h(px(line_size))
+                    .w_full()
+                    .bg(line_color)
+                    .when(!active, move |line| {
+                        line.group_hover(line_group, move |style| {
+                            style.h(px(style::SPLITTER_LINE_ACTIVE)).bg(primary)
+                        })
+                    })
+            }
+        };
         let splitter = match orientation {
             SplitOrientation::SideBySide => div()
                 .h_full()
-                .w(px(5.))
+                .w(px(style::SPLITTER_HIT_SIZE))
                 .flex_none()
                 .flex()
                 .justify_center()
-                .bg(cx.theme().background)
-                .child(div().w(px(1.)).h_full().bg(cx.theme().border)),
+                .cursor_col_resize(),
             SplitOrientation::Stacked => div()
                 .w_full()
-                .h(px(5.))
+                .h(px(style::SPLITTER_HIT_SIZE))
                 .flex_none()
                 .flex()
                 .items_center()
-                .bg(cx.theme().background)
-                .child(div().h(px(1.)).w_full().bg(cx.theme().border)),
+                .cursor_row_resize(),
         };
         splitter
+            .group(group_name)
+            .bg(base_bg)
+            .hover(move |style| style.bg(hover_bg))
             .id(format!("pane-splitter-{left}-{right}"))
+            .child(line)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
@@ -7609,6 +7710,12 @@ impl RdiffApp {
             self.render_workspace(&palette, &mono, window, cx)
         };
         root = root.child(workspace).child(self.render_status_bar(cx));
+        if let Some(cursor) = self.drag_resize_cursor() {
+            root = root.child(div().absolute().top_0().left_0().size_full().child(canvas(
+                |_, _, _| (),
+                move |_, _, window, _| window.set_window_cursor_style(cursor),
+            )));
+        }
 
         if let Some(toast) = &self.toast {
             let message = toast.clone();
@@ -8818,7 +8925,7 @@ mod tests {
             let initial_ratio = app.read_with(cx, |app, _| app.settings.layout_output_ratio);
             // Drag the vertical splitter up (grow output pane).
             let split_x = b0.origin.x + b0.size.width / 2.0;
-            let split_y = b0.origin.y + b0.size.height + px(2.0);
+            let split_y = b0.origin.y + b0.size.height + px(6.0);
             window.drag(
                 gpui_kit::point(split_x, split_y),
                 gpui_kit::point(split_x, split_y - px(60.)),
@@ -8846,7 +8953,7 @@ mod tests {
             window.render_frame(cx);
             let b0 = app.read_with(cx, |app, _| app.input_bounds.borrow()[0].unwrap());
             // Drag the splitter between input panes A and B to the right.
-            let pane_split_x = b0.origin.x + b0.size.width + px(2.0);
+            let pane_split_x = b0.origin.x + b0.size.width + px(6.0);
             let pane_y = b0.origin.y + px(20.);
             window.drag(
                 gpui_kit::point(pane_split_x, pane_y),
@@ -8921,6 +9028,138 @@ mod tests {
             saved["split_orientation"],
             serde_json::Value::String("side_by_side".into())
         );
+    }
+
+    #[gpui_kit::test]
+    fn splitter_drag_starts_near_edge_tracks_active_kind_and_clears(cx: &mut TestAppContext) {
+        use gpui_kit::InputEvent as _;
+
+        let mut session = file_session(&[
+            ("base.txt", "one\ntwo\nthree\n"),
+            ("local.txt", "ONE\ntwo\nthree\n"),
+            ("remote.txt", "one\ntwo\nthree\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            let dispatch_move = |window: &mut Window, cx: &mut App, position, pressed| {
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position,
+                        pressed_button: pressed,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+            };
+            let dispatch_down = |window: &mut Window, cx: &mut App, position| {
+                window.dispatch_event(
+                    MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+            };
+            let dispatch_up = |window: &mut Window, cx: &mut App, position| {
+                window.dispatch_event(
+                    MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+            };
+
+            window.render_frame(cx);
+            let b0 = app.read_with(cx, |app, _| app.input_bounds.borrow()[0].unwrap());
+            let pane_start =
+                gpui_kit::point(b0.origin.x + b0.size.width + px(6.0), b0.origin.y + px(20.));
+            dispatch_move(window, cx, pane_start, None);
+            dispatch_down(window, cx, pane_start);
+            app.read_with(cx, |app, _| {
+                assert!(matches!(
+                    app.split_drag.as_ref().map(|drag| &drag.kind),
+                    Some(SplitKind::Panes { left: 0, right: 1 })
+                ));
+                assert_eq!(app.drag_resize_cursor(), Some(CursorStyle::ResizeColumn));
+            });
+            let pane_end = gpui_kit::point(pane_start.x + px(40.0), pane_start.y);
+            dispatch_move(window, cx, pane_end, Some(MouseButton::Left));
+            app.read_with(cx, |app, _| {
+                assert!(app.split_drag.is_some());
+                assert_eq!(app.drag_resize_cursor(), Some(CursorStyle::ResizeColumn));
+                assert!(app.settings.pane_ratio(0) > app.settings.pane_ratio(1));
+            });
+            dispatch_up(window, cx, pane_end);
+            app.read_with(cx, |app, _| {
+                assert!(app.split_drag.is_none());
+                assert_eq!(app.drag_resize_cursor(), None);
+            });
+
+            // Stacked horizontal pane splitter also accepts an edge drag.
+            app.update(cx, |app, cx| {
+                app.set_split_orientation(SplitOrientation::Stacked, cx)
+            });
+            window.render_frame(cx);
+            let b0 = app.read_with(cx, |app, _| app.input_bounds.borrow()[0].unwrap());
+            let stacked_start = gpui_kit::point(
+                b0.origin.x + px(20.0),
+                b0.origin.y + b0.size.height + px(6.0),
+            );
+            dispatch_move(window, cx, stacked_start, None);
+            dispatch_down(window, cx, stacked_start);
+            app.read_with(cx, |app, _| {
+                assert!(matches!(
+                    app.split_drag.as_ref().map(|drag| &drag.kind),
+                    Some(SplitKind::Panes { left: 0, right: 1 })
+                ));
+                assert_eq!(app.drag_resize_cursor(), Some(CursorStyle::ResizeRow));
+            });
+            let stacked_end = gpui_kit::point(stacked_start.x, stacked_start.y + px(30.0));
+            dispatch_move(window, cx, stacked_end, Some(MouseButton::Left));
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.drag_resize_cursor(), Some(CursorStyle::ResizeRow));
+                assert!(app.settings.pane_ratio(0) > app.settings.pane_ratio(1));
+            });
+            dispatch_up(window, cx, stacked_end);
+            app.read_with(cx, |app, _| {
+                assert!(app.split_drag.is_none());
+                assert_eq!(app.drag_resize_cursor(), None);
+            });
+
+            // Input/output horizontal splitter accepts an edge drag too.
+            window.render_frame(cx);
+            let b2 = app.read_with(cx, |app, _| app.input_bounds.borrow()[2].unwrap());
+            let output_start = gpui_kit::point(
+                b2.origin.x + px(20.0),
+                b2.origin.y + b2.size.height + px(6.0),
+            );
+            dispatch_move(window, cx, output_start, None);
+            dispatch_down(window, cx, output_start);
+            app.read_with(cx, |app, _| {
+                assert!(matches!(
+                    app.split_drag.as_ref().map(|drag| &drag.kind),
+                    Some(SplitKind::Vertical)
+                ));
+                assert_eq!(app.drag_resize_cursor(), Some(CursorStyle::ResizeRow));
+            });
+            dispatch_up(window, cx, output_start);
+            app.read_with(cx, |app, _| {
+                assert!(app.split_drag.is_none());
+                assert_eq!(app.drag_resize_cursor(), None);
+            });
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

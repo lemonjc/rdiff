@@ -18,6 +18,11 @@ pub const COMMAND_BAR_HEIGHT: f32 = 44.0;
 pub const FIND_BAR_HEIGHT: f32 = 34.0;
 pub const PANE_HEADER_HEIGHT: f32 = 32.0;
 pub const STATUS_BAR_HEIGHT: f32 = 28.0;
+pub const SPLITTER_HIT_SIZE: f32 = 8.0;
+pub const SPLITTER_LINE_REST: f32 = 1.0;
+pub const SPLITTER_LINE_ACTIVE: f32 = 3.0;
+pub const SPLITTER_HOVER_ALPHA: f32 = 0.12;
+pub const SPLITTER_ACTIVE_ALPHA: f32 = 0.22;
 
 /// Semantic Lucide icon names used by the application chrome.
 pub mod icons {
