@@ -1,0 +1,13 @@
+[package]
+name = "rdiff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native file diff and three-way merge tool inspired by KDiff3"
+
+[[bin]]
+name = "rdiff"
+path = "src/main.rs"
+
+[dependencies]
+rdiff-core = { path = "../rdiff-core" }
