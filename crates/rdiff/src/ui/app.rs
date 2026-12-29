@@ -5338,13 +5338,22 @@ impl RdiffApp {
                     ),
                 );
             } else {
+                // Flex-grow only fills the container when weights sum to 1 or
+                // more; ratios may still describe 3 panes when only 2 are
+                // visible (two-file diff or a hidden pane), so normalize over
+                // the visible panes.
+                let total_weight: f32 = visible_list
+                    .iter()
+                    .map(|side| self.settings.pane_ratio(*side).max(0.01))
+                    .sum::<f32>()
+                    .max(f32::EPSILON);
                 for (idx, side) in visible_list.iter().enumerate() {
                     if idx > 0 {
                         let prev = visible_list[idx - 1];
                         panes =
                             panes.child(self.render_pane_splitter(prev, *side, orientation, cx));
                     }
-                    let weight = self.settings.pane_ratio(*side).max(0.01);
+                    let weight = self.settings.pane_ratio(*side).max(0.01) / total_weight;
                     let pane = self.render_input_pane(*side, palette, mono, cx);
                     panes = panes.child(
                         div()
@@ -9028,6 +9037,84 @@ mod tests {
             saved["split_orientation"],
             serde_json::Value::String("side_by_side".into())
         );
+    }
+
+    #[gpui_kit::test]
+    fn visible_panes_fill_width_after_three_pane_ratios(cx: &mut TestAppContext) {
+        // Two-file diff after a three-way split saved three normalized ratios:
+        // only A/B are visible, and they must still fill the whole width.
+        let settings = Settings {
+            layout_pane_ratios: vec![1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+            ..Settings::default()
+        };
+        let session = file_session(&[("left.txt", "one\ntwo\n"), ("right.txt", "ONE\ntwo\n")]);
+        let (handle, app, _saved) = open_app(cx, session, settings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                let bounds = app.input_bounds.borrow();
+                let b0 = bounds[0].expect("left pane painted");
+                let b1 = bounds[1].expect("right pane painted");
+                let overview = app.overview_bounds.borrow().expect("overview painted");
+                let right = b1.origin.x.as_f32() + b1.size.width.as_f32();
+                // 1px pane border + 1px overview border sit between the bounds.
+                assert!(
+                    (right - overview.origin.x.as_f32()).abs() < 3.0,
+                    "right pane must reach overview: pane right {right}, overview left {}",
+                    overview.origin.x.as_f32()
+                );
+                assert!(
+                    (b0.size.width.as_f32() - b1.size.width.as_f32()).abs() < 1.0,
+                    "equal ratios keep equal widths: {} vs {}",
+                    b0.size.width.as_f32(),
+                    b1.size.width.as_f32()
+                );
+                assert!(
+                    b0.size.width.as_f32() > 600.0,
+                    "pane width {} should span half the window",
+                    b0.size.width.as_f32()
+                );
+            });
+        })
+        .unwrap();
+
+        // Three-way merge with pane C hidden keeps A/B filling the width in a
+        // 2:1 ratio instead of leaving C's share blank.
+        let mut session = file_session(&[
+            ("base.txt", "one\n"),
+            ("local.txt", "ONE\n"),
+            ("remote.txt", "one\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let settings = Settings {
+            layout_pane_ratios: vec![0.5, 0.25, 0.25],
+            pane_hidden: vec![false, false, true],
+            ..Settings::default()
+        };
+        let (handle, app, _saved) = open_app(cx, session, settings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                let bounds = app.input_bounds.borrow();
+                let b0 = bounds[0].expect("pane A painted");
+                let b1 = bounds[1].expect("pane B painted");
+                let overview = app.overview_bounds.borrow().expect("overview painted");
+                let right = b1.origin.x.as_f32() + b1.size.width.as_f32();
+                // 1px pane border + 1px overview border sit between the bounds.
+                assert!(
+                    (right - overview.origin.x.as_f32()).abs() < 3.0,
+                    "visible panes must reach overview: pane right {right}, overview left {}",
+                    overview.origin.x.as_f32()
+                );
+                let ratio = b0.size.width.as_f32() / b1.size.width.as_f32();
+                assert!(
+                    (ratio - 2.0).abs() < 0.05,
+                    "visible panes keep 2:1 ratio, got {ratio}"
+                );
+            });
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
