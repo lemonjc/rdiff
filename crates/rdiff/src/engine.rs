@@ -1,117 +1,51 @@
-//! Loading inputs, computing alignment/merge state and the headless `--auto`
-//! path.
+//! Session loading, startup auto-merge, output writing and the headless
+//! `--auto` path.
 
-use std::path::PathBuf;
+use std::path::Path;
 
-use rdiff_core::{
-    AlignRow, DiffOptions, MergeDoc, OutputSettings, SourceText, align_rows,
-    default_output_settings, encode_text, serialize_lines,
-};
+use rdiff_core::{encode_text, serialize_lines};
 
 use crate::cli::Cli;
+use crate::session::{InputSlot, Session};
+use crate::settings::Settings;
 
-/// A prepared text session (diff or merge).
-pub struct TextSession {
-    pub sources: Vec<SourceText>,
-    pub three_way: bool,
-    pub merge: bool,
-    pub rows: Vec<AlignRow>,
-    pub doc: Option<MergeDoc>,
-    pub output: Option<PathBuf>,
-    pub output_settings: OutputSettings,
-    pub options: DiffOptions,
-    pub aliases: [Option<String>; 3],
-}
-
-/// Binary input handling result.
-pub struct BinarySession {
-    pub sources: Vec<SourceText>,
-    /// Index of a source whose bytes can be written to the output directly
-    /// (files are equal, or one side equals the other two).
-    pub copy_source: Option<usize>,
-}
-
-#[allow(clippy::large_enum_variant)]
-pub enum Prepared {
-    Text(TextSession),
-    Binary(BinarySession),
-}
-
-/// Load the input files and compute alignment (and merge document in merge
-/// mode).
-pub fn prepare(cli: &Cli) -> Result<Prepared, String> {
-    let mut sources = Vec::with_capacity(cli.files.len());
+/// Build a session from CLI arguments (0..=3 input files) and apply startup
+/// auto-merge settings unless `--qall` was given.
+pub fn open_session(cli: &Cli, settings: &Settings) -> Result<Session, String> {
+    let mut inputs = Vec::with_capacity(cli.files.len());
     for path in &cli.files {
-        let source =
-            SourceText::load(path).map_err(|err| format!("无法读取 {}: {err}", path.display()))?;
-        sources.push(source);
+        inputs.push(InputSlot::from_file(path)?);
     }
-    let aliases = cli.aliases();
-
-    if sources.iter().any(|source| source.is_binary) {
-        let copy_source = binary_copy_source(&sources);
-        return Ok(Prepared::Binary(BinarySession {
-            sources,
-            copy_source,
-        }));
-    }
-
-    let a = sources[0].lines.clone();
-    let b = sources[1].lines.clone();
-    let c = sources.get(2).map(|source| source.lines.clone());
-    let three_way = c.is_some();
-    let options = DiffOptions::default();
-    let rows = match &c {
-        Some(c) => {
-            align_rows(&a, &b, Some(c), &options, &[]).expect("no manual anchors cannot fail")
-        }
-        None => rdiff_core::align_two(&a, &b, &options),
-    };
-
-    let merge = cli.merge_mode();
-    let (doc, rows) = if merge {
-        let doc = MergeDoc::new(a, b, c, rows);
-        let rows = doc.rows.clone();
-        (Some(doc), rows)
-    } else {
-        (None, rows)
-    };
-    let output_settings = default_output_settings(&sources[0], &sources[1], sources.get(2));
-
-    Ok(Prepared::Text(TextSession {
-        sources,
-        three_way,
-        merge,
-        rows,
-        doc,
+    let mut session = Session {
+        inputs,
         output: cli.output.clone(),
-        output_settings,
-        options,
-        aliases,
-    }))
+        merge: cli.merge_mode(),
+        aliases: cli.aliases(),
+        ..Session::empty()
+    };
+    session.compute(&[])?;
+    if !cli.qall {
+        apply_auto_merges(&mut session, settings)?;
+    }
+    Ok(session)
 }
 
-/// Pick a source to copy for binary files (KDiff3's `--auto` logic).
-fn binary_copy_source(sources: &[SourceText]) -> Option<usize> {
-    if sources.len() == 2 {
-        return (sources[0].raw == sources[1].raw).then_some(0);
+/// Apply merge-start automation: whitespace conflict defaults (S2) followed
+/// by regex auto-merge on start.
+pub fn apply_auto_merges(session: &mut Session, settings: &Settings) -> Result<(), String> {
+    let regex = settings.regex_auto_merge.trim();
+    if settings.regex_on_merge_start
+        && !regex.is_empty()
+        && let Some(doc) = session.doc.as_mut()
+    {
+        doc.apply_regex_auto_merge(regex)
+            .map_err(|err| format!("正则自动合并失败: {err}"))?;
     }
-    if sources.len() == 3 {
-        if sources[1].raw == sources[2].raw {
-            return Some(2);
-        }
-        if sources[0].raw == sources[1].raw {
-            return Some(2);
-        }
-        if sources[0].raw == sources[2].raw {
-            return Some(1);
-        }
-    }
-    None
+    Ok(())
 }
 
 /// Write serialized merge output to `path`.
-pub fn write_output(path: &std::path::Path, session: &TextSession) -> Result<(), String> {
+pub fn write_output(path: &Path, session: &Session) -> Result<(), String> {
     let doc = session
         .doc
         .as_ref()
@@ -134,43 +68,44 @@ pub fn write_output(path: &std::path::Path, session: &TextSession) -> Result<(),
 
 /// Headless `--auto` handling. Returns `Ok(Some(exit_code))` when handled
 /// without a window, `Ok(None)` when conflicts remain and the GUI must open.
-pub fn try_auto_save(prepared: &Prepared, cli: &Cli) -> Result<Option<i32>, String> {
+pub fn try_auto_save(session: &Session, cli: &Cli) -> Result<Option<i32>, String> {
     if !cli.auto {
         return Ok(None);
     }
     let Some(output) = &cli.output else {
         return Ok(None);
     };
-    match prepared {
-        Prepared::Binary(session) => match session.copy_source {
+    if session.inputs.len() < 2 {
+        return Err("--auto 需要至少两个输入文件".to_owned());
+    }
+    if session.is_binary {
+        return match session.binary_copy_source {
             Some(index) => {
-                std::fs::write(output, &session.sources[index].raw)
+                std::fs::write(output, &session.inputs[index].source.raw)
                     .map_err(|err| format!("写入 {} 失败: {err}", output.display()))?;
                 Ok(Some(0))
             }
             None => Err("二进制文件不同，无法文本合并".to_owned()),
-        },
-        Prepared::Text(session) => {
-            if !session.merge {
-                return Ok(None);
-            }
-            let Some(doc) = &session.doc else {
-                return Ok(None);
-            };
-            if doc.unsolved_conflicts() > 0 {
-                return Ok(None);
-            }
-            write_output(output, session)?;
-            Ok(Some(0))
-        }
+        };
     }
+    if !session.merge {
+        return Ok(None);
+    }
+    let Some(doc) = &session.doc else {
+        return Ok(None);
+    };
+    if doc.unsolved_conflicts() > 0 {
+        return Ok(None);
+    }
+    write_output(output, session)?;
+    Ok(Some(0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -212,8 +147,8 @@ mod tests {
             local.to_str().unwrap(),
             remote.to_str().unwrap(),
         ]);
-        let prepared = prepare(&cli).unwrap();
-        let result = try_auto_save(&prepared, &cli).unwrap();
+        let session = open_session(&cli, &Settings::default()).unwrap();
+        let result = try_auto_save(&session, &cli).unwrap();
         assert_eq!(result, Some(0));
         assert_eq!(
             std::fs::read_to_string(&out).unwrap(),
@@ -237,16 +172,11 @@ mod tests {
             local.to_str().unwrap(),
             remote.to_str().unwrap(),
         ]);
-        let prepared = prepare(&cli).unwrap();
-        let result = try_auto_save(&prepared, &cli).unwrap();
+        let session = open_session(&cli, &Settings::default()).unwrap();
+        let result = try_auto_save(&session, &cli).unwrap();
         assert_eq!(result, None);
         assert!(!out.exists());
-        match &prepared {
-            Prepared::Text(session) => {
-                assert_eq!(session.doc.as_ref().unwrap().unsolved_conflicts(), 1);
-            }
-            Prepared::Binary(_) => panic!("expected text session"),
-        }
+        assert_eq!(session.doc.as_ref().unwrap().unsolved_conflicts(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -265,15 +195,10 @@ mod tests {
             b.to_str().unwrap(),
             c.to_str().unwrap(),
         ]);
-        let prepared = prepare(&cli).unwrap();
-        assert!(matches!(
-            &prepared,
-            Prepared::Binary(BinarySession {
-                copy_source: Some(_),
-                ..
-            })
-        ));
-        let result = try_auto_save(&prepared, &cli).unwrap();
+        let session = open_session(&cli, &Settings::default()).unwrap();
+        assert!(session.is_binary);
+        assert!(session.binary_copy_source.is_some());
+        let result = try_auto_save(&session, &cli).unwrap();
         assert_eq!(result, Some(0));
         assert_eq!(std::fs::read(&out).unwrap(), b"abc\0def");
         let _ = std::fs::remove_dir_all(&dir);
@@ -292,8 +217,8 @@ mod tests {
             a.to_str().unwrap(),
             b.to_str().unwrap(),
         ]);
-        let prepared = prepare(&cli).unwrap();
-        assert!(try_auto_save(&prepared, &cli).is_err());
+        let session = open_session(&cli, &Settings::default()).unwrap();
+        assert!(try_auto_save(&session, &cli).is_err());
         assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -313,15 +238,55 @@ mod tests {
             local.to_str().unwrap(),
             remote.to_str().unwrap(),
         ]);
-        let prepared = prepare(&cli).unwrap();
-        assert_eq!(try_auto_save(&prepared, &cli).unwrap(), Some(0));
+        let session = open_session(&cli, &Settings::default()).unwrap();
+        assert_eq!(try_auto_save(&session, &cli).unwrap(), Some(0));
         assert_eq!(std::fs::read(&out).unwrap(), b"a\r\nB\r\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
+    fn startup_regex_merge_and_qall() {
+        let dir = temp_dir("regex-start");
+        let base = write_file(&dir, "base.txt", "$Id: 1 $\nkeep\n");
+        let local = write_file(&dir, "local.txt", "$Id: 2 $\nkeep\n");
+        let remote = write_file(&dir, "remote.txt", "$Id: 3 $\nkeep\n");
+        let out = dir.join("out.txt");
+        let settings = Settings {
+            regex_auto_merge: r"\$Id: \d+ \$".to_owned(),
+            regex_on_merge_start: true,
+            ..Settings::default()
+        };
+
+        let cli = run_cli(&[
+            "--auto",
+            "-o",
+            out.to_str().unwrap(),
+            base.to_str().unwrap(),
+            local.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ]);
+        let session = open_session(&cli, &settings).unwrap();
+        assert_eq!(session.doc.as_ref().unwrap().unsolved_conflicts(), 0);
+        assert_eq!(try_auto_save(&session, &cli).unwrap(), Some(0));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "$Id: 3 $\nkeep\n");
+
+        // --qall disables startup auto merge.
+        let cli_qall = run_cli(&[
+            "--qall",
+            "--auto",
+            "-o",
+            out.to_str().unwrap(),
+            base.to_str().unwrap(),
+            local.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ]);
+        let session = open_session(&cli_qall, &settings).unwrap();
+        assert_eq!(session.doc.as_ref().unwrap().unsolved_conflicts(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn manual_anchors_can_be_applied_through_core() {
-        // Regression guard for manual alignment path used by the GUI.
         let a = vec!["start".to_owned(), "x".to_owned(), "end".to_owned()];
         let b = vec![
             "start".to_owned(),
@@ -329,7 +294,7 @@ mod tests {
             "x".to_owned(),
             "end".to_owned(),
         ];
-        let opts = DiffOptions::default();
+        let opts = rdiff_core::DiffOptions::default();
         let natural = rdiff_core::align_two(&a, &b, &opts);
         assert!(
             natural
@@ -341,7 +306,7 @@ mod tests {
             b: 1..2,
             c: None,
         }];
-        let anchored = align_rows(&a, &b, None, &opts, &anchors).unwrap();
+        let anchored = rdiff_core::align_rows(&a, &b, None, &opts, &anchors).unwrap();
         assert!(
             anchored
                 .iter()

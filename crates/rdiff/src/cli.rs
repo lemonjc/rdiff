@@ -28,10 +28,12 @@ rdiff — 原生 2/3 文件 diff 与三路 merge 工具（KDiff3 风格）
 
 用法:
   rdiff [选项] <文件1> <文件2> [文件3]
+  rdiff                   打开空窗口（通过 打开…/拖放/粘贴 建立比较）
 
 模式:
   2 个文件                双栏 diff
   3 个文件                三路 diff
+  1 个文件                打开并等待第二个输入（GUI）
   -m, --merge             合并输入
   -o, --output <文件>     输出文件（隐含合并），--out 为兼容别名
   -b, --base <文件>       显式指定 base 作为输入 A，位置参数依次为 B、C
@@ -160,9 +162,6 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         cli.files = positionals;
     }
 
-    if cli.files.len() == 1 {
-        return Err("只指定了一个输入文件：至少需要两个输入文件".to_owned());
-    }
     if cli.merge_mode() && cli.files.is_empty() {
         return Err("合并模式需要输入文件".to_owned());
     }
@@ -322,9 +321,22 @@ mod tests {
     #[test]
     fn rejects_unknown_option_and_bad_counts() {
         assert!(parse(&args(&["--nope", "a", "b"])).is_err());
-        assert!(parse(&args(&["only-one.txt"])).is_err());
         assert!(parse(&args(&["a", "b", "c", "d"])).is_err());
         assert!(parse(&args(&["-o"])).is_err());
+        assert!(parse(&args(&["-m"])).is_err());
+    }
+
+    #[test]
+    fn allows_empty_and_single_file_for_gui() {
+        let empty = parse(&args(&[])).unwrap();
+        assert!(empty.files.is_empty());
+
+        let single = parse(&args(&["only-one.txt"])).unwrap();
+        assert_eq!(single.files, vec![PathBuf::from("only-one.txt")]);
+
+        let single_merge = parse(&args(&["-m", "only-one.txt"])).unwrap();
+        assert!(single_merge.merge_mode());
+        assert_eq!(single_merge.files.len(), 1);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use gpui_kit::{
     AppContext as _, TaskExt as _, Window, WindowAppearance, WindowBounds, WindowOptions, px, size,
 };
 
-use crate::engine::Prepared;
+use crate::session::Session;
 use crate::settings::{Settings, ThemePref};
 
 pub use app::RdiffApp;
@@ -35,10 +35,8 @@ pub fn apply_theme(preference: ThemePref, window: &mut Window, cx: &mut gpui_kit
 ///
 /// Exit code is 0 when the merge output was saved (or the session is a plain
 /// diff / binary view) and 1 when a merge was closed without saving.
-pub fn run(prepared: Prepared, settings: Settings) -> i32 {
-    let saved_ok = Rc::new(Cell::new(
-        !matches!(&prepared, Prepared::Text(session) if session.merge),
-    ));
+pub fn run(session: Session, settings: Settings) -> i32 {
+    let saved_ok = Rc::new(Cell::new(!session.merge_active()));
     let result_flag = saved_ok.clone();
 
     gpui_kit::application()
@@ -54,7 +52,7 @@ pub fn run(prepared: Prepared, settings: Settings) -> i32 {
             let settings = settings.clone();
             let saved_ok = saved_ok.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| RdiffApp::new(prepared, settings, saved_ok, window, cx))
+                cx.new(|cx| RdiffApp::new(session, settings, saved_ok, window, cx))
             })
             .detach_and_log_err(cx);
             cx.activate(true);

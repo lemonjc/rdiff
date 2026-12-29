@@ -2,7 +2,7 @@
 //! merge output pane and merge/conflict actions.
 
 use std::cell::{Cell, RefCell};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::component::{
@@ -15,16 +15,14 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Render, ScrollEvent, SharedString, Styled as _, Subscription,
-    Window, div, px,
+    AnyElement, AppContext as _, Bounds, ClipboardItem, Context, Entity, ExternalPaths,
+    FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement as _, Pixels, Render, ScrollEvent, SharedString, Styled as _,
+    Subscription, Window, div, px,
 };
-use rdiff_core::{
-    AlignAnchor, GlobalScope, GroupKind, MergeDoc, Side, align_rows, validate_anchors,
-};
+use rdiff_core::{AlignAnchor, GlobalScope, GroupKind, Side, validate_anchors};
 
-use crate::engine::{BinarySession, Prepared, TextSession};
+use crate::session::{InputSlot, Session};
 use crate::settings::{Settings, ThemePref};
 use crate::ui::paint::{self, Palette, ROW_HEIGHT};
 use crate::view_model::{InputModel, OutputModel, row_line};
@@ -35,6 +33,9 @@ mod actions {
         [
             Save,
             SaveAs,
+            Open,
+            Reload,
+            PasteInput,
             NextDelta,
             PrevDelta,
             NextConflict,
@@ -68,10 +69,15 @@ enum Modal {
     CloseConfirm,
 }
 
+#[derive(Clone, Debug, Default)]
+struct OpenState {
+    slots: [Option<PathBuf>; 3],
+    output: Option<PathBuf>,
+}
+
 pub struct RdiffApp {
     focus: FocusHandle,
-    text: Option<TextSession>,
-    binary: Option<BinarySession>,
+    session: Session,
     settings: Settings,
     lines: Rc<[Vec<String>; 3]>,
     model: Rc<InputModel>,
@@ -88,6 +94,7 @@ pub struct RdiffApp {
     current_row: usize,
     current_group: Option<usize>,
     current_output_row: Option<usize>,
+    active_pane: usize,
     selection: Option<(usize, usize)>,
     selection_anchor: Option<usize>,
     manual_anchors: Vec<AlignAnchor>,
@@ -97,13 +104,14 @@ pub struct RdiffApp {
     edit: Option<EditState>,
     edit_subscription: Option<Subscription>,
     modal: Option<Modal>,
+    open_modal: Option<OpenState>,
     toast: Option<String>,
     saved_ok: Rc<Cell<bool>>,
 }
 
 impl RdiffApp {
     pub fn new(
-        prepared: Prepared,
+        session: Session,
         settings: Settings,
         saved_ok: Rc<Cell<bool>>,
         window: &mut Window,
@@ -116,6 +124,9 @@ impl RdiffApp {
         cx.bind_keys([
             KeyBinding::new("ctrl-s", Save, None),
             KeyBinding::new("ctrl-shift-s", SaveAs, None),
+            KeyBinding::new("ctrl-o", Open, None),
+            KeyBinding::new("f5", Reload, None),
+            KeyBinding::new("ctrl-v", PasteInput, None),
             KeyBinding::new("f8", NextDelta, None),
             KeyBinding::new("shift-f8", PrevDelta, None),
             KeyBinding::new("f6", NextConflict, None),
@@ -131,35 +142,23 @@ impl RdiffApp {
             KeyBinding::new("escape", Cancel, None),
         ]);
 
-        let (text, binary): (Option<TextSession>, Option<BinarySession>) = match prepared {
-            Prepared::Text(session) => (Some(session), None),
-            Prepared::Binary(session) => (None, Some(session)),
-        };
-
         let show_whitespace = settings.show_whitespace;
         let auto_advance = settings.auto_advance;
-
-        let mut lines: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        if let Some(session) = &text {
-            for (idx, source) in session.sources.iter().take(3).enumerate() {
-                lines[idx] = source.lines.clone();
-            }
-        }
-        let lines = Rc::new(lines);
-
-        let model = match &text {
-            Some(session) => Rc::new(InputModel::build(
-                &session.rows,
-                session.three_way,
-                session.merge,
-                session.doc.as_ref(),
-            )),
-            None => Rc::new(InputModel::build(&[], false, false, None)),
+        let lines = lines_from_session(&session);
+        let model = Rc::new(InputModel::build(
+            &session.rows,
+            session.three_way(),
+            session.merge_active(),
+            session.doc.as_ref(),
+        ));
+        let output_model = if session.merge_active() {
+            session
+                .doc
+                .as_ref()
+                .map(|doc| Rc::new(OutputModel::build(doc)))
+        } else {
+            None
         };
-        let output_model = text
-            .as_ref()
-            .and_then(|session| session.doc.as_ref())
-            .map(|doc| Rc::new(OutputModel::build(doc)));
 
         let regex_value = settings.regex_auto_merge.clone();
         let regex_input = cx.new(|cx| {
@@ -170,8 +169,7 @@ impl RdiffApp {
 
         let mut app = Self {
             focus,
-            text,
-            binary,
+            session,
             settings,
             lines,
             model,
@@ -188,6 +186,7 @@ impl RdiffApp {
             current_row: 0,
             current_group: None,
             current_output_row: None,
+            active_pane: 0,
             selection: None,
             selection_anchor: None,
             manual_anchors: Vec::new(),
@@ -197,28 +196,13 @@ impl RdiffApp {
             edit: None,
             edit_subscription: None,
             modal: None,
+            open_modal: None,
             toast: None,
             saved_ok,
         };
+        app.saved_ok.set(!app.session.merge_active());
         app.sync_models(cx);
-        let is_merge = app.text.as_ref().is_some_and(|session| session.merge);
-        app.saved_ok.set(!is_merge);
-        if is_merge
-            && let Some(model) = &app.output_model
-            && !model.groups.is_empty()
-        {
-            let first_conflict = model
-                .groups
-                .iter()
-                .position(|group| group.is_unresolved_conflict());
-            let group = first_conflict.unwrap_or(0);
-            app.current_group = Some(group);
-            app.current_row = model.groups[group]
-                .rows
-                .start
-                .min(app.model.rows.len().saturating_sub(1));
-            app.current_output_row = Some(model.group_first_row(group));
-        }
+        app.pick_initial_selection();
 
         let entity = cx.entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -228,32 +212,42 @@ impl RdiffApp {
     }
 
     fn is_merge(&self) -> bool {
-        self.text.as_ref().is_some_and(|session| session.merge)
+        self.session.merge_active()
     }
 
     fn is_three_way(&self) -> bool {
-        self.text.as_ref().is_some_and(|session| session.three_way)
+        self.session.three_way()
+    }
+
+    fn modal_open(&self) -> bool {
+        self.modal.is_some() || self.open_modal.is_some()
     }
 
     fn mark_unsaved(&mut self) {
-        if self.is_merge() {
+        if self.session.merge_active() {
             self.saved_ok.set(false);
         }
     }
 
+    fn refresh_lines(&mut self) {
+        self.lines = lines_from_session(&self.session);
+    }
+
     fn sync_models(&mut self, _cx: &mut Context<Self>) {
-        if let Some(session) = &self.text {
-            self.model = Rc::new(InputModel::build(
-                &session.rows,
-                session.three_way,
-                session.merge,
-                session.doc.as_ref(),
-            ));
-            self.output_model = session
+        self.model = Rc::new(InputModel::build(
+            &self.session.rows,
+            self.session.three_way(),
+            self.session.merge_active(),
+            self.session.doc.as_ref(),
+        ));
+        self.output_model = if self.session.merge_active() {
+            self.session
                 .doc
                 .as_ref()
-                .map(|doc| Rc::new(OutputModel::build(doc)));
-        }
+                .map(|doc| Rc::new(OutputModel::build(doc)))
+        } else {
+            None
+        };
         let rows = self.model.rows.len();
         if rows == 0 {
             self.current_row = 0;
@@ -287,6 +281,369 @@ impl RdiffApp {
             self.current_group = None;
             self.current_output_row = None;
         }
+    }
+
+    /// Reset selection to the first unresolved conflict (merge mode) or the
+    /// first row.
+    fn pick_initial_selection(&mut self) {
+        self.first_row = 0;
+        self.h_offset = 0.0;
+        self.output_first_row = 0;
+        self.output_h_offset = 0.0;
+        self.current_row = 0;
+        self.current_group = None;
+        self.current_output_row = None;
+        self.selection = None;
+        self.selection_anchor = None;
+        if self.is_merge()
+            && let Some(model) = &self.output_model
+            && !model.groups.is_empty()
+        {
+            let first_conflict = model
+                .groups
+                .iter()
+                .position(|group| group.is_unresolved_conflict());
+            let group = first_conflict.unwrap_or(0);
+            self.current_group = Some(group);
+            self.current_row = model.groups[group]
+                .rows
+                .start
+                .min(self.model.rows.len().saturating_sub(1));
+            self.current_output_row = Some(model.group_first_row(group));
+        }
+    }
+
+    // ---- session / input lifecycle ----
+
+    fn open_open_modal(&mut self, cx: &mut Context<Self>) {
+        if self.edit.is_some() {
+            return;
+        }
+        let mut slots: [Option<PathBuf>; 3] = [None, None, None];
+        for (idx, slot) in self.session.inputs.iter().take(3).enumerate() {
+            if let Some(path) = slot.file_path() {
+                slots[idx] = Some(path.to_path_buf());
+            }
+        }
+        self.open_modal = Some(OpenState {
+            slots,
+            output: self.session.output.clone(),
+        });
+        self.modal = None;
+        cx.notify();
+    }
+
+    fn open_recent_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let mut state = OpenState::default();
+        state.slots[0] = Some(PathBuf::from(path));
+        self.open_modal = Some(state);
+        cx.notify();
+    }
+
+    fn fill_open_slot(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(state) = self.open_modal.as_mut() else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        if state.slots.iter().any(|slot| slot.as_ref() == Some(&path)) {
+            return;
+        }
+        if let Some(slot) = state.slots.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(path);
+        } else {
+            state.slots[0] = Some(path);
+        }
+        cx.notify();
+    }
+
+    fn apply_open_modal(&mut self, merge: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.open_modal.clone() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = state.slots.iter().flatten().cloned().collect();
+        if paths.is_empty() {
+            self.toast = Some("请至少选择一个输入文件".to_owned());
+            cx.notify();
+            return;
+        }
+        let mut inputs = Vec::with_capacity(paths.len());
+        for path in &paths {
+            match InputSlot::from_file(path) {
+                Ok(slot) => inputs.push(slot),
+                Err(err) => {
+                    self.toast = Some(err);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let output = if merge { state.output.clone() } else { None };
+        let mut session = Session {
+            inputs,
+            output,
+            merge,
+            aliases: [None, None, None],
+            ..Session::empty()
+        };
+        if let Err(err) = session.compute(&[]) {
+            self.toast = Some(err);
+            cx.notify();
+            return;
+        }
+        self.open_modal = None;
+        self.settings.remember_inputs(&paths);
+        if let Some(output) = &session.output {
+            self.settings.remember_output(output);
+        }
+        self.settings.save();
+        self.adopt_session(session, window, cx);
+    }
+
+    fn adopt_session(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        self.session = session;
+        self.manual_anchors.clear();
+        self.selection = None;
+        self.selection_anchor = None;
+        self.edit = None;
+        self.edit_subscription = None;
+        self.modal = None;
+        self.open_modal = None;
+        self.saved_ok.set(!self.session.merge_active());
+        self.refresh_lines();
+        self.sync_models(cx);
+        self.pick_initial_selection();
+        window.set_window_title("rdiff");
+        cx.notify();
+    }
+
+    fn after_inputs_changed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        remember_inputs: Option<Vec<PathBuf>>,
+        toast: Option<String>,
+    ) {
+        self.manual_anchors.clear();
+        self.selection = None;
+        self.selection_anchor = None;
+        self.edit = None;
+        self.edit_subscription = None;
+        if let Err(err) = self.session.compute(&[]) {
+            self.toast = Some(err);
+            cx.notify();
+            return;
+        }
+        if let Some(paths) = remember_inputs {
+            self.settings.remember_inputs(&paths);
+            self.settings.save();
+        }
+        self.saved_ok.set(!self.session.merge_active());
+        self.refresh_lines();
+        self.sync_models(cx);
+        self.pick_initial_selection();
+        if let Some(message) = toast {
+            self.toast = Some(message);
+        }
+        window.set_window_title("rdiff");
+        cx.notify();
+    }
+
+    fn replace_input_file(&mut self, side: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.is_some() || self.modal_open() {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new().pick_file() else {
+            return;
+        };
+        match InputSlot::from_file(&path) {
+            Err(err) => {
+                self.toast = Some(err);
+                cx.notify();
+            }
+            Ok(slot) => {
+                let len = self.session.inputs.len();
+                if side < len {
+                    self.session.inputs[side] = slot;
+                } else if len < 3 {
+                    self.session.inputs.push(slot);
+                } else {
+                    self.session.inputs[2] = slot;
+                }
+                self.after_inputs_changed(window, cx, Some(vec![path]), None);
+            }
+        }
+    }
+
+    fn clear_input(&mut self, side: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.is_some() || self.modal_open() || side >= self.session.inputs.len() {
+            return;
+        }
+        self.session.inputs.remove(side);
+        for idx in side..2 {
+            self.session.aliases[idx] = self.session.aliases[idx + 1].take();
+        }
+        self.session.aliases[2] = None;
+        if self.session.inputs.is_empty() {
+            self.session.output = None;
+            self.session.merge = false;
+        }
+        self.after_inputs_changed(
+            window,
+            cx,
+            None,
+            Some(format!("已清空输入 {}", slot_letter(side))),
+        );
+    }
+
+    fn paste_into_pane(
+        &mut self,
+        side: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.edit.is_some() {
+            return;
+        }
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.toast = Some("剪贴板没有可粘贴的文本".to_owned());
+            cx.notify();
+            return;
+        };
+        let target = side.unwrap_or(self.active_pane);
+        let len = self.session.inputs.len();
+        if len == 0 {
+            self.session.merge = false;
+        }
+        let slot = InputSlot::from_memory(&text, "剪贴板文本");
+        if target < len {
+            self.session.inputs[target] = slot;
+        } else if len < 3 {
+            self.session.inputs.push(slot);
+        } else {
+            self.session.inputs[2] = slot;
+        }
+        self.after_inputs_changed(window, cx, None, Some("已粘贴剪贴板文本为输入".to_owned()));
+    }
+
+    fn handle_drop(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.is_some() || self.modal_open() {
+            return;
+        }
+        self.open_dropped_paths(paths.paths(), window, cx);
+    }
+
+    fn open_dropped_paths(
+        &mut self,
+        raw_paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if raw_paths.is_empty() {
+            return;
+        }
+        let paths: Vec<PathBuf> = raw_paths.iter().take(3).cloned().collect();
+        if raw_paths.len() > 3 {
+            self.toast = Some("一次最多使用前三个文件".to_owned());
+        }
+        if paths.len() == 1 {
+            // Drop a single file onto the active slot.
+            let side = self.active_pane.min(2);
+            match InputSlot::from_file(&paths[0]) {
+                Err(err) => {
+                    self.toast = Some(err);
+                    cx.notify();
+                }
+                Ok(slot) => {
+                    let len = self.session.inputs.len();
+                    if side < len {
+                        self.session.inputs[side] = slot;
+                    } else if len < 3 {
+                        self.session.inputs.push(slot);
+                    } else {
+                        self.session.inputs[2] = slot;
+                    }
+                    self.after_inputs_changed(window, cx, Some(paths), None);
+                }
+            }
+            return;
+        }
+        let mut inputs = Vec::with_capacity(paths.len());
+        for path in &paths {
+            match InputSlot::from_file(path) {
+                Ok(slot) => inputs.push(slot),
+                Err(err) => {
+                    self.toast = Some(err);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let mut session = Session {
+            inputs,
+            output: None,
+            merge: false,
+            aliases: [None, None, None],
+            ..Session::empty()
+        };
+        if let Err(err) = session.compute(&[]) {
+            self.toast = Some(err);
+            cx.notify();
+            return;
+        }
+        self.settings.remember_inputs(&paths);
+        self.settings.save();
+        self.adopt_session(session, window, cx);
+    }
+
+    fn reload_inputs(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.is_some() || self.modal_open() {
+            return;
+        }
+        if self.session.inputs.is_empty() {
+            self.toast = Some("没有可重载的输入".to_owned());
+            cx.notify();
+            return;
+        }
+        let (reloaded, skipped, errors) = self.session.reload_inputs();
+        let mut parts = Vec::new();
+        if reloaded > 0 {
+            parts.push(format!("已重载 {reloaded} 个文件"));
+        }
+        if skipped > 0 {
+            parts.push(format!("跳过 {skipped} 个内存输入"));
+        }
+        parts.extend(errors);
+        self.manual_anchors.clear();
+        self.selection = None;
+        self.selection_anchor = None;
+        if let Err(err) = self.session.compute(&[]) {
+            parts.push(err);
+        }
+        self.saved_ok.set(!self.session.merge_active());
+        self.refresh_lines();
+        self.sync_models(cx);
+        self.pick_initial_selection();
+        self.toast = Some(parts.join(" · "));
+        cx.notify();
+    }
+
+    fn toggle_merge_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.is_some() || self.modal_open() {
+            return;
+        }
+        if self.session.inputs.len() < 2 || self.session.is_binary {
+            self.toast = Some("需要两个文本输入才能切换合并视图".to_owned());
+            cx.notify();
+            return;
+        }
+        self.session.merge = !self.session.merge;
+        let message = if self.session.merge {
+            "已切换到合并视图"
+        } else {
+            "已切换到 diff 视图"
+        }
+        .to_owned();
+        self.after_inputs_changed(window, cx, None, Some(message));
     }
 
     // ---- scrolling & hit testing ----
@@ -449,6 +806,7 @@ impl RdiffApp {
     }
 
     fn on_input_click(&mut self, side: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.active_pane = side.min(2);
         let Some(bounds) = self.input_bounds.borrow()[side] else {
             return;
         };
@@ -598,7 +956,7 @@ impl RdiffApp {
     // ---- merge choices ----
 
     fn choose_current(&mut self, side: Side, cx: &mut Context<Self>) {
-        if self.edit.is_some() || self.modal.is_some() {
+        if self.edit.is_some() || self.modal_open() {
             return;
         }
         self.toast = None;
@@ -606,10 +964,7 @@ impl RdiffApp {
             return;
         };
         let outcome = {
-            let Some(session) = self.text.as_mut() else {
-                return;
-            };
-            let Some(doc) = session.doc.as_mut() else {
+            let Some(doc) = self.session.doc.as_mut() else {
                 return;
             };
             if group >= doc.groups.len() || doc.groups[group].kind == GroupKind::Stable {
@@ -633,9 +988,7 @@ impl RdiffApp {
     }
 
     fn apply_global(&mut self, side: Side, scope: GlobalScope, cx: &mut Context<Self>) {
-        if let Some(session) = self.text.as_mut()
-            && let Some(doc) = session.doc.as_mut()
-        {
+        if let Some(doc) = self.session.doc.as_mut() {
             doc.choose_global(side, scope);
         }
         self.mark_unsaved();
@@ -645,9 +998,7 @@ impl RdiffApp {
     }
 
     fn reset_auto(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = self.text.as_mut()
-            && let Some(doc) = session.doc.as_mut()
-        {
+        if let Some(doc) = self.session.doc.as_mut() {
             doc.reset_auto();
         }
         self.mark_unsaved();
@@ -657,9 +1008,7 @@ impl RdiffApp {
     }
 
     fn deltas_to_conflicts(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = self.text.as_mut()
-            && let Some(doc) = session.doc.as_mut()
-        {
+        if let Some(doc) = self.session.doc.as_mut() {
             doc.set_deltas_to_conflicts();
         }
         self.mark_unsaved();
@@ -675,7 +1024,7 @@ impl RdiffApp {
             cx.notify();
             return;
         }
-        let result = match self.text.as_mut().and_then(|s| s.doc.as_mut()) {
+        let result = match self.session.doc.as_mut() {
             Some(doc) => doc.apply_regex_auto_merge(&pattern),
             None => return,
         };
@@ -702,6 +1051,9 @@ impl RdiffApp {
         };
         let three_way = self.is_three_way();
         let sides = if three_way { 3 } else { 2 };
+        if self.session.inputs.len() < sides {
+            return;
+        }
         let mut ranges: [Option<(usize, usize)>; 3] = [None, None, None];
         for (side, slot) in ranges.iter_mut().enumerate().take(sides) {
             let mut min = usize::MAX;
@@ -715,11 +1067,7 @@ impl RdiffApp {
                 }
             }
             if !found {
-                let label = match side {
-                    0 => "A",
-                    1 => "B",
-                    _ => "C",
-                };
+                let label = slot_letter(side);
                 self.toast = Some(format!(
                     "所选范围不包含 {label} 的行，请选择覆盖全部输入行的连续范围"
                 ));
@@ -742,9 +1090,9 @@ impl RdiffApp {
         };
         let mut anchors = self.manual_anchors.clone();
         anchors.push(anchor);
-        let len_a = self.lines[0].len();
-        let len_b = self.lines[1].len();
-        let len_c = three_way.then(|| self.lines[2].len());
+        let len_a = self.session.inputs[0].source.lines.len();
+        let len_b = self.session.inputs[1].source.lines.len();
+        let len_c = three_way.then(|| self.session.inputs[2].source.lines.len());
         if let Err(err) = validate_anchors(&anchors, len_a, len_b, len_c) {
             self.toast = Some(err);
             cx.notify();
@@ -770,57 +1118,23 @@ impl RdiffApp {
     }
 
     fn recompute_alignment(&mut self, cx: &mut Context<Self>) {
-        let three_way = self.is_three_way();
-        let merge = self.is_merge();
-        let a = self.lines[0].clone();
-        let b = self.lines[1].clone();
-        let c = if three_way {
-            Some(self.lines[2].clone())
-        } else {
-            None
-        };
-        let result = {
-            let Some(session) = self.text.as_mut() else {
-                return;
-            };
-            match align_rows(&a, &b, c.as_deref(), &session.options, &self.manual_anchors) {
-                Ok(rows) => {
-                    if merge {
-                        let doc = MergeDoc::new(a, b, c, rows);
-                        session.rows = doc.rows.clone();
-                        session.doc = Some(doc);
-                    } else {
-                        session.rows = rows;
-                    }
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            }
-        };
-        if let Err(err) = result {
+        if let Err(err) = self.session.compute(&self.manual_anchors) {
             self.toast = Some(err);
             cx.notify();
             return;
         }
-        if merge {
+        if self.session.merge_active() {
             self.mark_unsaved();
         }
-        self.current_group = None;
-        self.current_output_row = None;
         self.sync_models(cx);
-        if merge
-            && let Some(model) = &self.output_model
-            && !model.groups.is_empty()
-        {
-            self.current_group = Some(0);
-            self.current_output_row = Some(model.group_first_row(0));
-        }
+        self.pick_initial_selection();
+        cx.notify();
     }
 
     // ---- output editing ----
 
     fn begin_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edit.is_some() {
+        if self.edit.is_some() || self.modal_open() {
             return;
         }
         let info = {
@@ -876,7 +1190,7 @@ impl RdiffApp {
         };
         self.edit_subscription = None;
         let value = edit.input.read(cx).value().to_string();
-        let edited = match self.text.as_mut().and_then(|session| session.doc.as_mut()) {
+        let edited = match self.session.doc.as_mut() {
             Some(doc) => doc.edit_line(edit.group, edit.line, &value),
             None => false,
         };
@@ -899,6 +1213,9 @@ impl RdiffApp {
     fn on_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.edit.is_some() {
             self.cancel_edit(window, cx);
+        } else if self.open_modal.is_some() {
+            self.open_modal = None;
+            cx.notify();
         } else if self.modal.is_some() {
             self.modal = None;
             cx.notify();
@@ -927,15 +1244,12 @@ impl RdiffApp {
     // ---- saving & closing ----
 
     fn write_output_to(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
-        let result = match self.text.as_ref() {
-            Some(session) => crate::engine::write_output(path, session),
-            None => Err("没有合并会话".to_owned()),
-        };
+        let result = crate::engine::write_output(path, &self.session);
         match result {
             Ok(()) => {
-                if let Some(session) = self.text.as_mut() {
-                    session.output = Some(path.to_path_buf());
-                }
+                self.session.output = Some(path.to_path_buf());
+                self.settings.remember_output(path);
+                self.settings.save();
                 self.saved_ok.set(true);
                 self.toast = Some(format!("已保存到 {}", path.display()));
                 cx.notify();
@@ -953,11 +1267,7 @@ impl RdiffApp {
         if !self.is_merge() {
             return;
         }
-        let output = self
-            .text
-            .as_ref()
-            .and_then(|session| session.output.clone());
-        match output {
+        match self.session.output.clone() {
             Some(path) => {
                 self.write_output_to(&path, cx);
             }
@@ -969,10 +1279,7 @@ impl RdiffApp {
         if !self.is_merge() {
             return;
         }
-        let existing = self
-            .text
-            .as_ref()
-            .and_then(|session| session.output.clone());
+        let existing = self.session.output.clone();
         let default_name = existing
             .as_ref()
             .and_then(|path| path.file_name())
@@ -1024,8 +1331,24 @@ impl RdiffApp {
 
     // ---- rendering ----
 
+    fn mode_name(&self) -> String {
+        if self.session.is_binary {
+            return "二进制文件".to_owned();
+        }
+        match (self.session.merge, self.session.inputs.len()) {
+            (true, 3) => "三路合并",
+            (true, 2) => "两文件合并",
+            (true, 1) => "合并（等待更多输入）",
+            (false, 3) => "三路 diff",
+            (false, 2) => "双栏 diff",
+            (false, 1) => "单文件（等待第二输入）",
+            _ => "未打开文件",
+        }
+        .to_owned()
+    }
+
     fn side_role_label(&self, side: usize) -> &'static str {
-        let merge = self.is_merge();
+        let merge = self.session.merge;
         let three = self.is_three_way();
         match (merge, three, side) {
             (true, true, 0) => "Base · A",
@@ -1048,26 +1371,15 @@ impl RdiffApp {
     }
 
     fn render_title_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let subtitle = match (&self.text, &self.binary) {
-            (Some(session), _) => {
-                let mode = match (session.merge, session.three_way) {
-                    (true, true) => "三路合并",
-                    (true, false) => "两文件合并",
-                    (false, true) => "三路 diff",
-                    (false, false) => "双栏 diff",
-                };
-                if session.merge {
-                    if let Some(output) = &session.output {
-                        format!("{mode} · {}", output.display())
-                    } else {
-                        format!("{mode} · 输出未保存")
-                    }
-                } else {
-                    mode.to_owned()
-                }
+        let mode = self.mode_name();
+        let subtitle = if self.is_merge() {
+            if let Some(output) = &self.session.output {
+                format!("{mode} · {}", output.display())
+            } else {
+                format!("{mode} · 输出未保存")
             }
-            (None, Some(_)) => "二进制文件".to_owned(),
-            _ => String::new(),
+        } else {
+            mode
         };
         let dirty = self.is_merge() && !self.saved_ok.get();
         TitleBar::new()
@@ -1097,7 +1409,7 @@ impl RdiffApp {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("F8 下一个差异 · F7 下一个未解决冲突 · Alt+1/2/3 采用 A/B/C · Ctrl+S 保存"),
+                            .child("Ctrl+O 打开 · F5 重载 · F8 下一个差异 · F7 下一个未解决 · Alt+1/2/3 采用 · Ctrl+S 保存"),
                     ),
             )
             .into_any_element()
@@ -1113,6 +1425,8 @@ impl RdiffApp {
         let theme_label = self.theme_label();
         let has_selection = self.selection.is_some();
         let anchor_count = self.manual_anchors.len();
+        let has_diff_rows = self.model.changed.iter().any(|changed| *changed);
+
         h_flex()
             .h_9()
             .flex_none()
@@ -1121,6 +1435,27 @@ impl RdiffApp {
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
+            .child(
+                Button::new("open-btn")
+                    .small()
+                    .label("打开…")
+                    .on_click(cx.listener(|this, _, _window, cx| this.open_open_modal(cx))),
+            )
+            .child(
+                Button::new("paste-input-btn")
+                    .small()
+                    .label("粘贴输入")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.paste_into_pane(None, window, cx)),
+                    ),
+            )
+            .when(self.session.has_file_inputs(), |this| {
+                this.child(
+                    Button::new("reload-btn").small().label("重载").on_click(
+                        cx.listener(|this, _, window, cx| this.reload_inputs(window, cx)),
+                    ),
+                )
+            })
             .when(merge, |this| {
                 this.child(
                     Button::new("save-btn")
@@ -1142,6 +1477,20 @@ impl RdiffApp {
                         .on_click(cx.listener(|this, _, _window, cx| this.save_as(cx))),
                 )
             })
+            .when(
+                self.session.inputs.len() >= 2 && !self.session.is_binary,
+                |this| {
+                    this.child(
+                        Button::new("merge-toggle-btn")
+                            .small()
+                            .label("合并视图")
+                            .toggled(self.session.merge)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_merge_mode(window, cx)
+                            })),
+                    )
+                },
+            )
             .child(
                 Button::new("prev-delta-btn")
                     .small()
@@ -1152,7 +1501,7 @@ impl RdiffApp {
                 Button::new("next-delta-btn")
                     .small()
                     .label("下一个差异")
-                    .disabled(self.model.changed.iter().all(|changed| !changed))
+                    .disabled(!has_diff_rows)
                     .on_click(cx.listener(|this, _, _window, cx| this.nav_delta(1, cx))),
             )
             .child(div().flex_1())
@@ -1294,21 +1643,21 @@ impl RdiffApp {
     fn render_pane_header(&mut self, side: usize, cx: &mut Context<Self>) -> AnyElement {
         let palette = paint::palette(cx);
         let role = self.side_role_label(side);
-        let (name, meta) = match &self.text {
-            Some(session) => {
-                let source = &session.sources[side];
-                let name = session.aliases[side]
-                    .clone()
-                    .unwrap_or_else(|| source.display_name());
-                let meta = format!(
-                    "{} · {}",
-                    source.encoding.label(),
-                    source.line_ending.label()
-                );
-                (name, meta)
-            }
-            None => (String::new(), String::new()),
+        let labels = self.session.pane_labels();
+        let present = side < self.session.inputs.len();
+        let (name, meta) = if present {
+            let slot = &self.session.inputs[side];
+            let name = labels.get(side).cloned().unwrap_or_default();
+            let meta = format!(
+                "{} · {}",
+                slot.source.encoding.label(),
+                slot.source.line_ending.label()
+            );
+            (name, meta)
+        } else {
+            ("等待输入…".to_owned(), "—".to_owned())
         };
+
         h_flex()
             .h_8()
             .flex_none()
@@ -1341,6 +1690,26 @@ impl RdiffApp {
                     .text_color(cx.theme().muted_foreground)
                     .child(meta),
             )
+            .child(
+                Button::new(format!("pane-replace-{side}"))
+                    .small()
+                    .ghost()
+                    .label("更换")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.replace_input_file(side, window, cx)
+                    })),
+            )
+            .when(present, |this| {
+                this.child(
+                    Button::new(format!("pane-clear-{side}"))
+                        .small()
+                        .ghost()
+                        .label("清空")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.clear_input(side, window, cx)
+                        })),
+                )
+            })
             .into_any_element()
     }
 
@@ -1392,6 +1761,56 @@ impl RdiffApp {
             .into_any_element()
     }
 
+    fn render_placeholder_pane(
+        &mut self,
+        side: usize,
+        _palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(self.render_pane_header(side, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("等待第二个输入"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("拖放文件、粘贴剪贴板或点击「更换」打开文件"),
+                    )
+                    .child(
+                        Button::new(format!("placeholder-paste-{side}"))
+                            .small()
+                            .label("粘贴剪贴板")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.paste_into_pane(Some(side), window, cx)
+                            })),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event: &MouseDownEvent, _window, cx| {
+                            this.active_pane = side.min(2);
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_overview(&mut self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let paint_data = paint::OverviewPaint {
             marks: self.model.overview_marks(),
@@ -1433,9 +1852,9 @@ impl RdiffApp {
             return div().into_any_element();
         };
         let path_label = self
-            .text
+            .session
+            .output
             .as_ref()
-            .and_then(|session| session.output.as_ref())
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "未命名（保存时选择路径）".to_owned());
         let can_edit = self
@@ -1533,134 +1952,177 @@ impl RdiffApp {
         mono: &SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (sides, merge) = match &self.text {
-            Some(session) => (
-                if session.three_way { 3 } else { 2 },
-                session.merge && self.output_model.is_some(),
-            ),
-            None => return div().into_any_element(),
-        };
-
+        if self.session.is_binary {
+            return self.render_binary_notice(cx);
+        }
+        let count = self.session.inputs.len();
+        let pane_count = count.max(2);
         let mut panes = h_flex().flex_1().min_w_0().min_h_0().items_stretch();
-        for side in 0..sides {
-            panes = panes.child(self.render_input_pane(side, palette, mono, cx));
+        for side in 0..pane_count {
+            if side < count {
+                panes = panes.child(self.render_input_pane(side, palette, mono, cx));
+            } else {
+                panes = panes.child(self.render_placeholder_pane(side, palette, cx));
+            }
         }
         panes = panes.child(self.render_overview(palette, cx));
 
         let mut column = v_flex().flex_1().min_w_0().min_h_0();
         column = column.child(div().flex_1().min_h_0().flex().child(panes));
-        if merge {
+        if self.is_merge() {
             column = column.child(self.render_output_area(palette, mono, cx));
         }
         column.into_any_element()
     }
 
-    fn render_status_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let (mode, left_extra) = match &self.text {
-            Some(session) => {
-                let mode = match (session.merge, session.three_way) {
-                    (true, true) => "三路合并",
-                    (true, false) => "两文件合并",
-                    (false, true) => "三路 diff",
-                    (false, false) => "双栏 diff",
-                };
-                let total = self.model.rows.len();
-                let position = if total == 0 {
-                    "空".to_owned()
-                } else {
-                    format!("行 {}/{}", self.current_row + 1, total)
-                };
-                (mode.to_owned(), position)
-            }
-            None => ("二进制文件".to_owned(), String::new()),
+    fn render_empty_state(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let recent: Vec<String> = self
+            .settings
+            .recent_inputs
+            .iter()
+            .take(8)
+            .cloned()
+            .collect();
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(div().text_lg().font_medium().child("rdiff"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("打开、拖放或粘贴 2–3 个文件开始比较 / 合并"),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("empty-open-btn")
+                            .label("打开文件… (Ctrl+O)")
+                            .on_click(cx.listener(|this, _, _window, cx| this.open_open_modal(cx))),
+                    )
+                    .child(
+                        Button::new("empty-paste-btn")
+                            .label("粘贴剪贴板为输入")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.paste_into_pane(None, window, cx)
+                            })),
+                    ),
+            )
+            .when(!recent.is_empty(), |this| {
+                this.child(
+                    v_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("最近文件"),
+                        )
+                        .child(h_flex().gap_1().children(recent.into_iter().map(|path| {
+                            let label = path.clone();
+                            Button::new(format!("recent-empty-{path}"))
+                                .small()
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.open_recent_path(&path, cx)
+                                }))
+                        }))),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_binary_notice(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let (title, detail) = if self.session.binary_copy_source.is_some() {
+            (
+                "二进制文件相同",
+                "输入文件按字节相同，没有文本 diff 可显示。",
+            )
+        } else {
+            (
+                "二进制文件不同",
+                "输入包含二进制内容且字节不同，无法进行文本合并。",
+            )
         };
-        let right_text = match &self.text {
-            Some(session) => {
-                if session.merge {
-                    let (unsolved, whitespace) = self
-                        .output_model
-                        .as_ref()
-                        .map(|m| (m.unsolved, m.whitespace_conflicts))
-                        .unwrap_or((0, 0));
-                    format!(
-                        "未解决冲突 {} · 空白冲突 {} · 输出编码 {} · 行尾 {}",
-                        unsolved,
-                        whitespace,
-                        session.output_settings.encoding.label(),
-                        session.output_settings.line_ending.label()
-                    )
-                } else {
-                    let changed = self
-                        .model
-                        .changed
-                        .iter()
-                        .filter(|changed| **changed)
-                        .count();
-                    let source = &session.sources[0];
-                    format!(
-                        "差异行 {} · 编码 {} · 行尾 {}",
-                        changed,
-                        source.encoding.label(),
-                        source.line_ending.label()
-                    )
-                }
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(div().text_lg().font_medium().child(title))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(detail),
+            )
+            .into_any_element()
+    }
+
+    fn render_status_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mode = self.mode_name();
+        let total = self.model.rows.len();
+        let left_extra = if total == 0 {
+            if self.session.inputs.is_empty() {
+                String::new()
+            } else {
+                "空".to_owned()
             }
-            None => String::new(),
+        } else {
+            format!("行 {}/{}", self.current_row + 1, total)
+        };
+        let right_text = if self.is_merge() {
+            let (unsolved, whitespace) = self
+                .output_model
+                .as_ref()
+                .map(|model| (model.unsolved, model.whitespace_conflicts))
+                .unwrap_or((0, 0));
+            format!(
+                "未解决冲突 {} · 空白冲突 {} · 输出编码 {} · 行尾 {}",
+                unsolved,
+                whitespace,
+                self.session.output_settings.encoding.label(),
+                self.session.output_settings.line_ending.label()
+            )
+        } else if self.session.is_binary {
+            format!("{} 个输入", self.session.inputs.len())
+        } else if self.session.inputs.is_empty() {
+            String::new()
+        } else {
+            let changed = self
+                .model
+                .changed
+                .iter()
+                .filter(|changed| **changed)
+                .count();
+            let first = &self.session.inputs[0].source;
+            format!(
+                "差异行 {} · 编码 {} · 行尾 {}",
+                changed,
+                first.encoding.label(),
+                first.line_ending.label()
+            )
         };
         StatusBar::new()
             .left(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("{mode} · {left_extra}")),
+                    .child(if left_extra.is_empty() {
+                        mode
+                    } else {
+                        format!("{mode} · {left_extra}")
+                    }),
             )
             .right(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(right_text),
-            )
-            .into_any_element()
-    }
-
-    fn render_binary(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let (title, detail) = match &self.binary {
-            Some(session) if session.copy_source.is_some() => (
-                "二进制文件相同",
-                "输入文件按字节相同，没有文本 diff 可显示。",
-            ),
-            Some(_) => (
-                "二进制文件不同",
-                "输入包含二进制内容且字节不同，无法进行文本合并。",
-            ),
-            None => ("", ""),
-        };
-        v_flex()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .size_full()
-                        .px_3()
-                        .items_center()
-                        .child(div().text_sm().font_medium().child("rdiff")),
-                ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(div().text_lg().font_medium().child(title))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(detail),
-                    ),
             )
             .into_any_element()
     }
@@ -1781,6 +2243,189 @@ impl RdiffApp {
             .into_any_element()
     }
 
+    fn render_open_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(state) = self.open_modal.clone() else {
+            return div().into_any_element();
+        };
+        let mut panel = v_flex()
+            .w(px(640.))
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(div().text_sm().font_medium().child("打开文件"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("选择 1–3 个输入文件；填写输出路径后点击「合并」，否则点击「比较」。"),
+            );
+
+        for slot in 0..3 {
+            let path_label = state.slots[slot]
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "未选择".to_owned());
+            let present = state.slots[slot].is_some();
+            panel = panel.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .text_xs()
+                            .font_medium()
+                            .child(slot_letter(slot)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .child(path_label),
+                    )
+                    .child(
+                        Button::new(format!("open-slot-{slot}-pick"))
+                            .small()
+                            .label("选择…")
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                    if let Some(state) = this.open_modal.as_mut() {
+                                        state.slots[slot] = Some(path);
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("open-slot-{slot}-clear"))
+                            .small()
+                            .label("清空")
+                            .disabled(!present)
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                if let Some(state) = this.open_modal.as_mut() {
+                                    state.slots[slot] = None;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        let output_label = state
+            .output
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "未选择（保存时再选）".to_owned());
+        let output_present = state.output.is_some();
+        panel = panel
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(px(24.)).text_xs().font_medium().child("输出"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .child(output_label),
+                    )
+                    .child(
+                        Button::new("open-output-pick")
+                            .small()
+                            .label("选择…")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("merged.txt")
+                                    .save_file()
+                                {
+                                    if let Some(state) = this.open_modal.as_mut() {
+                                        state.output = Some(path);
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("open-output-clear")
+                            .small()
+                            .label("清空")
+                            .disabled(!output_present)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                if let Some(state) = this.open_modal.as_mut() {
+                                    state.output = None;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().border_t_1().border_color(cx.theme().border));
+
+        let recent: Vec<String> = self
+            .settings
+            .recent_inputs
+            .iter()
+            .take(8)
+            .cloned()
+            .collect();
+        if !recent.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("最近文件（点击填入首个空槽）"),
+            );
+            panel = panel.child(h_flex().gap_1().children(recent.into_iter().map(|path| {
+                let label = path.clone();
+                Button::new(format!("open-recent-{path}"))
+                    .small()
+                    .label(label)
+                    .on_click(
+                        cx.listener(move |this, _, _window, cx| this.fill_open_slot(&path, cx)),
+                    )
+            })));
+        }
+
+        panel = panel.child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("open-cancel-btn")
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.open_modal = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("open-compare-btn")
+                        .small()
+                        .label("比较")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_open_modal(false, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("open-merge-btn")
+                        .small()
+                        .primary()
+                        .label("合并")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_open_modal(true, window, cx)
+                        })),
+                ),
+        );
+        panel.into_any_element()
+    }
+
     fn render_edit_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(edit) = &self.edit else {
             return div().into_any_element();
@@ -1832,29 +2477,10 @@ impl RdiffApp {
             Modal::GlobalMenu => self.render_global_menu(cx),
             Modal::CloseConfirm => self.render_close_confirm(cx),
         };
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui_kit::Hsla {
-                h: 0.,
-                s: 0.,
-                l: 0.,
-                a: 0.45,
-            })
-            .child(panel)
-            .into_any_element()
+        modal_overlay(cx).child(panel).into_any_element()
     }
 
     fn render_root(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.binary.is_some() {
-            return self.render_binary(cx);
-        }
         let palette = paint::palette(cx);
         let mono = cx.theme().mono_font_family.clone();
 
@@ -1867,6 +2493,11 @@ impl RdiffApp {
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &Save, _window, cx| this.save(cx)))
             .on_action(cx.listener(|this, _: &SaveAs, _window, cx| this.save_as(cx)))
+            .on_action(cx.listener(|this, _: &Open, _window, cx| this.open_open_modal(cx)))
+            .on_action(cx.listener(|this, _: &Reload, window, cx| this.reload_inputs(window, cx)))
+            .on_action(cx.listener(|this, _: &PasteInput, window, cx| {
+                this.paste_into_pane(None, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &NextDelta, _window, cx| this.nav_delta(1, cx)))
             .on_action(cx.listener(|this, _: &PrevDelta, _window, cx| this.nav_delta(-1, cx)))
             .on_action(
@@ -1905,14 +2536,20 @@ impl RdiffApp {
                 cx.listener(|this, _: &ToggleTheme, window, cx| this.toggle_theme(window, cx)),
             )
             .on_action(cx.listener(|this, _: &Cancel, window, cx| this.on_cancel(window, cx)))
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.handle_drop(paths, window, cx)
+            }))
             .child(self.render_title_bar(cx))
             .child(self.render_command_bar(_window, cx));
         if self.is_merge() {
             root = root.child(self.render_merge_bar(cx));
         }
-        root = root
-            .child(self.render_workspace(&palette, &mono, cx))
-            .child(self.render_status_bar(cx));
+        let workspace = if self.session.inputs.is_empty() && !self.session.is_binary {
+            self.render_empty_state(cx)
+        } else {
+            self.render_workspace(&palette, &mono, cx)
+        };
+        root = root.child(workspace).child(self.render_status_bar(cx));
 
         if let Some(toast) = &self.toast {
             let message = toast.clone();
@@ -1940,32 +2577,50 @@ impl RdiffApp {
         if let Some(modal) = self.modal {
             root = root.child(self.render_modal(modal, cx));
         }
+        if self.open_modal.is_some() {
+            root = root.child(modal_overlay(cx).child(self.render_open_modal(cx)));
+        }
         if self.edit.is_some() {
-            let overlay = div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .occlude()
+            let overlay = modal_overlay(cx)
                 .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
                         cx.stop_propagation();
                         this.cancel_edit(window, cx);
                     }
                 }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui_kit::Hsla {
-                    h: 0.,
-                    s: 0.,
-                    l: 0.,
-                    a: 0.45,
-                })
                 .child(self.render_edit_modal(cx));
             root = root.child(overlay);
         }
         root.into_any_element()
+    }
+}
+
+fn modal_overlay(cx: &Context<RdiffApp>) -> gpui_kit::Div {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(cx.theme().overlay)
+}
+
+fn lines_from_session(session: &Session) -> Rc<[Vec<String>; 3]> {
+    let mut lines: [Vec<String>; 3] = Default::default();
+    for (idx, slot) in session.inputs.iter().take(3).enumerate() {
+        lines[idx] = slot.source.lines.clone();
+    }
+    Rc::new(lines)
+}
+
+fn slot_letter(side: usize) -> &'static str {
+    match side {
+        0 => "A",
+        1 => "B",
+        _ => "C",
     }
 }
 
@@ -1980,5 +2635,269 @@ fn scope_key(scope: GlobalScope) -> &'static str {
 impl Render for RdiffApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_root(window, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{ClipboardItem, TestAppContext, WindowHandle, size};
+
+    fn open_app(
+        cx: &mut TestAppContext,
+        session: Session,
+        settings: Settings,
+    ) -> (WindowHandle<Root>, Entity<RdiffApp>, Rc<Cell<bool>>) {
+        cx.update(gpui_kit::init);
+        let saved_ok = Rc::new(Cell::new(!session.merge_active()));
+        let saved_for_view = saved_ok.clone();
+        let mut entity: Option<Entity<RdiffApp>> = None;
+        let handle = cx.open_window(size(px(1280.), px(820.)), |window, cx| {
+            let view = cx.new(|cx| RdiffApp::new(session, settings, saved_for_view, window, cx));
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        (handle, entity.expect("window built"), saved_ok)
+    }
+
+    fn file_session(paths: &[(&str, &str)]) -> Session {
+        let inputs = paths
+            .iter()
+            .map(|(name, text)| {
+                let mut source = rdiff_core::SourceText::from_text(text);
+                source.path = Some(PathBuf::from(name));
+                InputSlot {
+                    source,
+                    origin: crate::session::InputOrigin::File(PathBuf::from(name)),
+                }
+            })
+            .collect();
+        let mut session = Session {
+            inputs,
+            ..Session::empty()
+        };
+        session.compute(&[]).unwrap();
+        session
+    }
+
+    #[gpui_kit::test]
+    fn empty_state_opens_and_closes_open_modal(cx: &mut TestAppContext) {
+        let (handle, app, _saved) = open_app(cx, Session::empty(), Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("empty-open-btn").is_some());
+            assert!(window.try_find("empty-paste-btn").is_some());
+            window.click("empty-open-btn", cx);
+            assert!(window.try_find("open-slot-0-pick").is_some());
+            assert!(window.try_find("open-merge-btn").is_some());
+            window.press("escape", cx);
+            assert!(app.read_with(cx, |app, _| app.open_modal.is_none()));
+            assert!(window.try_find("open-slot-0-pick").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn paste_clipboard_fills_placeholder_pane(cx: &mut TestAppContext) {
+        cx.write_to_clipboard(ClipboardItem::new_string("one\nTWO\n".to_owned()));
+        let mut session = Session {
+            inputs: vec![InputSlot::from_memory("one\ntwo\n", "A")],
+            ..Session::empty()
+        };
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("placeholder-paste-1").is_some());
+            window.click("placeholder-paste-1", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.session.inputs.len(), 2);
+                assert_eq!(app.model.changed, vec![false, true]);
+                assert!(app.session.inputs[1].is_memory());
+            });
+            assert!(window.try_find("pane-replace-1").is_some());
+            assert!(window.try_find("placeholder-paste-1").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn clear_input_returns_to_placeholder_and_empty_state(cx: &mut TestAppContext) {
+        let session = file_session(&[("a.txt", "one\ntwo\n"), ("b.txt", "one\nTWO\n")]);
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("pane-clear-1", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.session.inputs.len(), 1);
+                assert!(app.model.rows.is_empty());
+            });
+            assert!(window.try_find("placeholder-paste-1").is_some());
+            window.click("pane-clear-0", cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.session.inputs.is_empty());
+                assert!(!app.session.merge);
+            });
+            assert!(window.try_find("empty-open-btn").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn toggle_merge_mode_button_switches_views(cx: &mut TestAppContext) {
+        let session = file_session(&[("a.txt", "same\nbase\n"), ("b.txt", "same\nnew\n")]);
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("choose-B-btn").is_none());
+            window.click("merge-toggle-btn", cx);
+            app.read_with(cx, |app, _| assert!(app.session.merge_active()));
+            assert!(window.try_find("choose-B-btn").is_some());
+            assert!(window.try_find("save-btn").is_some());
+            window.click("merge-toggle-btn", cx);
+            app.read_with(cx, |app, _| assert!(!app.session.merge));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn choose_button_and_keyboard_resolve_conflict(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rdiff-ui-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("merged.txt");
+        let session = file_session(&[
+            ("base.txt", "base\n"),
+            ("local.txt", "local\n"),
+            ("remote.txt", "remote\n"),
+        ]);
+        let mut session = session;
+        session.merge = true;
+        session.output = Some(out.clone());
+        session.compute(&[]).unwrap();
+        let (handle, app, saved_ok) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("save-btn").is_some());
+            // Resolve with keyboard (Alt+3 -> ChooseC).
+            window.press("alt-3", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.output_model.as_ref().unwrap().unsolved, 0);
+            });
+            window.press("ctrl-s", cx);
+            assert!(saved_ok.get());
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "remote\n");
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn f5_reload_rereads_file_slots(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rdiff-ui-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_path = dir.join("a.txt");
+        let b_path = dir.join("b.txt");
+        std::fs::write(&a_path, "one\ntwo\n").unwrap();
+        std::fs::write(&b_path, "one\ntwo\n").unwrap();
+        let session = Session {
+            inputs: vec![
+                InputSlot::from_file(&a_path).unwrap(),
+                InputSlot::from_file(&b_path).unwrap(),
+            ],
+            ..Session::empty()
+        };
+        let mut session = session;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        std::fs::write(&a_path, "one\nTWO\n").unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("f5", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.model.changed, vec![false, true]);
+                assert_eq!(app.session.inputs[0].source.lines[1], "TWO");
+            });
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn open_modal_recent_files_build_comparison(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rdiff-ui-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_path = dir.join("a.txt");
+        let b_path = dir.join("b.txt");
+        std::fs::write(&a_path, "one\ntwo\n").unwrap();
+        std::fs::write(&b_path, "one\nTWO\n").unwrap();
+        let settings = Settings {
+            recent_inputs: vec![
+                b_path.to_string_lossy().into_owned(),
+                a_path.to_string_lossy().into_owned(),
+            ],
+            ..Settings::default()
+        };
+        let (handle, app, _saved) = open_app(cx, Session::empty(), settings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(format!("recent-empty-{}", b_path.display()), cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.open_modal.as_ref().unwrap().slots[0].as_deref(),
+                    Some(b_path.as_path())
+                );
+            });
+            window.click(format!("open-recent-{}", a_path.display()), cx);
+            window.click("open-compare-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.open_modal.is_none());
+                assert_eq!(app.session.inputs.len(), 2);
+                assert_eq!(app.model.changed, vec![false, true]);
+                assert!(!app.session.merge);
+            });
+            assert!(window.try_find("pane-replace-0").is_some());
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn dropped_paths_replace_session_as_diff(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rdiff-ui-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_path = dir.join("a.txt");
+        let b_path = dir.join("b.txt");
+        let c_path = dir.join("c.txt");
+        std::fs::write(&a_path, "one\n").unwrap();
+        std::fs::write(&b_path, "one\ntwo\n").unwrap();
+        std::fs::write(&c_path, "one\n").unwrap();
+        let (handle, app, _saved) = open_app(cx, Session::empty(), Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let paths = vec![a_path.clone(), b_path.clone()];
+            app.update(cx, |app, cx| {
+                app.open_dropped_paths(&paths, window, cx);
+            });
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.session.inputs.len(), 2);
+                assert!(!app.session.merge);
+                assert_eq!(app.model.changed, vec![false, true]);
+            });
+            let paths = vec![a_path.clone(), b_path.clone(), c_path.clone()];
+            app.update(cx, |app, cx| {
+                app.open_dropped_paths(&paths, window, cx);
+            });
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.session.inputs.len(), 3);
+                assert!(app.session.three_way());
+            });
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

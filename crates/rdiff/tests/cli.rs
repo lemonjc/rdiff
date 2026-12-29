@@ -70,8 +70,8 @@ fn version_and_help() {
 fn usage_errors_exit_two() {
     let unknown = run(&["--does-not-exist", "a.txt", "b.txt"]);
     assert_eq!(unknown.status.code(), Some(2));
-    let one_file = run(&["only.txt"]);
-    assert_eq!(one_file.status.code(), Some(2));
+    let too_many = run(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+    assert_eq!(too_many.status.code(), Some(2));
 }
 
 #[test]
