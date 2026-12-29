@@ -11,10 +11,13 @@ pub mod fine;
 pub mod merge;
 pub mod text;
 
-pub use align::{AlignAnchor, AlignRow, align_rows, align_three, align_two};
+pub use align::{AlignAnchor, AlignRow, align_rows, align_three, align_two, validate_anchors};
 pub use diff::{DiffStep, PairOp, diff_lines, pairwise_align};
 pub use fine::{FineDiff, FineStep, changed_ranges, fine_diff};
-pub use merge::{GlobalScope, GroupKind, MergeClass, MergeDoc, MergeGroup, MergeLine, RowDecision, Side, classify_row};
+pub use merge::{
+    GlobalScope, GroupKind, MergeClass, MergeDoc, MergeGroup, MergeLine, RowDecision, Side,
+    classify_row,
+};
 pub use text::{
     DiffOptions, LineEnding, OutputSettings, SourceText, TextEncoding, default_output_settings,
     encode_text, lines_equal, serialize_lines,

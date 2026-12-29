@@ -96,7 +96,12 @@ fn auto_merge_three_files_with_git_mergetool_shape() {
         path_str(&local),
         path_str(&remote),
     ]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         std::fs::read_to_string(&out).unwrap(),
         "alpha\nlocal line\nremote omega\n"
@@ -126,7 +131,12 @@ fn auto_merge_two_file_shape_and_base_option() {
         path_str(&identical_a),
         path_str(&identical_b),
     ]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "identical\n");
 
     // --base form: A=base, positional B, positional C.
@@ -140,7 +150,12 @@ fn auto_merge_two_file_shape_and_base_option() {
         path_str(&local),
         path_str(&remote),
     ]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         std::fs::read_to_string(&out_base).unwrap(),
         "same\nlocal line\n"
@@ -149,15 +164,15 @@ fn auto_merge_two_file_shape_and_base_option() {
 
 #[test]
 fn auto_merge_ignored_without_output() {
-    // --auto without -o warns and falls back to the GUI; no output is written.
+    // --auto without -o warns; with missing inputs it exits 1 before any GUI.
     let dir = TempDir::new("no-output");
-    let a = dir.write("a.txt", "x\n");
-    let b = dir.write("b.txt", "x\n");
+    let a = dir.path("missing-a.txt");
+    let b = dir.path("missing-b.txt");
     let output = run(&["--auto", path_str(&a), path_str(&b)]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--auto"));
-    assert!(!output.status.success());
-    assert!(!dir.path("out.txt").exists());
+    assert!(stderr.contains("无法读取"));
+    assert_eq!(output.status.code(), Some(1));
 }
 
 #[test]
@@ -172,13 +187,7 @@ fn auto_merge_binary_equal_copies_and_differing_fails() {
     std::fs::write(&d, b"abc\0xyz").unwrap();
     let out = dir.path("out.bin");
 
-    let ok = run(&[
-        "--auto",
-        "-o",
-        path_str(&out),
-        path_str(&a),
-        path_str(&b),
-    ]);
+    let ok = run(&["--auto", "-o", path_str(&out), path_str(&a), path_str(&b)]);
     assert_eq!(ok.status.code(), Some(0));
     assert_eq!(std::fs::read(&out).unwrap(), raw);
 

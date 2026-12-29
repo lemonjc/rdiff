@@ -4,14 +4,13 @@
 use std::path::PathBuf;
 
 use rdiff_core::{
-    AlignRow, DiffOptions, MergeDoc, OutputSettings, SourceText, align_rows, default_output_settings,
-    encode_text, serialize_lines,
+    AlignRow, DiffOptions, MergeDoc, OutputSettings, SourceText, align_rows,
+    default_output_settings, encode_text, serialize_lines,
 };
 
 use crate::cli::Cli;
 
 /// A prepared text session (diff or merge).
-#[allow(dead_code)] // fields are consumed by the GPUI view (M2/M3)
 pub struct TextSession {
     pub sources: Vec<SourceText>,
     pub three_way: bool,
@@ -22,7 +21,6 @@ pub struct TextSession {
     pub output_settings: OutputSettings,
     pub options: DiffOptions,
     pub aliases: [Option<String>; 3],
-    pub qall: bool,
 }
 
 /// Binary input handling result.
@@ -33,6 +31,7 @@ pub struct BinarySession {
     pub copy_source: Option<usize>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Prepared {
     Text(TextSession),
     Binary(BinarySession),
@@ -43,8 +42,8 @@ pub enum Prepared {
 pub fn prepare(cli: &Cli) -> Result<Prepared, String> {
     let mut sources = Vec::with_capacity(cli.files.len());
     for path in &cli.files {
-        let source = SourceText::load(path)
-            .map_err(|err| format!("无法读取 {}: {err}", path.display()))?;
+        let source =
+            SourceText::load(path).map_err(|err| format!("无法读取 {}: {err}", path.display()))?;
         sources.push(source);
     }
     let aliases = cli.aliases();
@@ -63,8 +62,9 @@ pub fn prepare(cli: &Cli) -> Result<Prepared, String> {
     let three_way = c.is_some();
     let options = DiffOptions::default();
     let rows = match &c {
-        Some(c) => align_rows(&a, &b, Some(c), &options, &[])
-            .expect("no manual anchors cannot fail"),
+        Some(c) => {
+            align_rows(&a, &b, Some(c), &options, &[]).expect("no manual anchors cannot fail")
+        }
         None => rdiff_core::align_two(&a, &b, &options),
     };
 
@@ -76,11 +76,7 @@ pub fn prepare(cli: &Cli) -> Result<Prepared, String> {
     } else {
         (None, rows)
     };
-    let output_settings = default_output_settings(
-        &sources[0],
-        &sources[1],
-        sources.get(2),
-    );
+    let output_settings = default_output_settings(&sources[0], &sources[1], sources.get(2));
 
     Ok(Prepared::Text(TextSession {
         sources,
@@ -92,7 +88,6 @@ pub fn prepare(cli: &Cli) -> Result<Prepared, String> {
         output_settings,
         options,
         aliases,
-        qall: cli.qall,
     }))
 }
 
@@ -117,7 +112,10 @@ fn binary_copy_source(sources: &[SourceText]) -> Option<usize> {
 
 /// Write serialized merge output to `path`.
 pub fn write_output(path: &std::path::Path, session: &TextSession) -> Result<(), String> {
-    let doc = session.doc.as_ref().ok_or_else(|| "没有合并结果".to_owned())?;
+    let doc = session
+        .doc
+        .as_ref()
+        .ok_or_else(|| "没有合并结果".to_owned())?;
     let lines = doc
         .output_lines()
         .map_err(|remaining| format!("仍有 {remaining} 个未解决冲突，无法保存"))?;
@@ -325,17 +323,34 @@ mod tests {
     fn manual_anchors_can_be_applied_through_core() {
         // Regression guard for manual alignment path used by the GUI.
         let a = vec!["start".to_owned(), "x".to_owned(), "end".to_owned()];
-        let b = vec!["start".to_owned(), "y".to_owned(), "x".to_owned(), "end".to_owned()];
+        let b = vec![
+            "start".to_owned(),
+            "y".to_owned(),
+            "x".to_owned(),
+            "end".to_owned(),
+        ];
         let opts = DiffOptions::default();
         let natural = rdiff_core::align_two(&a, &b, &opts);
-        assert!(natural.iter().any(|row| row.a == Some(1) && row.b == Some(2)));
+        assert!(
+            natural
+                .iter()
+                .any(|row| row.a == Some(1) && row.b == Some(2))
+        );
         let anchors = vec![rdiff_core::AlignAnchor {
             a: 1..2,
             b: 1..2,
             c: None,
         }];
         let anchored = align_rows(&a, &b, None, &opts, &anchors).unwrap();
-        assert!(anchored.iter().any(|row| row.a == Some(1) && row.b == Some(1)));
-        assert!(!anchored.iter().any(|row| row.a == Some(1) && row.b == Some(2)));
+        assert!(
+            anchored
+                .iter()
+                .any(|row| row.a == Some(1) && row.b == Some(1))
+        );
+        assert!(
+            !anchored
+                .iter()
+                .any(|row| row.a == Some(1) && row.b == Some(2))
+        );
     }
 }

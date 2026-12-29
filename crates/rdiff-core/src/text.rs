@@ -149,7 +149,12 @@ impl SourceText {
 
     /// Serialize lines with this source's encoding/BOM and the given line
     /// ending settings.
-    pub fn encode_lines(&self, lines: &[String], line_ending: LineEnding, final_newline: bool) -> Vec<u8> {
+    pub fn encode_lines(
+        &self,
+        lines: &[String],
+        line_ending: LineEnding,
+        final_newline: bool,
+    ) -> Vec<u8> {
         let text = serialize_lines(lines, line_ending, final_newline);
         encode_text(&text, self.encoding, self.bom)
     }
@@ -162,13 +167,11 @@ fn decode_bytes(bytes: &[u8]) -> (String, TextEncoding, bool, bool) {
         return (text.into_owned(), TextEncoding::Utf8, true, had_errors);
     }
     if bytes.starts_with(&[0xFF, 0xFE]) {
-        let (text, had_errors) =
-            encoding_rs::UTF_16LE.decode_without_bom_handling(&bytes[2..]);
+        let (text, had_errors) = encoding_rs::UTF_16LE.decode_without_bom_handling(&bytes[2..]);
         return (text.into_owned(), TextEncoding::Utf16Le, true, had_errors);
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
-        let (text, had_errors) =
-            encoding_rs::UTF_16BE.decode_without_bom_handling(&bytes[2..]);
+        let (text, had_errors) = encoding_rs::UTF_16BE.decode_without_bom_handling(&bytes[2..]);
         return (text.into_owned(), TextEncoding::Utf16Be, true, had_errors);
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
@@ -178,7 +181,12 @@ fn decode_bytes(bytes: &[u8]) -> (String, TextEncoding, bool, bool) {
     detector.feed(bytes, true);
     let encoding = detector.guess(None, true);
     let (text, _, had_errors) = encoding.decode(bytes);
-    (text.into_owned(), TextEncoding::Legacy(encoding), false, had_errors)
+    (
+        text.into_owned(),
+        TextEncoding::Legacy(encoding),
+        false,
+        had_errors,
+    )
 }
 
 /// Normalize CRLF and lone CR to LF, recording the line-ending style.
@@ -512,11 +520,15 @@ mod tests {
         let opts = DiffOptions::default();
         assert!(lines_equal("a b", "ab", &opts));
         assert!(!lines_equal("a b", "ab", &DiffOptions::strict()));
-        let mut opts_case = DiffOptions::default();
-        opts_case.ignore_case = true;
+        let opts_case = DiffOptions {
+            ignore_case: true,
+            ..DiffOptions::default()
+        };
         assert!(lines_equal("Hello", "hello", &opts_case));
-        let mut opts_num = DiffOptions::default();
-        opts_num.ignore_numbers = true;
+        let opts_num = DiffOptions {
+            ignore_numbers: true,
+            ..DiffOptions::default()
+        };
         assert!(lines_equal("v1.2", "v1.3", &opts_num));
         assert!(!lines_equal("v1.2", "v1.3", &opts));
     }

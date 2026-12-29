@@ -112,8 +112,8 @@ pub fn classify_row(row: &AlignRow, three_way: bool) -> RowDecision {
         (false, false, false) => (MergeClass::NoChange, false, None, false),
     };
 
-    let whitespace_conflict = conflict
-        && ((row.eq_ab && row.eq_ac) || (row.white_a && row.white_b && row.white_c));
+    let whitespace_conflict =
+        conflict && ((row.eq_ab && row.eq_ac) || (row.white_a && row.white_b && row.white_c));
     RowDecision {
         class,
         conflict,
@@ -249,7 +249,12 @@ pub fn build_merge(
 impl MergeDoc {
     /// Build a merge document from precomputed alignment rows. `c = None`
     /// selects the two-file merge interpretation.
-    pub fn new(a: Vec<String>, b: Vec<String>, c: Option<Vec<String>>, rows: Vec<AlignRow>) -> Self {
+    pub fn new(
+        a: Vec<String>,
+        b: Vec<String>,
+        c: Option<Vec<String>>,
+        rows: Vec<AlignRow>,
+    ) -> Self {
         let three_way = c.is_some();
         let mut doc = MergeDoc {
             a,
@@ -287,10 +292,10 @@ impl MergeDoc {
         if let Some(text) = &line.text {
             return text;
         }
-        if let Some(side) = line.source {
-            if let Some(text) = self.row_text(line.row, side) {
-                return text;
-            }
+        if let Some(side) = line.source
+            && let Some(text) = self.row_text(line.row, side)
+        {
+            return text;
         }
         ""
     }
@@ -403,7 +408,10 @@ impl MergeDoc {
     }
 
     pub fn unsolved_conflicts(&self) -> usize {
-        self.groups.iter().filter(|g| g.is_unresolved_conflict()).count()
+        self.groups
+            .iter()
+            .filter(|g| g.is_unresolved_conflict())
+            .count()
     }
 
     pub fn whitespace_conflicts(&self) -> usize {
@@ -592,9 +600,21 @@ impl MergeDoc {
                 continue;
             }
             let matched = {
-                let text_a = self.rows[start].a.and_then(|i| self.a.get(i)).map(String::as_str).unwrap_or("");
-                let text_b = self.rows[start].b.and_then(|i| self.b.get(i)).map(String::as_str).unwrap_or("");
-                let text_c = self.rows[start].c.and_then(|i| self.c.get(i)).map(String::as_str).unwrap_or("");
+                let text_a = self.rows[start]
+                    .a
+                    .and_then(|i| self.a.get(i))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let text_b = self.rows[start]
+                    .b
+                    .and_then(|i| self.b.get(i))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let text_c = self.rows[start]
+                    .c
+                    .and_then(|i| self.c.get(i))
+                    .map(String::as_str)
+                    .unwrap_or("");
                 let full_match = |text: &str| {
                     full.find(text)
                         .is_some_and(|m| m.start() == 0 && m.end() == text.len())
@@ -614,7 +634,8 @@ impl MergeDoc {
                 idx += 1;
             } else {
                 let first_lines = self.build_lines_for(&[target_side], start..start + 1);
-                let rest_ws = classify_row(&self.rows[start + 1], self.three_way).whitespace_conflict;
+                let rest_ws =
+                    classify_row(&self.rows[start + 1], self.three_way).whitespace_conflict;
                 let first_group = MergeGroup {
                     rows: start..start + 1,
                     kind: GroupKind::Conflict,
@@ -673,7 +694,9 @@ impl MergeDoc {
 
 fn same_group(prev: &RowDecision, cur: &RowDecision) -> bool {
     if prev.conflict || cur.conflict {
-        return prev.conflict && cur.conflict && prev.whitespace_conflict == cur.whitespace_conflict;
+        return prev.conflict
+            && cur.conflict
+            && prev.whitespace_conflict == cur.whitespace_conflict;
     }
     match (prev.src, cur.src) {
         (None, None) => true,
@@ -765,7 +788,11 @@ mod tests {
         // B changed line 0, C deleted it.
         let mut doc = merge3(&["line", "tail"], &["changed", "tail"], &["tail"]);
         assert_eq!(doc.unsolved_conflicts(), 1);
-        let conflict = doc.groups.iter().position(|g| g.is_unresolved_conflict()).unwrap();
+        let conflict = doc
+            .groups
+            .iter()
+            .position(|g| g.is_unresolved_conflict())
+            .unwrap();
         doc.choose(conflict, Side::B);
         assert_eq!(output(&doc), lines(&["changed", "tail"]));
         // Clicking C toggles it on; C has no line in this group, so the
@@ -779,7 +806,11 @@ mod tests {
         // B deleted line 0, C changed it.
         let mut doc = merge3(&["line", "tail"], &["tail"], &["changed", "tail"]);
         assert_eq!(doc.unsolved_conflicts(), 1);
-        let conflict = doc.groups.iter().position(|g| g.is_unresolved_conflict()).unwrap();
+        let conflict = doc
+            .groups
+            .iter()
+            .position(|g| g.is_unresolved_conflict())
+            .unwrap();
         doc.choose(conflict, Side::C);
         assert_eq!(output(&doc), lines(&["changed", "tail"]));
         doc.set_chosen(conflict, &[Side::B]);
@@ -835,11 +866,7 @@ mod tests {
 
     #[test]
     fn global_choose_all_overrides_deltas() {
-        let mut doc = merge3(
-            &["a", "b", "c"],
-            &["a1", "b", "c"],
-            &["a", "b", "c1"],
-        );
+        let mut doc = merge3(&["a", "b", "c"], &["a1", "b", "c"], &["a", "b", "c1"]);
         doc.choose_global(Side::A, GlobalScope::AllGroups);
         assert_eq!(output(&doc), lines(&["a", "b", "c"]));
     }
@@ -878,11 +905,7 @@ mod tests {
 
     #[test]
     fn regex_auto_merge_resolves_matching_conflicts() {
-        let mut doc = merge3(
-            &["$Id: a $"],
-            &["$Id: b $"],
-            &["$Id: c $"],
-        );
+        let mut doc = merge3(&["$Id: a $"], &["$Id: b $"], &["$Id: c $"]);
         assert_eq!(doc.unsolved_conflicts(), 1);
         let count = doc.apply_regex_auto_merge(r"\$Id: .* \$").unwrap();
         assert_eq!(count, 1);
@@ -909,7 +932,11 @@ mod tests {
 
     #[test]
     fn regex_auto_merge_splits_multi_row_group() {
-        let mut doc = merge3(&["baseA", "baseB"], &["$Id: b $", "baseB"], &["$Id: c $", "baseB"]);
+        let mut doc = merge3(
+            &["baseA", "baseB"],
+            &["$Id: b $", "baseB"],
+            &["$Id: c $", "baseB"],
+        );
         // Ensure first row is a conflict; pattern matches only the first row's
         // three versions.
         let count = doc.apply_regex_auto_merge(r"\$Id: .* \$").unwrap();
@@ -930,7 +957,11 @@ mod tests {
     fn editing_output_lines() {
         let mut doc = merge3(&["a", "b"], &["A", "b"], &["a", "b"]);
         assert_eq!(output(&doc), lines(&["A", "b"]));
-        let group = doc.groups.iter().position(|g| g.kind == GroupKind::Delta).unwrap();
+        let group = doc
+            .groups
+            .iter()
+            .position(|g| g.kind == GroupKind::Delta)
+            .unwrap();
         assert!(doc.edit_line(group, 0, "edited"));
         assert!(doc.has_edits());
         assert_eq!(output(&doc), lines(&["edited", "b"]));

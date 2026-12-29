@@ -60,7 +60,9 @@ pub fn diff_lines<T: AsRef<str>, U: AsRef<str>>(
             }
             DiffOp::Delete { old_len, .. } => remove += old_len,
             DiffOp::Insert { new_len, .. } => add += new_len,
-            DiffOp::Replace { old_len, new_len, .. } => {
+            DiffOp::Replace {
+                old_len, new_len, ..
+            } => {
                 remove += old_len;
                 add += new_len;
             }

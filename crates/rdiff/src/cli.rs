@@ -62,9 +62,7 @@ impl Cli {
         let explicit = [&self.l1, &self.l2, &self.l3];
         let mut out: [Option<String>; 3] = [None, None, None];
         for (slot, explicit_label) in explicit.iter().enumerate() {
-            out[slot] = (*explicit_label)
-                .clone()
-                .or_else(|| labels.next().cloned());
+            out[slot] = (*explicit_label).clone().or_else(|| labels.next().cloned());
         }
         out
     }
@@ -192,7 +190,10 @@ mod tests {
             "remote.txt",
         ]))
         .unwrap();
-        assert_eq!(cli.files, vec![PathBuf::from("local.txt"), PathBuf::from("remote.txt")]);
+        assert_eq!(
+            cli.files,
+            vec![PathBuf::from("local.txt"), PathBuf::from("remote.txt")]
+        );
         assert!(!cli.merge_mode());
         assert_eq!(
             cli.aliases(),
@@ -260,7 +261,15 @@ mod tests {
 
     #[test]
     fn parses_options_after_positionals() {
-        let cli = parse(&args(&["local.txt", "remote.txt", "--L1", "A", "--L2", "B"])).unwrap();
+        let cli = parse(&args(&[
+            "local.txt",
+            "remote.txt",
+            "--L1",
+            "A",
+            "--L2",
+            "B",
+        ]))
+        .unwrap();
         assert_eq!(cli.files.len(), 2);
         assert_eq!(cli.aliases()[0], Some("A".to_owned()));
     }
@@ -279,7 +288,10 @@ mod tests {
         );
 
         let two = parse(&args(&["--base=base.txt", "local.txt", "-m"])).unwrap();
-        assert_eq!(two.files, vec![PathBuf::from("base.txt"), PathBuf::from("local.txt")]);
+        assert_eq!(
+            two.files,
+            vec![PathBuf::from("base.txt"), PathBuf::from("local.txt")]
+        );
 
         assert!(parse(&args(&["-b", "b", "1", "2", "3"])).is_err());
     }
@@ -299,7 +311,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             cli.aliases(),
-            [Some("one".to_owned()), Some("two".to_owned()), Some("three".to_owned())]
+            [
+                Some("one".to_owned()),
+                Some("two".to_owned()),
+                Some("three".to_owned())
+            ]
         );
     }
 

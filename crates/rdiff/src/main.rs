@@ -2,6 +2,12 @@
 
 mod cli;
 mod engine;
+mod settings;
+mod ui;
+mod view_model;
+
+use engine::Prepared;
+use settings::Settings;
 
 fn main() {
     std::process::exit(run());
@@ -33,7 +39,8 @@ fn run() -> i32 {
         return 2;
     }
 
-    let prepared = match engine::prepare(&cli) {
+    let settings = Settings::load();
+    let mut prepared = match engine::prepare(&cli) {
         Ok(prepared) => prepared,
         Err(err) => {
             eprintln!("rdiff: {err}");
@@ -41,11 +48,23 @@ fn run() -> i32 {
         }
     };
 
+    // Optional regex auto-merge on merge start (disabled by --qall).
+    let regex_on_start = settings.regex_auto_merge.trim();
+    if !cli.qall
+        && settings.regex_on_merge_start
+        && !regex_on_start.is_empty()
+        && let Prepared::Text(session) = &mut prepared
+        && let Some(doc) = session.doc.as_mut()
+        && let Err(err) = doc.apply_regex_auto_merge(regex_on_start)
+    {
+        eprintln!("rdiff: 正则自动合并失败: {err}");
+    }
+
     if cli.auto && cli.output.is_some() {
         match engine::try_auto_save(&prepared, &cli) {
             Ok(Some(code)) => return code,
             Ok(None) => {
-                // Conflicts remain: fall through to the GUI (M3).
+                // Conflicts remain: open the GUI for manual resolution.
             }
             Err(err) => {
                 eprintln!("rdiff: {err}");
@@ -54,7 +73,5 @@ fn run() -> i32 {
         }
     }
 
-    // GUI lands in M2/M3; until then report clearly instead of hanging.
-    eprintln!("rdiff: 图形界面尚未实现（M2/M3）");
-    1
+    ui::run(prepared, settings)
 }

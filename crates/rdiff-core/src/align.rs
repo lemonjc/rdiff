@@ -51,12 +51,7 @@ pub fn align_two(a: &[String], b: &[String], opts: &DiffOptions) -> Vec<AlignRow
 }
 
 /// Align three files.
-pub fn align_three(
-    a: &[String],
-    b: &[String],
-    c: &[String],
-    opts: &DiffOptions,
-) -> Vec<AlignRow> {
+pub fn align_three(a: &[String], b: &[String], c: &[String], opts: &DiffOptions) -> Vec<AlignRow> {
     align_rows(a, b, Some(c), opts, &[]).expect("no anchors cannot fail")
 }
 
@@ -76,12 +71,7 @@ pub fn align_rows(
         let sa = anchor.a.start;
         let sb = anchor.b.start;
         let sc = anchor.c.as_ref().map(|r| r.start).unwrap_or(0);
-        let seg = build_segment(
-            &a[a0..sa],
-            &b[b0..sb],
-            c.map(|lines| &lines[c0..sc]),
-            opts,
-        );
+        let seg = build_segment(&a[a0..sa], &b[b0..sb], c.map(|lines| &lines[c0..sc]), opts);
         push_shifted(&mut rows, seg, a0, b0, c0);
 
         let len_a = anchor.a.len();
@@ -107,12 +97,7 @@ pub fn align_rows(
         c0 = anchor.c.as_ref().map(|r| r.end).unwrap_or(c0);
     }
 
-    let tail = build_segment(
-        &a[a0..],
-        &b[b0..],
-        c.map(|lines| &lines[c0..]),
-        opts,
-    );
+    let tail = build_segment(&a[a0..], &b[b0..], c.map(|lines| &lines[c0..]), opts);
     push_shifted(&mut rows, tail, a0, b0, c0);
 
     for row in &mut rows {
@@ -245,11 +230,12 @@ fn push_shifted(
     off_c: usize,
 ) {
     for (a, b, c) in raw {
-        let mut row = AlignRow::default();
-        row.a = a.map(|i| i + off_a);
-        row.b = b.map(|i| i + off_b);
-        row.c = c.map(|i| i + off_c);
-        rows.push(row);
+        rows.push(AlignRow {
+            a: a.map(|i| i + off_a),
+            b: b.map(|i| i + off_b),
+            c: c.map(|i| i + off_c),
+            ..AlignRow::default()
+        });
     }
 }
 
@@ -379,10 +365,16 @@ mod tests {
         let b = lines(&["same", "new1", "new2", "tail"]);
         let rows = align_two(&a, &b, &DiffOptions::default());
         assert_invariants(&rows, 3, 4, None);
-        assert_eq!((rows[0].a, rows[0].b, rows[0].eq_ab), (Some(0), Some(0), true));
+        assert_eq!(
+            (rows[0].a, rows[0].b, rows[0].eq_ab),
+            (Some(0), Some(0), true)
+        );
         assert_eq!((rows[1].a, rows[1].b), (Some(1), Some(1)));
         assert_eq!((rows[2].a, rows[2].b), (None, Some(2)));
-        assert_eq!((rows[3].a, rows[3].b, rows[3].eq_ab), (Some(2), Some(3), true));
+        assert_eq!(
+            (rows[3].a, rows[3].b, rows[3].eq_ab),
+            (Some(2), Some(3), true)
+        );
         assert!(rows[1].fine_ab.is_some());
         assert!(rows[2].fine_ab.is_none());
     }
@@ -392,8 +384,23 @@ mod tests {
         // Mirrors the shape of KDiff3's simpletest: base has three trailing
         // equal lines, B and C both inserted lines that partially match.
         let a = lines(&["base up", "", ""]);
-        let b = lines(&["shared one", "only b", "shared two", "shared  two", "base up", "", ""]);
-        let c = lines(&["shared one", "shared two", "shared   two", "base up", "", ""]);
+        let b = lines(&[
+            "shared one",
+            "only b",
+            "shared two",
+            "shared  two",
+            "base up",
+            "",
+            "",
+        ]);
+        let c = lines(&[
+            "shared one",
+            "shared two",
+            "shared   two",
+            "base up",
+            "",
+            "",
+        ]);
         let rows = align_three(&a, &b, &c, &DiffOptions::default());
         assert_invariants(&rows, 3, 7, Some(6));
 
@@ -426,8 +433,13 @@ mod tests {
         let c = lines(&["bar", "keep"]);
         let rows = align_three(&a, &b, &c, &DiffOptions::default());
         assert_invariants(&rows, 2, 2, Some(2));
-        assert_eq!((rows[0].a, rows[0].b, rows[0].c), (Some(0), Some(0), Some(0)));
-        assert!(rows[0].fine_ab.is_some() && rows[0].fine_bc.is_some() && rows[0].fine_ac.is_some());
+        assert_eq!(
+            (rows[0].a, rows[0].b, rows[0].c),
+            (Some(0), Some(0), Some(0))
+        );
+        assert!(
+            rows[0].fine_ab.is_some() && rows[0].fine_bc.is_some() && rows[0].fine_ac.is_some()
+        );
         let decision = classify_row(&rows[0], true);
         assert_eq!(decision.class, crate::merge::MergeClass::BCChangedConflict);
         assert!(decision.conflict);
@@ -440,7 +452,10 @@ mod tests {
         let c = lines(&["new1", "new2", "anchor"]);
         let rows = align_three(&a, &b, &c, &DiffOptions::default());
         assert_invariants(&rows, 2, 3, Some(3));
-        assert_eq!((rows[0].a, rows[0].b, rows[0].c), (Some(0), Some(0), Some(0)));
+        assert_eq!(
+            (rows[0].a, rows[0].b, rows[0].c),
+            (Some(0), Some(0), Some(0))
+        );
         assert_eq!((rows[1].a, rows[1].b, rows[1].c), (None, Some(1), Some(1)));
         assert!(rows[1].eq_bc);
         assert_eq!(
@@ -527,7 +542,9 @@ mod tests {
     fn three_file_alignment_holds_invariants_on_random_inputs() {
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
         let mut next = move || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 33) as usize
         };
         let vocab = ["alpha", "beta", "gamma", "delta", "", "  alpha", "beta "];
@@ -537,7 +554,9 @@ mod tests {
             let nb = next() % 12;
             let nc = next() % 12;
             let mk = |n: usize, next: &mut dyn FnMut() -> usize| -> Vec<String> {
-                (0..n).map(|_| vocab[next() % vocab.len()].to_owned()).collect()
+                (0..n)
+                    .map(|_| vocab[next() % vocab.len()].to_owned())
+                    .collect()
             };
             let a = mk(na, &mut next);
             let b = mk(nb, &mut next);

@@ -18,6 +18,9 @@ pub struct FineStep {
 
 pub type FineDiff = Vec<FineStep>;
 
+/// Changed character ranges `(start, end)` (exclusive end).
+pub type CharRanges = Vec<(usize, usize)>;
+
 /// Compute the fine diff of two differing lines. Returns `None` when the lines
 /// are exactly equal.
 pub fn fine_diff(a: &str, b: &str) -> Option<FineDiff> {
@@ -62,7 +65,9 @@ fn fine_diff_chars(a: &[char], b: &[char]) -> FineDiff {
             }
             DiffOp::Delete { old_len, .. } => remove += old_len,
             DiffOp::Insert { new_len, .. } => add += new_len,
-            DiffOp::Replace { old_len, new_len, .. } => {
+            DiffOp::Replace {
+                old_len, new_len, ..
+            } => {
                 remove += old_len;
                 add += new_len;
             }
@@ -111,7 +116,7 @@ fn fine_diff_chars(a: &[char], b: &[char]) -> FineDiff {
 
 /// Convert a fine diff into changed character ranges (start, end) for the
 /// left and right line.
-pub fn changed_ranges(steps: &FineDiff) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+pub fn changed_ranges(steps: &FineDiff) -> (CharRanges, CharRanges) {
     let mut pos_a = 0usize;
     let mut pos_b = 0usize;
     let mut ranges_a = Vec::new();
@@ -184,10 +189,7 @@ mod tests {
         let b_changed: usize = rb.iter().map(|(s, e)| e - s).sum();
         assert!(a_changed > 0);
         assert_eq!(a_changed, "alpha beta gamma".len() - "alpha  gamma".len());
-        assert_eq!(
-            b_changed,
-            "alpha BETA gamma!".len() - "alpha  gamma".len()
-        );
+        assert_eq!(b_changed, "alpha BETA gamma!".len() - "alpha  gamma".len());
     }
 
     #[test]
