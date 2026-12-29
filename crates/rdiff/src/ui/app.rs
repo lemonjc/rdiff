@@ -310,8 +310,14 @@ enum Modal {
     Options,
     GlobalMenu,
     CloseConfirm,
-    ConfirmModified(PendingAction),
-    ConfirmLineEnding { path: PathBuf, close_after: bool },
+    ConfirmModified {
+        action: PendingAction,
+        return_to: Option<Box<Modal>>,
+    },
+    ConfirmLineEnding {
+        path: PathBuf,
+        close_after: bool,
+    },
     Stats,
     Settings,
 }
@@ -689,12 +695,24 @@ impl RdiffApp {
                 .is_some_and(|doc| doc.has_manual_changes())
     }
 
+    fn cancel_pending_confirmation(&mut self) {
+        self.modal = match self.modal.take() {
+            Some(Modal::ConfirmModified { return_to, .. }) => return_to.map(|modal| *modal),
+            other => other,
+        };
+    }
+
     /// Run an action directly, or ask for confirmation first when it would
     /// discard manual merge choices/edits.
     fn request(&mut self, action: PendingAction, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_pending_advance();
         if self.would_lose_changes() {
-            self.modal = Some(Modal::ConfirmModified(action));
+            let return_to = self
+                .modal
+                .clone()
+                .filter(|modal| matches!(modal, Modal::Options | Modal::Settings))
+                .map(Box::new);
+            self.modal = Some(Modal::ConfirmModified { action, return_to });
             cx.notify();
         } else {
             self.execute(action, window, cx);
@@ -1997,7 +2015,6 @@ impl RdiffApp {
             1 => next.ignore_numbers = !next.ignore_numbers,
             _ => next.ignore_comments = !next.ignore_comments,
         }
-        self.modal = None;
         self.request(
             PendingAction::ApplyDiffOptions {
                 settings: Box::new(next),
@@ -2229,11 +2246,11 @@ impl RdiffApp {
         cx.notify();
     }
 
-    fn toggle_split_orientation(&mut self, cx: &mut Context<Self>) {
-        self.settings.split_orientation = match self.settings.split_orientation {
-            SplitOrientation::SideBySide => SplitOrientation::Stacked,
-            SplitOrientation::Stacked => SplitOrientation::SideBySide,
-        };
+    fn set_split_orientation(&mut self, orientation: SplitOrientation, cx: &mut Context<Self>) {
+        if self.settings.split_orientation == orientation {
+            return;
+        }
+        self.settings.split_orientation = orientation;
         self.settings.save();
         self.input_metrics.borrow_mut().invalidate_widths();
         cx.notify();
@@ -3739,17 +3756,19 @@ impl RdiffApp {
         choice: OutputEncodingChoice,
         selected: bool,
     ) -> Button {
-        Button::new(id.to_owned())
-            .small()
-            .ghost()
-            .label(label.to_owned())
-            .toggled(selected)
-            .on_click(move |_, window, cx| {
-                entity.update(cx, |app, cx| {
-                    app.set_output_encoding(choice, window, cx);
-                    cx.notify();
-                });
-            })
+        style::choice_button(
+            Button::new(id.to_owned())
+                .small()
+                .ghost()
+                .label(label.to_owned()),
+            selected,
+        )
+        .on_click(move |_, window, cx| {
+            entity.update(cx, |app, cx| {
+                app.set_output_encoding(choice, window, cx);
+                cx.notify();
+            });
+        })
     }
 
     fn output_line_ending_choice_button(
@@ -3759,17 +3778,19 @@ impl RdiffApp {
         choice: LineEndingChoice,
         selected: bool,
     ) -> Button {
-        Button::new(id.to_owned())
-            .small()
-            .ghost()
-            .label(label.to_owned())
-            .toggled(selected)
-            .on_click(move |_, window, cx| {
-                entity.update(cx, |app, cx| {
-                    app.set_output_line_ending(choice, window, cx);
-                    cx.notify();
-                });
-            })
+        style::choice_button(
+            Button::new(id.to_owned())
+                .small()
+                .ghost()
+                .label(label.to_owned()),
+            selected,
+        )
+        .on_click(move |_, window, cx| {
+            entity.update(cx, |app, cx| {
+                app.set_output_line_ending(choice, window, cx);
+                cx.notify();
+            });
+        })
     }
 
     /// Dropdown to override the encoding of one input slot (auto detection,
@@ -3833,17 +3854,19 @@ impl RdiffApp {
                 let current_encoding = current.map(|(encoding, _)| encoding);
                 let auto_entity = entity.clone();
                 menu = menu.child(
-                    Button::new(format!("pane-encoding-auto-{side}"))
-                        .small()
-                        .ghost()
-                        .label(auto_detect.clone())
-                        .toggled(!manual)
-                        .on_click(move |_, window, cx| {
-                            auto_entity.update(cx, |app, cx| {
-                                app.request_input_encoding(side, None, window, cx);
-                                cx.notify();
-                            });
-                        }),
+                    style::choice_button(
+                        Button::new(format!("pane-encoding-auto-{side}"))
+                            .small()
+                            .ghost()
+                            .label(auto_detect.clone()),
+                        !manual,
+                    )
+                    .on_click(move |_, window, cx| {
+                        auto_entity.update(cx, |app, cx| {
+                            app.request_input_encoding(side, None, window, cx);
+                            cx.notify();
+                        });
+                    }),
                 );
                 for &label in TextEncoding::CHOICES {
                     let item_entity = entity.clone();
@@ -3851,20 +3874,25 @@ impl RdiffApp {
                         && TextEncoding::from_label(label)
                             .is_some_and(|ec| current_encoding == Some(ec));
                     menu = menu.child(
-                        Button::new(encoding_label_id(&format!("pane-encoding-{side}-"), label))
+                        style::choice_button(
+                            Button::new(encoding_label_id(
+                                &format!("pane-encoding-{side}-"),
+                                label,
+                            ))
                             .small()
                             .ghost()
-                            .label(label)
-                            .toggled(selected)
-                            .on_click(move |_, window, cx| {
-                                let Some(encoding) = TextEncoding::from_label(label) else {
-                                    return;
-                                };
-                                item_entity.update(cx, |app, cx| {
-                                    app.request_input_encoding(side, Some(encoding), window, cx);
-                                    cx.notify();
-                                });
-                            }),
+                            .label(label),
+                            selected,
+                        )
+                        .on_click(move |_, window, cx| {
+                            let Some(encoding) = TextEncoding::from_label(label) else {
+                                return;
+                            };
+                            item_entity.update(cx, |app, cx| {
+                                app.request_input_encoding(side, Some(encoding), window, cx);
+                                cx.notify();
+                            });
+                        }),
                     );
                 }
                 let apply_entity = entity.clone();
@@ -4568,17 +4596,17 @@ impl RdiffApp {
             });
         if self.session.inputs.len() >= 2 && !self.session.is_binary {
             bar = bar.child(
-                Button::new("merge-toggle-btn")
-                    .small()
-                    .ghost()
-                    .h(px(28.))
-                    .icon(style::icons::MERGE)
-                    .label(merge_tooltip.clone())
-                    .tooltip(merge_tooltip)
-                    .toggled(self.session.merge)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.toggle_merge_mode(window, cx)),
-                    ),
+                style::choice_button(
+                    Button::new("merge-toggle-btn")
+                        .small()
+                        .ghost()
+                        .h(px(28.))
+                        .icon(style::icons::MERGE)
+                        .label(merge_tooltip.clone())
+                        .tooltip(merge_tooltip),
+                    self.session.merge,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_merge_mode(window, cx))),
             );
         }
         bar =
@@ -4600,12 +4628,14 @@ impl RdiffApp {
                 .child(div().flex_1())
                 .child(style::divider_v(cx))
                 .child(
-                    style::icon_button(
-                        "whitespace-btn",
-                        style::icons::WHITESPACE,
-                        whitespace_tooltip,
+                    style::choice_button(
+                        style::icon_button(
+                            "whitespace-btn",
+                            style::icons::WHITESPACE,
+                            whitespace_tooltip,
+                        ),
+                        self.show_whitespace_chars,
                     )
-                    .toggled(self.show_whitespace_chars)
                     .on_click(cx.listener(|this, _, _window, cx| this.toggle_whitespace(cx))),
                 )
                 .child(
@@ -4683,17 +4713,17 @@ impl RdiffApp {
             };
             let tooltip = format!("{label} ({})", self.key_hint(key_id));
             choices = choices.child(
-                Button::new(format!("choose-{}-btn", side.label()))
-                    .small()
-                    .ghost()
-                    .h(px(26.))
-                    .label(label)
-                    .tooltip(tooltip)
-                    .toggled(chosen.contains(&side))
-                    .disabled(!selectable)
-                    .on_click(
-                        cx.listener(move |this, _, _window, cx| this.choose_current(side, cx)),
-                    ),
+                style::choice_button(
+                    Button::new(format!("choose-{}-btn", side.label()))
+                        .small()
+                        .ghost()
+                        .h(px(26.))
+                        .label(label)
+                        .tooltip(tooltip),
+                    chosen.contains(&side),
+                )
+                .disabled(!selectable)
+                .on_click(cx.listener(move |this, _, _window, cx| this.choose_current(side, cx))),
             );
         }
 
@@ -4706,13 +4736,15 @@ impl RdiffApp {
         let auto_advance_label = self.tr("自动前进");
         let regex_label = self.tr("应用正则");
         let regex_tooltip = regex_label.clone();
-        let auto_advance = style::label_button(
-            "auto-advance-btn",
-            style::icons::AUTO_ADVANCE,
-            auto_advance_label.clone(),
-            auto_advance_label,
+        let auto_advance = style::choice_button(
+            style::label_button(
+                "auto-advance-btn",
+                style::icons::AUTO_ADVANCE,
+                auto_advance_label.clone(),
+                auto_advance_label,
+            ),
+            self.auto_advance,
         )
-        .toggled(self.auto_advance)
         .on_click(cx.listener(|this, _, _window, cx| this.toggle_auto_advance(cx)));
         let tools = h_flex()
             .items_center()
@@ -6214,48 +6246,71 @@ impl RdiffApp {
                     .items_center()
                     .child(div().flex_1().text_xs().child(self.tr("输入窗格方向")))
                     .child(
-                        Button::new("opt-split-orientation-btn")
-                            .small()
-                            .ghost()
-                            .h(px(26.))
-                            .label(match self.settings.split_orientation {
-                                SplitOrientation::SideBySide => self.tr("并排"),
-                                SplitOrientation::Stacked => self.tr("上下"),
-                            })
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.toggle_split_orientation(cx)
-                            })),
+                        h_flex()
+                            .p_1()
+                            .rounded_lg()
+                            .gap_1()
+                            .bg(cx.theme().muted)
+                            .child(
+                                style::choice_button(
+                                    Button::new("opt-split-side-btn")
+                                        .small()
+                                        .h(px(24.))
+                                        .label(self.tr("并排")),
+                                    self.settings.split_orientation == SplitOrientation::SideBySide,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        this.set_split_orientation(SplitOrientation::SideBySide, cx)
+                                    },
+                                )),
+                            )
+                            .child(
+                                style::choice_button(
+                                    Button::new("opt-split-stack-btn")
+                                        .small()
+                                        .h(px(24.))
+                                        .label(self.tr("上下")),
+                                    self.settings.split_orientation == SplitOrientation::Stacked,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        this.set_split_orientation(SplitOrientation::Stacked, cx)
+                                    },
+                                )),
+                            ),
                     ),
             );
         if self.session.inputs.len() >= 2 {
-            let mut row = h_flex()
-                .gap_2()
-                .items_center()
-                .child(div().flex_1().text_xs().child(self.tr("显示输入窗格")));
+            let mut group = h_flex().p_1().rounded_lg().gap_1().bg(cx.theme().muted);
             for side in 0..self.session.inputs.len().min(3) {
                 let visible = !self.settings.pane_is_hidden(side);
-                row = row.child(
-                    Button::new(format!("opt-pane-{side}-btn"))
-                        .small()
-                        .ghost()
-                        .h(px(24.))
-                        .label(slot_letter(side))
-                        .toggled(visible)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.toggle_pane_visibility(side, cx)
-                        })),
+                group = group.child(
+                    style::choice_button(
+                        Button::new(format!("opt-pane-{side}-btn"))
+                            .small()
+                            .h(px(24.))
+                            .label(slot_letter(side)),
+                        visible,
+                    )
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.toggle_pane_visibility(side, cx)
+                    })),
                 );
             }
-            body = body.child(row);
+            body = body.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().text_xs().child(self.tr("显示输入窗格")))
+                    .child(group),
+            );
         }
         body = body
             .child(style::divider_h(cx))
             .child(div().text_xs().font_medium().child(self.tr("概览模式")))
             .child({
-                let mut row = h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().flex_1().text_xs().child(self.tr("概览条显示")));
+                let mut group = h_flex().p_1().rounded_lg().gap_1().bg(cx.theme().muted);
                 for (mode, id) in [
                     (OverviewMode::Normal, "opt-overview-normal"),
                     (OverviewMode::Ab, "opt-overview-ab"),
@@ -6268,20 +6323,24 @@ impl RdiffApp {
                         OverviewMode::Ac => "A↔C".to_owned(),
                         OverviewMode::Bc => "B↔C".to_owned(),
                     };
-                    row = row.child(
-                        Button::new(id)
-                            .small()
-                            .ghost()
-                            .h(px(24.))
-                            .label(mode_label)
-                            .toggled(self.overview_mode == mode)
-                            .on_click(cx.listener(move |this, _, _window, cx| {
+                    group = group.child(
+                        style::choice_button(
+                            Button::new(id).small().h(px(24.)).label(mode_label),
+                            self.overview_mode == mode,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, _window, cx| {
                                 this.overview_mode = mode;
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     );
                 }
-                row
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().text_xs().child(self.tr("概览条显示")))
+                    .child(group)
             });
 
         style::modal_shell(cx, 540.)
@@ -6335,7 +6394,7 @@ impl RdiffApp {
                 style::modal_header(cx, style::icons::ALERT, title).child(
                     style::icon_button("confirm-x-btn", style::icons::CLOSE, cancel_label.clone())
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.modal = None;
+                            this.cancel_pending_confirmation();
                             this.focus.focus(window, cx);
                             cx.notify();
                         })),
@@ -6356,7 +6415,7 @@ impl RdiffApp {
                             .small()
                             .label(cancel_label)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.modal = None;
+                                this.cancel_pending_confirmation();
                                 this.focus.focus(window, cx);
                                 cx.notify();
                             })),
@@ -6367,10 +6426,13 @@ impl RdiffApp {
                             .primary()
                             .label(continue_label)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                let Some(Modal::ConfirmModified(action)) = this.modal.take() else {
+                                let Some(Modal::ConfirmModified { action, return_to }) =
+                                    this.modal.take()
+                                else {
                                     return;
                                 };
                                 this.execute(action, window, cx);
+                                this.modal = return_to.map(|modal| *modal);
                                 cx.notify();
                             })),
                     ),
@@ -6475,14 +6537,15 @@ impl RdiffApp {
                 14.,
             )))
             .child(
-                Button::new("find-case-btn")
-                    .small()
-                    .ghost()
-                    .h(px(24.))
-                    .label("Aa")
-                    .tooltip(self.tr("区分大小写"))
-                    .toggled(self.find_case)
-                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_find_case(cx))),
+                style::choice_button(
+                    Button::new("find-case-btn")
+                        .small()
+                        .h(px(24.))
+                        .label("Aa")
+                        .tooltip(self.tr("区分大小写")),
+                    self.find_case,
+                )
+                .on_click(cx.listener(|this, _, _window, cx| this.toggle_find_case(cx))),
             )
             .child(style::pill(count, muted, style::tint(muted, 0.10)))
             .child(
@@ -6517,12 +6580,7 @@ impl RdiffApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active = self.settings_tab == tab;
-        Button::new(id)
-            .small()
-            .ghost()
-            .h(px(28.))
-            .label(label)
-            .toggled(active)
+        style::choice_button(Button::new(id).small().h(px(28.)).label(label), active)
             .on_click(cx.listener(move |this, _, _window, cx| {
                 this.settings_tab = tab;
                 this.capturing_shortcut = None;
@@ -6659,31 +6717,53 @@ impl RdiffApp {
                         .child(translate(language, "主题")),
                 )
                 .child(
-                    Button::new("settings-theme-system")
-                        .small()
-                        .label(translate(language, "跟随系统"))
-                        .toggled(self.settings.theme == ThemePref::System)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_theme_pref(ThemePref::System, window, cx)
-                        })),
-                )
-                .child(
-                    Button::new("settings-theme-light")
-                        .small()
-                        .label(translate(language, "亮"))
-                        .toggled(self.settings.theme == ThemePref::Light)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_theme_pref(ThemePref::Light, window, cx)
-                        })),
-                )
-                .child(
-                    Button::new("settings-theme-dark")
-                        .small()
-                        .label(translate(language, "暗"))
-                        .toggled(self.settings.theme == ThemePref::Dark)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_theme_pref(ThemePref::Dark, window, cx)
-                        })),
+                    h_flex()
+                        .p_1()
+                        .rounded_lg()
+                        .gap_1()
+                        .bg(cx.theme().muted)
+                        .child(
+                            style::choice_button(
+                                Button::new("settings-theme-system")
+                                    .small()
+                                    .h(px(24.))
+                                    .label(translate(language, "跟随系统")),
+                                self.settings.theme == ThemePref::System,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.set_theme_pref(ThemePref::System, window, cx)
+                                },
+                            )),
+                        )
+                        .child(
+                            style::choice_button(
+                                Button::new("settings-theme-light")
+                                    .small()
+                                    .h(px(24.))
+                                    .label(translate(language, "亮")),
+                                self.settings.theme == ThemePref::Light,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.set_theme_pref(ThemePref::Light, window, cx)
+                                },
+                            )),
+                        )
+                        .child(
+                            style::choice_button(
+                                Button::new("settings-theme-dark")
+                                    .small()
+                                    .h(px(24.))
+                                    .label(translate(language, "暗")),
+                                self.settings.theme == ThemePref::Dark,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.set_theme_pref(ThemePref::Dark, window, cx)
+                                },
+                            )),
+                        ),
                 ),
         );
         panel = panel.child(
@@ -6697,21 +6777,34 @@ impl RdiffApp {
                         .child(translate(language, "界面语言")),
                 )
                 .child(
-                    Button::new("settings-lang-zh")
-                        .small()
-                        .label(translate(language, "中文"))
-                        .toggled(self.settings.language == "zh-CN")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_language("zh-CN", window, cx)
-                        })),
-                )
-                .child(
-                    Button::new("settings-lang-en")
-                        .small()
-                        .label("English")
-                        .toggled(self.settings.language == "en")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.set_language("en", window, cx)),
+                    h_flex()
+                        .p_1()
+                        .rounded_lg()
+                        .gap_1()
+                        .bg(cx.theme().muted)
+                        .child(
+                            style::choice_button(
+                                Button::new("settings-lang-zh")
+                                    .small()
+                                    .h(px(24.))
+                                    .label(translate(language, "中文")),
+                                self.settings.language == "zh-CN",
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| this.set_language("zh-CN", window, cx),
+                            )),
+                        )
+                        .child(
+                            style::choice_button(
+                                Button::new("settings-lang-en")
+                                    .small()
+                                    .h(px(24.))
+                                    .label("English"),
+                                self.settings.language == "en",
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| this.set_language("en", window, cx),
+                            )),
                         ),
                 )
                 .child(
@@ -6846,41 +6939,70 @@ impl RdiffApp {
                         .child(translate(language, "输入窗格方向")),
                 )
                 .child(
-                    Button::new("settings-split-orientation-btn")
-                        .small()
-                        .ghost()
-                        .h(px(26.))
-                        .label(match self.settings.split_orientation {
-                            SplitOrientation::SideBySide => translate(language, "并排"),
-                            SplitOrientation::Stacked => translate(language, "上下"),
-                        })
-                        .on_click(
-                            cx.listener(|this, _, _window, cx| this.toggle_split_orientation(cx)),
+                    h_flex()
+                        .p_1()
+                        .rounded_lg()
+                        .gap_1()
+                        .bg(cx.theme().muted)
+                        .child(
+                            style::choice_button(
+                                Button::new("settings-split-side-btn")
+                                    .small()
+                                    .h(px(24.))
+                                    .label(translate(language, "并排")),
+                                self.settings.split_orientation == SplitOrientation::SideBySide,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, _window, cx| {
+                                    this.set_split_orientation(SplitOrientation::SideBySide, cx)
+                                },
+                            )),
+                        )
+                        .child(
+                            style::choice_button(
+                                Button::new("settings-split-stack-btn")
+                                    .small()
+                                    .h(px(24.))
+                                    .label(translate(language, "上下")),
+                                self.settings.split_orientation == SplitOrientation::Stacked,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, _window, cx| {
+                                    this.set_split_orientation(SplitOrientation::Stacked, cx)
+                                },
+                            )),
                         ),
                 ),
         );
         if self.session.inputs.len() >= 2 {
-            let mut row = h_flex().gap_2().items_center().child(
-                div()
-                    .w(px(220.))
-                    .text_xs()
-                    .child(translate(language, "显示输入窗格")),
-            );
+            let mut group = h_flex().p_1().rounded_lg().gap_1().bg(cx.theme().muted);
             for side in 0..self.session.inputs.len().min(3) {
                 let visible = !self.settings.pane_is_hidden(side);
-                row = row.child(
-                    Button::new(format!("settings-pane-{side}-btn"))
-                        .small()
-                        .ghost()
-                        .h(px(24.))
-                        .label(slot_letter(side))
-                        .toggled(visible)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.toggle_pane_visibility(side, cx)
-                        })),
+                group = group.child(
+                    style::choice_button(
+                        Button::new(format!("settings-pane-{side}-btn"))
+                            .small()
+                            .h(px(24.))
+                            .label(slot_letter(side)),
+                        visible,
+                    )
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.toggle_pane_visibility(side, cx)
+                    })),
                 );
             }
-            panel = panel.child(row);
+            panel = panel.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .text_xs()
+                            .child(translate(language, "显示输入窗格")),
+                    )
+                    .child(group),
+            );
         }
         panel = panel.child(
             h_flex()
@@ -7149,16 +7271,20 @@ impl RdiffApp {
                                 .child(translate(language, def.label)),
                         )
                         .child(
-                            Button::new(format!("shortcut-key-{}", def.id))
-                                .small()
-                                .outline()
-                                .h(px(24.))
-                                .label(key_label)
-                                .toggled(capturing)
-                                .on_click(cx.listener(move |this, _, _window, cx| {
+                            style::choice_button(
+                                Button::new(format!("shortcut-key-{}", def.id))
+                                    .small()
+                                    .outline()
+                                    .h(px(24.))
+                                    .label(key_label),
+                                capturing,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _window, cx| {
                                     this.capturing_shortcut = Some(action_id.clone());
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         )
                         .child(
                             Button::new(format!("shortcut-reset-{}", def.id))
@@ -7378,7 +7504,7 @@ impl RdiffApp {
             Modal::Options => self.render_options_modal(cx),
             Modal::GlobalMenu => self.render_global_menu(cx),
             Modal::CloseConfirm => self.render_close_confirm(cx),
-            Modal::ConfirmModified(_) => self.render_confirm_modified(cx),
+            Modal::ConfirmModified { .. } => self.render_confirm_modified(cx),
             Modal::ConfirmLineEnding { path, .. } => self.render_line_ending_confirm(path, cx),
             Modal::Stats => self.render_stats_modal(cx),
             Modal::Settings => self.render_settings_modal(cx),
@@ -7890,14 +8016,23 @@ mod tests {
                 assert!(app.settings.ignore_case);
                 assert!(app.session.options.ignore_case);
                 assert!(app.session.rows[0].eq_ab);
-                assert!(app.modal.is_none());
+                assert!(
+                    matches!(app.modal, Some(Modal::Options)),
+                    "diff option toggle keeps Options open"
+                );
+            });
+            window.click("opt-ignore-numbers-btn", cx);
+            window.click("opt-ignore-comments-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.settings.ignore_numbers);
+                assert!(app.settings.ignore_comments);
+                assert!(matches!(app.modal, Some(Modal::Options)));
             });
             // Display toggle keeps the modal open and only changes display settings.
-            window.click("options-btn", cx);
             window.click("opt-highlight-ws-btn", cx);
             app.read_with(cx, |app, _| {
                 assert!(app.highlight_whitespace_delta);
-                assert!(app.modal.is_some());
+                assert!(matches!(app.modal, Some(Modal::Options)));
             });
             assert!(window.try_find("opt-highlight-ws-btn").is_some());
         })
@@ -7910,6 +8045,54 @@ mod tests {
             serde_json::Value::Bool(false)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn options_modal_restores_after_diff_option_confirmation(cx: &mut TestAppContext) {
+        let mut session = file_session(&[
+            ("base.txt", "base\n"),
+            ("local.txt", "local\n"),
+            ("remote.txt", "remote\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("choose-C-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.session.doc.as_ref().unwrap().has_manual_changes());
+            });
+            window.click("options-btn", cx);
+            window.click("opt-ignore-case-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.settings.ignore_case);
+                assert!(matches!(
+                    &app.modal,
+                    Some(Modal::ConfirmModified {
+                        return_to: Some(modal),
+                        ..
+                    }) if matches!(**modal, Modal::Options)
+                ));
+            });
+            window.click("confirm-cancel-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(matches!(app.modal, Some(Modal::Options)));
+                assert!(!app.settings.ignore_case);
+            });
+            window.click("opt-ignore-case-btn", cx);
+            window.click("confirm-continue-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(matches!(app.modal, Some(Modal::Options)));
+                assert!(app.settings.ignore_case);
+                assert!(app.session.options.ignore_case);
+            });
+            window.click("options-close-btn", cx);
+            app.read_with(cx, |app, _| assert!(app.modal.is_none()));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -8687,7 +8870,7 @@ mod tests {
             window.click("options-btn", cx);
             window.click("opt-pane-1-btn", cx);
             window.click("opt-line-numbers-btn", cx);
-            window.click("opt-split-orientation-btn", cx);
+            window.click("opt-split-stack-btn", cx);
             window.click("options-close-btn", cx);
             window.render_frame(cx);
             window.render_frame(cx);
@@ -9137,6 +9320,9 @@ mod tests {
             // Options: overview modes, backup and auto-copy toggles.
             window.click("options-btn", cx);
             window.click("opt-overview-ab", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("opt-overview-ab").checked(), Some(true));
+            assert_eq!(window.find("opt-overview-normal").checked(), Some(false));
             window.click("opt-autocopy-btn", cx);
             window.click("opt-backup-btn", cx);
             window.click("opt-backup-btn", cx);
@@ -9148,6 +9334,9 @@ mod tests {
             });
             window.click("options-btn", cx);
             window.click("opt-overview-normal", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("opt-overview-normal").checked(), Some(true));
+            assert_eq!(window.find("opt-overview-ab").checked(), Some(false));
             window.click("options-close-btn", cx);
             app.read_with(cx, |app, _| {
                 assert_eq!(app.overview_mode, OverviewMode::Normal);
@@ -9275,6 +9464,9 @@ mod tests {
                 assert_ne!(new_key, old_font_key);
             });
             window.click("settings-theme-dark", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("settings-theme-dark").checked(), Some(true));
+            assert_eq!(window.find("settings-theme-system").checked(), Some(false));
             app.read_with(cx, |app, _| assert_eq!(app.settings.theme, ThemePref::Dark));
             let dark_palette = paint::palette(cx, &colors);
             assert_eq!(
@@ -9283,6 +9475,8 @@ mod tests {
             );
             window.click("settings-lang-en", cx);
             window.render_frame(cx);
+            assert_eq!(window.find("settings-lang-en").checked(), Some(true));
+            assert_eq!(window.find("settings-lang-zh").checked(), Some(false));
             assert_eq!(window.find("open-btn").label(), Some("Open…"));
             assert_eq!(window.find("settings-close-btn").label(), Some("Close"));
             assert_eq!(window.find("settings-tab-editor").label(), Some("Editor"));
@@ -9296,6 +9490,8 @@ mod tests {
             });
             window.click("settings-lang-zh", cx);
             window.render_frame(cx);
+            assert_eq!(window.find("settings-lang-zh").checked(), Some(true));
+            assert_eq!(window.find("settings-lang-en").checked(), Some(false));
             assert_eq!(window.find("open-btn").label(), Some("打开…"));
             window.click("settings-reset-btn", cx);
             window.render_frame(cx);

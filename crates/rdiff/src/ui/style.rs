@@ -2,7 +2,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     switch::Switch,
@@ -88,6 +88,16 @@ pub fn icon_button(
         .icon(Icon::new(name))
         .accessibility_label(tooltip.clone())
         .tooltip(tooltip)
+}
+
+/// Single-select/toggle button: selected styling is visually explicit
+/// (primary fill) while preserving the pressed state for assistive tech.
+pub fn choice_button(button: Button, selected: bool) -> Button {
+    if selected {
+        button.primary().selected(true).toggled(true)
+    } else {
+        button.ghost().selected(false).toggled(false)
+    }
 }
 
 /// Ghost button with icon + label and a 28px height target.

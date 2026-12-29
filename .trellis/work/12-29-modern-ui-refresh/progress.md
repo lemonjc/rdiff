@@ -68,3 +68,20 @@
 - 修复：把主题/设置包进 `.id("titlebar-actions").occlude()` 容器（`BlockMouse` 使父级 Drag hitbox 从 `mouse_hit_test.ids` 截断），其余标题栏区域保持拖动/双击行为。
 - 真实窗口验证（`--config` 临时配置，不污染用户设置）：点击主题图标由暗色切到亮色（太阳图标 + 亮底色），点击设置图标成功打开设置弹层；修复前同坐标点击仅显示 hover 无动作。
 - 回归：`cargo fmt --check`、clippy、`cargo test --workspace`（108+8+60）通过。
+
+## 后续修复：多选控件选中态与差异选项弹层关闭
+
+- 用户反馈：主题/语言/概览模式等多选控件看不出当前选中项；选项界面内切换忽略大小写/忽略数字/忽略 C/C++ 注释会关闭选项界面。
+- 根因：
+  - `gpui-component` 的 `Button::toggled()` 只设置无障碍 pressed 元数据，不改变视觉；选中样式需要 `Selectable::selected`（或 primary 变体）。
+  - `toggle_diff_option` 显式写了 `self.modal = None`，在重新计算前关闭了 Options 弹层。
+- 修复：
+  - 新增 `ui::style::choice_button(button, selected)`：选中项用 primary 填充 + `.selected(true)`/`.toggled(true)`，未选中项为 ghost，所有多选/开关按钮统一使用。
+  - 主题、界面语言、设置标签页、输入窗格可见性、概览模式、输入/输出编码与行尾选择、合并视图、显示空白、采用 A/B/C、自动前进、区分大小写、快捷键捕获均改为清晰选中态；主题/语言/窗格/概览/输入窗格方向使用带 muted 底的 segmented 分组。
+  - `输入窗格方向` 从单键循环改为「并排 / 上下」segmented 选择（`set_split_orientation`）。
+  - 移除 `toggle_diff_option` 中关闭弹层的语句；`Modal::ConfirmModified` 记录 `return_to`（Options/Settings），取消、右上 X 或确认继续后都会恢复原选项/设置弹层。
+- 测试与验证：
+  - 更新选项弹层测试：切换忽略大小写/数字/注释后 `modal` 保持 `Some(Modal::Options)`；新增 `options_modal_restores_after_diff_option_confirmation` 验证手动修改存在时取消/继续均返回 Options。
+  - 断言概览模式、主题、语言按钮 `checked()` 状态随点击切换；更新 split 测试为 `opt-split-stack-btn`。
+  - 真实窗口检查（PrintWindow 避开前台截图工具遮挡）：设置外观页中「外观 / 暗 / 中文」选中 pill 明显；选项弹层中「并排 / A B 显示 / 标准」选中 pill 明显；同步重拍 `docs/screenshots/*`，`merge-resolved.png` 显示选中的合并视图与「采用 B」。
+  - `cargo fmt --check`、clippy `-D warnings`、`cargo test --workspace`（109+8+60）全部通过。
