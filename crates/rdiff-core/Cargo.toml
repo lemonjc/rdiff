@@ -1,0 +1,12 @@
+[package]
+name = "rdiff-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust diff, three-way alignment and merge engine for rdiff"
+
+[dependencies]
+similar = "2.7"
+encoding_rs = "0.8"
+chardetng = "0.1"
+regex = "1"
