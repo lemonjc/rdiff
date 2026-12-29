@@ -5921,6 +5921,7 @@ dependencies = [
  "gpui-kit",
  "rdiff-core",
  "rfd",
+ "rust-i18n",
  "serde",
  "serde_json",
 ]

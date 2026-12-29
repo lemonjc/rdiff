@@ -13,10 +13,13 @@ crates/
   rdiff/             二进制：CLI + 无头 --auto + GPUI 界面
     src/cli.rs       KDiff3 / git 兼容参数解析
     src/engine.rs    文件加载、对齐/合并准备、--auto 无头写输出、.orig 备份
+    src/config.rs    --cs Key=Value 映射、--confighelp 与配置键表
     src/search.rs    多窗格字符范围查找与高亮映射
-    src/export.rs    自包含 HTML 对照视图与浏览器打开
+    src/export.rs    自包含 HTML 对照视图（按 locale 输出）与浏览器打开
     src/stats.rs     文本/二进制会话统计（行数、字节、相等性、冲突）
-    src/settings.rs  %APPDATA%/rdiff/settings.json
+    src/shortcuts.rs 可重绑全局快捷键定义与纯函数绑定规格
+    src/settings.rs  %APPDATA%/rdiff/settings.json（外观/编辑器/语言/快捷键/颜色）
+    locales/         rust-i18n 文案（zh-CN.yml 中文回退、en.yml 英文词典）
     src/editor.rs     OutputEditor：输出区扁平编辑、选区、撤销/重做快照（纯逻辑）
     src/row_metrics.rs RowMetrics / InputWrapStore / OutputWrapStore：变高行几何与折行缓存
     src/view_model.rs 渲染用投影（InputModel / OutputModel，可单测）
@@ -55,6 +58,9 @@ docs/architecture.md
 13. 查找、统计与导出：`search::find_all` 遍历 A/B/C 当前行与 `OutputModel` 行（跳过冲突占位），返回按对齐行/侧排序的字符范围命中；`collect_highlights` 生成输入行与输出行的范围表供 `paint_char_highlights` 绘制。`stats::compute_stats` 汇总各输入行数/字节/编码/行尾、两两文本或原始字节相等性、二进制全等状态与合并冲突计数。`export::render_html` 渲染自包含 HTML 对照表（输入列 + 可选合并输出列、转义、细粒度/行级/冲突/空白样式），`write_html_report` 写临时文件并由 `open_in_browser` 调用系统默认浏览器。
 14. 自动复制与设置：`auto_copy_selection` 开启时，输入行选区变化把各存在侧文本带 `A:`/`B:`/`C:` 标签写入剪贴板，输出编辑器选区变化复制纯文本；`last_auto_copy_*` 记录上次选区避免重复写入。`create_backup_files` 与 `auto_copy_selection` 持久化于 `Settings`，并在选项弹层「保存与剪贴板」与概览模式一同提供切换。
 
+15. 设置、国际化与快捷键：`settings::Settings` 新增字体族/字号、Tab 宽度/空格/自动缩进、语言、`shortcuts`、`custom_colors`、`ignorable_cmdline_options`；`normalize` 裁剪范围并规范化语言，`reset_defaults` 保留最近列表与配置文件路径。UI 使用 `rust-i18n`：`src/ui/app.rs`/`src/export.rs` 通过 `translate(locale, key)` 动态查词（中文源文案作为回退键，`en.yml` 覆盖全部界面字面量；`locales/zh-CN.yml` 声明回退语言），语言切换通过显式 `locale` 参数立即重绘并更新 Input 占位符与本地化冲突占位。`shortcuts::SHORTCUTS` 定义全局动作 id/默认键/标签，`shortcut_specs` 为纯函数；启动时在 `Rdiff` 上下文用 `KeyBinding::load` + `cx.bind_keys` 生成绑定（不调用 `clear_key_bindings`），`OutputEditor` 固定绑定另含 `OutputTab` 覆盖 Root 的 Tab 焦点导航；快捷键在设置面板捕获后保存，重启生效。
+16. 字体与颜色渲染：`InputPaint`/`OutputPaint` 携带 `font_family`/`font_size`，`shape_line`、折行 wrapper、字符宽度、前缀宽度与输出点击列换算全部使用配置字号；wrap 缓存键加入 `font_key`（family+size）触发重算。`paint::palette(cx, &custom_colors)` 在主题 Palette 上应用 `side_a/b/c`、`diff_bg`（覆盖 a/b/c 行背景）、`conflict_bg`、`current_bg`、`ws_delta_bg` 的 `#RRGGBB[AA]` 覆盖，亮/暗主题共用。输出编辑器在 Enter 时复制当前行前导空白（自动缩进开启），Tab 键通过 `OutputTab` action 按 `tab_size` 插入到下一 Tab 停靠点的空格或字面制表符。
+
 ## 交互模型
 
 - 点击输入行 → 选中行并同步当前合并组与输出窗格位置（焦点回到根容器，避免误编辑输出）；点击/拖动输出行 → 聚焦输出编辑器、设置选区/光标，同时同步当前组与输入窗格。
@@ -72,7 +78,9 @@ docs/architecture.md
 - 输入编码下拉（窗格头）：自动检测 / `TextEncoding::CHOICES` 列表 / 手动标签输入；手动覆盖设置 `InputSlot.encoding_manual=true` 并按原始字节重新解码，`F5` 重载保留覆盖；变更走统一 `PendingAction` 确认（手动合并修改存在时）并刷新缓存行。
 - 输出编码/行尾下拉（输出栏）：选择写入 `Session.output_encoding_choice` / `output_line_ending_choice` 后调用 `refresh_output_settings`，立即影响状态栏与保存字节；合并结果存在时标记未保存。
 - 行尾冲突：输出栏显示「输入行尾不一致：A=LF B=CRLF；当前按 LF 保存」警告；保存时若行尾仍为自动且存在冲突，弹出 `ConfirmLineEnding`（按 X 保存 / 取消，可携带关闭窗口意图），确认后写出；显式选择行尾则跳过询问。
-- 设置持久化：主题、显示空白字符、高亮空白差异、忽略大小写/数字/注释、自动前进与延迟、空白冲突默认来源、正则与合并开始自动运行开关、最近文件、`create_backup_files`、`auto_copy_selection`。
+- 设置面板（`Ctrl+,` / 命令栏「设置…」）：分页「外观/编辑/差异与合并/快捷键/最近与重置」；外观页编辑主题、语言、字体族/字号、7 个自定义颜色（文本 hex 输入 + 色块 + 默认按钮，输入有效即写 `custom_colors` 并触发重绘），编辑页切换换行/行号/空白字符/空白差异/方向/窗格显隐/Tab 宽度/空格/自动缩进/自动复制/备份，差异与合并页切换忽略选项（会走确认重算）、自动前进与 ±50ms 延迟、空白默认来源、正则与启动正则开关；快捷键页点击键按钮进入捕获（应用级 `intercept_keystrokes` 在动作分发前截获，Esc 取消并恢复默认），修改重启生效；最近与重置页清除最近列表、恢复默认设置（保留最近与路径）和重置窗口/分栏；设置面板保持自定义 modal 风格（未引入 gpui-component dialog/setting/color_picker，改用现有 Button/Input 与 hex 色块，记录为路线调整）。
+- 语言切换：`set_language` 更新 `Settings.language` 并立即重绘，更新 regex/encoding/find/设置文本 Input 的占位符、把内存输入名从旧语言「剪贴板文本」重命名并重建本地化 `OutputModel`；`--cs Language=...`/设置文件/默认 zh-CN 同一命名空间。
+- 设置持久化：主题、显示空白字符、高亮空白差异、忽略大小写/数字/注释、自动前进与延迟、空白冲突默认来源、正则与合并开始自动运行开关、最近文件、`create_backup_files`、`auto_copy_selection`、字体族/字号、Tab 宽度/空格/自动缩进、语言、`shortcuts`、`custom_colors`、`ignorable_cmdline_options`。
 
 ## CLI 契约
 
@@ -82,10 +90,11 @@ docs/architecture.md
   - `rdiff --auto --L1 ... --L2 ... --L3 ... -o "$MERGED" "$BASE" "$LOCAL" "$REMOTE"`
   - `rdiff --auto --L1 "$MERGED (Local)" --L2 "$MERGED (Remote)" -o "$MERGED" "$LOCAL" "$REMOTE"`（两文件合并）
 - `--auto` 无 `-o` 时 stderr 提示并忽略；`--qall` 关闭合并开始时的自动解决/正则自动合并。
+- `--config <file>` 先于严格参数解析读取 JSON 设置（`Settings::load_from_path`，错误退出 2，并设置 `path_override`）；`--cs Key=Value`（可重复）经 `config::apply_assignment` 映射到设置并覆盖文件值，未知键/非法值退出 2；`--confighelp` 在应用 `--config` 与 `--cs` 后打印键/当前值/说明并退出 0；解析时用 `Settings::ignorable_options()`（默认 `-u;-query;-html;-abort`，分号分隔）忽略命中的未知选项。
 
 ## 测试
 
 - `crates/rdiff-core` 单元测试：编码/行尾/二进制、成对 diff、对齐不变量（含随机输入）、fine diff、14 种合并分类、选择/全局/正则/编辑/手动锚点/序列化。
-- `crates/rdiff` 单元测试：CLI 解析形态、engine 准备与二进制/CRLF 输出与 `.orig` 备份、view model 投影与概览模式、`editor::OutputEditor`、`row_metrics::RowMetrics/WrapStore`（行高/命中/可见行/滚动/合并可见侧/缓存失效）、`search` 命中遍历/高亮映射、`export` HTML 转义与表格列/输出标记、`stats` 文本与二进制统计、settings 布局归一化与窗口尺寸、无头 GPUI 交互测试（打开/选项/编码/行尾/输出编辑器/换行重排与点击命中/概览点击变高几何/分隔条与滚动条拖动/窗格显隐与方向/导航与布局持久化/查找条/拆分与合并差异组/自动复制/备份保存/统计弹层）。
-- `crates/rdiff/tests/cli.rs`：子进程验证 `--auto` 无头写出、二进制复制、错误退出码（2/1）。
+- `crates/rdiff` 单元测试：CLI 解析形态（含 `--cs`/`--config`/`--confighelp`/ignorable）、`config` 键映射与校验、engine 准备与二进制/CRLF 输出与 `.orig` 备份、view model 投影与概览模式、`editor::OutputEditor`、`row_metrics::RowMetrics/WrapStore`（行高/命中/可见行/滚动/合并可见侧/缓存失效/字体键）、`search` 命中遍历/高亮映射、`export` HTML 转义/表格列/输出标记与英文 locale、`stats` 文本与二进制统计、`shortcuts` 纯函数规格与非法键回退、settings 全字段读写/迁移/规范化/`load_from_path`/`reset_defaults`、`paint` 颜色解析与 Palette 覆盖、`locale_dictionary_covers_ui_literals_and_english_has_no_chinese` 词典覆盖测试、无头 GPUI 交互测试（打开/选项/编码/行尾/输出编辑器/Tab/自动缩进/换行重排与点击命中/概览点击变高几何/分隔条与滚动条拖动/窗格显隐与方向/导航与布局持久化/查找条/拆分与合并差异组/自动复制/备份保存/统计弹层/设置面板字体颜色语言即时切换与重置/快捷键捕获与启动重绑/最近管理/重置布局）。
+- `crates/rdiff/tests/cli.rs`：子进程验证 `--auto` 无头写出、二进制复制、错误退出码（2/1）、`--config`/`--cs` 优先级与 `--auto` 结果、`--confighelp` 输出、ignorable 默认/自定义行为。
 - UI 手动验收：真实窗口截图与交互（diff、merge、冲突解决、手动对齐、正则合并、双击/快捷键、保存）。

@@ -1,0 +1,315 @@
+//! KDiff3-style `--cs key=value` configuration overrides and `--confighelp`.
+
+use crate::settings::{Settings, ThemePref};
+
+/// Every supported configuration key with a short description, in the order
+/// printed by `--confighelp`.
+pub const CONFIG_KEYS: &[(&str, &str)] = &[
+    ("Theme", "界面主题：System / Light / Dark"),
+    ("ShowWhitespace", "显示空白字符（空格/Tab）"),
+    ("HighlightWhitespaceDelta", "高亮仅空白差异的行"),
+    ("ShowLineNumbers", "显示行号槽"),
+    ("WordWrap", "自动换行"),
+    ("IgnoreCase", "行匹配忽略大小写"),
+    ("IgnoreNumbers", "行匹配忽略数字"),
+    ("IgnoreComments", "行匹配忽略 C/C++ 注释"),
+    ("AutoAdvance", "解决冲突后自动前进到下一个未解决冲突"),
+    ("AutoAdvanceDelay", "自动前进延迟（毫秒，0–2000）"),
+    (
+        "WhiteSpace2FileMergeDefault",
+        "两文件合并空白冲突默认来源：0 关 / 1 A / 2 B / 3 C",
+    ),
+    (
+        "WhiteSpace3FileMergeDefault",
+        "三路合并空白冲突默认来源：0 关 / 1 A / 2 B / 3 C",
+    ),
+    ("AutoMergeRegExp", "整行匹配的正则自动合并表达式"),
+    (
+        "RunRegExpAutoMergeOnMergeStart",
+        "合并开始时自动运行正则自动合并",
+    ),
+    ("CreateBakFiles", "覆盖保存前生成 <输出>.orig 备份"),
+    ("AutoCopySelection", "自动复制输入/输出选区到剪贴板"),
+    ("Language", "界面语言：zh-CN / en"),
+    ("TabSize", "Tab 宽度（1–16）"),
+    ("ReplaceTabs", "按 Tab 插入空格而非制表符"),
+    ("AutoIndentation", "回车时保持当前行缩进"),
+    ("FontFamily", "等宽字体族（留空沿用主题字体）"),
+    ("FontSize", "字号（8–18 px）"),
+    ("IgnorableCmdlineOptions", "忽略的未知 CLI 参数（分号分隔）"),
+];
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_theme(value: &str) -> Option<ThemePref> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "system" | "0" => Some(ThemePref::System),
+        "light" | "1" => Some(ThemePref::Light),
+        "dark" | "2" => Some(ThemePref::Dark),
+        _ => None,
+    }
+}
+
+fn parse_whitespace_default(value: &str) -> Option<u8> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "none" | "false" | "disable" => Some(0),
+        "1" | "a" => Some(1),
+        "2" | "b" => Some(2),
+        "3" | "c" => Some(3),
+        _ => None,
+    }
+}
+
+fn parse_language(value: &str) -> Option<String> {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower == "en" || lower.starts_with("en-") || lower.starts_with("en_") || lower == "english" {
+        Some("en".to_owned())
+    } else if lower == "zh"
+        || lower == "zh-cn"
+        || lower == "zh_cn"
+        || lower == "chinese"
+        || value.trim() == "中文"
+        || value.trim() == "简体中文"
+    {
+        Some("zh-CN".to_owned())
+    } else {
+        None
+    }
+}
+
+fn invalid(key: &str, value: &str, rule: &str) -> String {
+    format!("配置键 {key} 的值无效: {value:?}（{rule}）")
+}
+
+fn set_key(settings: &mut Settings, key: &str, value: &str) -> Result<(), String> {
+    let boolean = |settings: &mut Settings,
+                   key: &str,
+                   apply: fn(&mut Settings, bool)|
+     -> Result<(), String> {
+        let parsed = parse_bool(value).ok_or_else(|| invalid(key, value, "期望 true/false"))?;
+        apply(settings, parsed);
+        Ok(())
+    };
+    match key {
+        "Theme" => {
+            settings.theme =
+                parse_theme(value).ok_or_else(|| invalid(key, value, "期望 System/Light/Dark"))?;
+        }
+        "ShowWhitespace" => boolean(settings, key, |s, v| s.show_whitespace_chars = v)?,
+        "HighlightWhitespaceDelta" => {
+            boolean(settings, key, |s, v| s.highlight_whitespace_delta = v)?
+        }
+        "ShowLineNumbers" => boolean(settings, key, |s, v| s.show_line_numbers = v)?,
+        "WordWrap" => boolean(settings, key, |s, v| s.word_wrap = v)?,
+        "IgnoreCase" => boolean(settings, key, |s, v| s.ignore_case = v)?,
+        "IgnoreNumbers" => boolean(settings, key, |s, v| s.ignore_numbers = v)?,
+        "IgnoreComments" => boolean(settings, key, |s, v| s.ignore_comments = v)?,
+        "AutoAdvance" => boolean(settings, key, |s, v| s.auto_advance = v)?,
+        "AutoAdvanceDelay" => {
+            let parsed: u64 = value
+                .trim()
+                .parse()
+                .map_err(|_| invalid(key, value, "期望 0–2000 的整数"))?;
+            if parsed > 2000 {
+                return Err(invalid(key, value, "期望 0–2000 的整数"));
+            }
+            settings.auto_advance_delay_ms = parsed;
+        }
+        "WhiteSpace2FileMergeDefault" | "WhiteSpace3FileMergeDefault" => {
+            let parsed = parse_whitespace_default(value)
+                .ok_or_else(|| invalid(key, value, "期望 0/off、1/A、2/B 或 3/C"))?;
+            if key == "WhiteSpace2FileMergeDefault" {
+                settings.white_space_2file_default = parsed;
+            } else {
+                settings.white_space_3file_default = parsed;
+            }
+        }
+        "AutoMergeRegExp" => {
+            if !value.is_empty() {
+                rdiff_core::validate_regex(value)
+                    .map_err(|err| invalid(key, value, &format!("正则无效: {err}")))?;
+            }
+            settings.regex_auto_merge = value.to_owned();
+        }
+        "RunRegExpAutoMergeOnMergeStart" => {
+            boolean(settings, key, |s, v| s.regex_on_merge_start = v)?
+        }
+        "CreateBakFiles" => boolean(settings, key, |s, v| s.create_backup_files = v)?,
+        "AutoCopySelection" => boolean(settings, key, |s, v| s.auto_copy_selection = v)?,
+        "Language" => {
+            settings.language =
+                parse_language(value).ok_or_else(|| invalid(key, value, "期望 zh-CN 或 en"))?;
+        }
+        "TabSize" => {
+            let parsed: u8 = value
+                .trim()
+                .parse()
+                .map_err(|_| invalid(key, value, "期望 1–16 的整数"))?;
+            if !(1..=16).contains(&parsed) {
+                return Err(invalid(key, value, "期望 1–16 的整数"));
+            }
+            settings.tab_size = parsed;
+        }
+        "ReplaceTabs" => boolean(settings, key, |s, v| s.replace_tabs = v)?,
+        "AutoIndentation" => boolean(settings, key, |s, v| s.auto_indentation = v)?,
+        "FontFamily" => settings.font_family = value.trim().to_owned(),
+        "FontSize" => {
+            let parsed: f32 = value
+                .trim()
+                .parse()
+                .map_err(|_| invalid(key, value, "期望 8–18 的数字"))?;
+            if !parsed.is_finite() || !(8.0..=18.0).contains(&parsed) {
+                return Err(invalid(key, value, "期望 8–18 的数字"));
+            }
+            settings.font_size = parsed;
+        }
+        "IgnorableCmdlineOptions" => settings.ignorable_cmdline_options = value.to_owned(),
+        _ => return Err(format!("未知配置键: {key}")),
+    }
+    Ok(())
+}
+
+/// Apply one `Key=Value` assignment from `--cs` (or a test/config helper).
+pub fn apply_assignment(settings: &mut Settings, assignment: &str) -> Result<(), String> {
+    let Some((key, value)) = assignment.split_once('=') else {
+        return Err(format!("--cs 需要 Key=Value 形式（实际: {assignment:?}）"));
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(format!("--cs 缺少键名: {assignment:?}"));
+    }
+    set_key(settings, key, value)
+}
+
+/// Current value of one configuration key, formatted for `--confighelp`.
+pub fn current_value(settings: &Settings, key: &str) -> Option<String> {
+    let value = match key {
+        "Theme" => match settings.theme {
+            ThemePref::System => "System",
+            ThemePref::Light => "Light",
+            ThemePref::Dark => "Dark",
+        }
+        .to_owned(),
+        "ShowWhitespace" => settings.show_whitespace_chars.to_string(),
+        "HighlightWhitespaceDelta" => settings.highlight_whitespace_delta.to_string(),
+        "ShowLineNumbers" => settings.show_line_numbers.to_string(),
+        "WordWrap" => settings.word_wrap.to_string(),
+        "IgnoreCase" => settings.ignore_case.to_string(),
+        "IgnoreNumbers" => settings.ignore_numbers.to_string(),
+        "IgnoreComments" => settings.ignore_comments.to_string(),
+        "AutoAdvance" => settings.auto_advance.to_string(),
+        "AutoAdvanceDelay" => settings.auto_advance_delay_ms.to_string(),
+        "WhiteSpace2FileMergeDefault" => settings.white_space_2file_default.to_string(),
+        "WhiteSpace3FileMergeDefault" => settings.white_space_3file_default.to_string(),
+        "AutoMergeRegExp" => settings.regex_auto_merge.clone(),
+        "RunRegExpAutoMergeOnMergeStart" => settings.regex_on_merge_start.to_string(),
+        "CreateBakFiles" => settings.create_backup_files.to_string(),
+        "AutoCopySelection" => settings.auto_copy_selection.to_string(),
+        "Language" => settings.language.clone(),
+        "TabSize" => settings.tab_size.to_string(),
+        "ReplaceTabs" => settings.replace_tabs.to_string(),
+        "AutoIndentation" => settings.auto_indentation.to_string(),
+        "FontFamily" => settings.font_family.clone(),
+        "FontSize" => settings.font_size().to_string(),
+        "IgnorableCmdlineOptions" => settings.ignorable_cmdline_options.clone(),
+        _ => return None,
+    };
+    Some(value)
+}
+
+/// Format the `--confighelp` listing with current values and descriptions.
+pub fn config_help(settings: &Settings) -> String {
+    let mut out = String::from("rdiff 配置键（--cs Key=Value 或设置文件 JSON 字段）:\n");
+    for (key, description) in CONFIG_KEYS {
+        let value = current_value(settings, key).unwrap_or_default();
+        out.push_str(&format!("  {key} = {value}\n      {description}\n"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assignments_map_to_settings_and_validate_values() {
+        let mut settings = Settings::default();
+        let assignments = [
+            "Theme=Dark",
+            "ShowWhitespace=yes",
+            "ShowLineNumbers=false",
+            "WordWrap=on",
+            "IgnoreCase=1",
+            "IgnoreNumbers=true",
+            "IgnoreComments=yes",
+            "AutoAdvance=true",
+            "AutoAdvanceDelay=350",
+            "WhiteSpace2FileMergeDefault=A",
+            "WhiteSpace3FileMergeDefault=C",
+            "AutoMergeRegExp=^Id: .*$",
+            "RunRegExpAutoMergeOnMergeStart=true",
+            "CreateBakFiles=false",
+            "AutoCopySelection=on",
+            "Language=English",
+            "TabSize=8",
+            "ReplaceTabs=no",
+            "AutoIndentation=off",
+            "FontFamily=Cascadia Mono",
+            "FontSize=15.5",
+            "IgnorableCmdlineOptions=-u;-query",
+        ];
+        for assignment in assignments {
+            apply_assignment(&mut settings, assignment).unwrap();
+        }
+        assert_eq!(settings.theme, ThemePref::Dark);
+        assert!(settings.show_whitespace_chars);
+        assert!(!settings.show_line_numbers);
+        assert!(settings.word_wrap);
+        assert!(settings.ignore_case);
+        assert!(settings.ignore_numbers);
+        assert!(settings.ignore_comments);
+        assert!(settings.auto_advance);
+        assert_eq!(settings.auto_advance_delay_ms, 350);
+        assert_eq!(settings.white_space_2file_default, 1);
+        assert_eq!(settings.white_space_3file_default, 3);
+        assert_eq!(settings.regex_auto_merge, "^Id: .*$");
+        assert!(settings.regex_on_merge_start);
+        assert!(!settings.create_backup_files);
+        assert!(settings.auto_copy_selection);
+        assert_eq!(settings.language, "en");
+        assert_eq!(settings.tab_size, 8);
+        assert!(!settings.replace_tabs);
+        assert!(!settings.auto_indentation);
+        assert_eq!(settings.font_family, "Cascadia Mono");
+        assert_eq!(settings.font_size, 15.5);
+        assert_eq!(settings.ignorable_options(), vec!["-u", "-query"]);
+
+        assert!(apply_assignment(&mut settings, "Nope=1").is_err());
+        assert!(apply_assignment(&mut settings, "FontSize=99").is_err());
+        assert!(apply_assignment(&mut settings, "TabSize=0").is_err());
+        assert!(apply_assignment(&mut settings, "Language=fr").is_err());
+        assert!(apply_assignment(&mut settings, "AutoMergeRegExp=(").is_err());
+        assert!(apply_assignment(&mut settings, "NotAnAssignment").is_err());
+    }
+
+    #[test]
+    fn config_help_lists_all_keys_with_current_values() {
+        let mut settings = Settings::default();
+        apply_assignment(&mut settings, "Theme=Light").unwrap();
+        apply_assignment(&mut settings, "FontSize=17").unwrap();
+        let help = config_help(&settings);
+        for (key, _) in CONFIG_KEYS {
+            assert!(help.contains(key), "missing key {key}");
+        }
+        assert!(help.contains("Theme = Light"));
+        assert!(help.contains("FontSize = 17"));
+        assert!(help.contains("IgnorableCmdlineOptions = -u;-query;-html;-abort"));
+        assert_eq!(current_value(&settings, "Unknown"), None);
+    }
+}

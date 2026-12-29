@@ -2,6 +2,8 @@
 //! output pane.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -20,7 +22,6 @@ use crate::search::{OutputRowMatches, SideRowMatches};
 use crate::view_model::{InputModel, OutputModel, highlight_ranges, row_line};
 
 pub use crate::row_metrics::ROW_HEIGHT;
-pub const FONT_SIZE: f32 = 13.0;
 const SCROLLBAR_THICKNESS: f32 = 8.0;
 const MIN_SCROLLBAR_THUMB: f32 = 24.0;
 const TEXT_PAD_RIGHT: f32 = 12.0;
@@ -65,12 +66,92 @@ fn tint(mut color: Hsla, alpha: f32) -> Hsla {
     color
 }
 
-pub fn palette(cx: &App) -> Palette {
+/// Parse `#RRGGBB` or `#RRGGBBAA` into an HSLA color.
+pub fn parse_hex_color(value: &str) -> Option<Hsla> {
+    let hex = value.trim().strip_prefix('#')?;
+    let parse = |slice: &str| u8::from_str_radix(slice, 16).ok();
+    match hex.len() {
+        6 => {
+            let r = parse(&hex[0..2])?;
+            let g = parse(&hex[2..4])?;
+            let b = parse(&hex[4..6])?;
+            Some(gpui_kit::rgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)).into())
+        }
+        8 => {
+            let r = parse(&hex[0..2])?;
+            let g = parse(&hex[2..4])?;
+            let b = parse(&hex[4..6])?;
+            let a = parse(&hex[6..8])?;
+            Some(
+                gpui_kit::rgba(
+                    (u32::from(r) << 24)
+                        | (u32::from(g) << 16)
+                        | (u32::from(b) << 8)
+                        | u32::from(a),
+                )
+                .into(),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn apply_color_overrides(palette: &mut Palette, custom: &BTreeMap<String, String>) {
+    if let Some(color) = custom
+        .get("side_a")
+        .and_then(|value| parse_hex_color(value))
+    {
+        palette.side_a = color;
+        palette.a_bg = tint(color, 0.12);
+    }
+    if let Some(color) = custom
+        .get("side_b")
+        .and_then(|value| parse_hex_color(value))
+    {
+        palette.side_b = color;
+        palette.b_bg = tint(color, 0.12);
+    }
+    if let Some(color) = custom
+        .get("side_c")
+        .and_then(|value| parse_hex_color(value))
+    {
+        palette.side_c = color;
+        palette.c_bg = tint(color, 0.12);
+    }
+    if let Some(color) = custom
+        .get("diff_bg")
+        .and_then(|value| parse_hex_color(value))
+    {
+        palette.a_bg = color;
+        palette.b_bg = color;
+        palette.c_bg = color;
+    }
+    if let Some(color) = custom
+        .get("conflict_bg")
+        .and_then(|value| parse_hex_color(value))
+    {
+        palette.conflict_bg = color;
+    }
+    if let Some(color) = custom
+        .get("current_bg")
+        .and_then(|value| parse_hex_color(value))
+    {
+        palette.current_bg = color;
+    }
+    if let Some(color) = custom
+        .get("ws_delta_bg")
+        .and_then(|value| parse_hex_color(value))
+    {
+        palette.ws_delta_bg = color;
+    }
+}
+
+pub fn palette(cx: &App, custom: &BTreeMap<String, String>) -> Palette {
     let theme = cx.theme();
     let side_a = theme.muted_foreground;
     let side_b = theme.primary;
     let side_c = theme.success;
-    Palette {
+    let mut palette = Palette {
         bg: theme.background,
         fg: theme.foreground,
         muted_fg: theme.muted_foreground,
@@ -98,7 +179,9 @@ pub fn palette(cx: &App) -> Palette {
         editor_selection: tint(theme.primary, 0.35),
         caret: theme.foreground,
         find_bg: tint(theme.warning, 0.55),
-    }
+    };
+    apply_color_overrides(&mut palette, custom);
+    palette
 }
 
 impl Palette {
@@ -219,17 +302,24 @@ pub fn output_wrap_width(bounds_width: f32) -> f32 {
     (bounds_width - 30.0 - TEXT_PAD_RIGHT).max(24.0)
 }
 
-fn make_wrapper(window: &Window, family: &SharedString) -> LineWrapperHandle {
-    let font = mono_font(family);
-    let system: &std::sync::Arc<gpui_kit::TextSystem> = window.text_system();
-    system.line_wrapper(font, px(FONT_SIZE))
+fn font_key(family: &SharedString, font_size: f32) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    family.as_ref().hash(&mut hasher);
+    font_size.to_bits().hash(&mut hasher);
+    hasher.finish()
 }
 
-fn measure_char_width(window: &Window, family: &SharedString) -> f32 {
+fn make_wrapper(window: &Window, family: &SharedString, font_size: f32) -> LineWrapperHandle {
+    let font = mono_font(family);
+    let system: &std::sync::Arc<gpui_kit::TextSystem> = window.text_system();
+    system.line_wrapper(font, px(font_size))
+}
+
+fn measure_char_width(window: &Window, family: &SharedString, font_size: f32) -> f32 {
     let font = mono_font(family);
     let shaped = window.text_system().shape_line(
         SharedString::from("M"),
-        px(FONT_SIZE),
+        px(font_size),
         &[run(1, &font, transparent_black(), None)],
         None,
     );
@@ -406,11 +496,15 @@ fn prepaint_input(
             store.invalidate_widths();
         }
         let width_key = if pane.wrap { width_px } else { 0.0 };
+        let current_font_key = font_key(&pane.font_family, pane.font_size);
         let need_counts = store.side_versions[side] != store.data_version
             || store.side_widths[side] != width_key
+            || store.side_font_keys[side] != current_font_key
             || store.side_counts[side].len() != rows;
         if need_counts {
-            let mut wrapper = pane.wrap.then(|| make_wrapper(window, &pane.font_family));
+            let mut wrapper = pane
+                .wrap
+                .then(|| make_wrapper(window, &pane.font_family, pane.font_size));
             let mut counts = Vec::with_capacity(rows);
             let mut max_chars = 0usize;
             for row in 0..rows {
@@ -424,9 +518,10 @@ fn prepaint_input(
                     None => 1,
                 });
             }
-            let char_w = measure_char_width(window, &pane.font_family);
+            let char_w = measure_char_width(window, &pane.font_family, pane.font_size);
             store.side_counts[side] = counts;
             store.side_widths[side] = width_key;
+            store.side_font_keys[side] = current_font_key;
             store.side_versions[side] = store.data_version;
             store.side_content_widths[side] = input_text_offset(pane.show_line_numbers)
                 + max_chars as f32 * char_w
@@ -460,14 +555,16 @@ fn prepaint_output(
             store.invalidate();
         }
         let width_key = if output.wrap { width_px } else { 0.0 };
+        let current_font_key = font_key(&output.font_family, output.font_size);
         let need = wrap_changed
             || store.width != width_key
+            || store.font_key != current_font_key
             || store.version != store.data_version
             || store.counts.len() != rows;
         if need {
             let mut wrapper = output
                 .wrap
-                .then(|| make_wrapper(window, &output.font_family));
+                .then(|| make_wrapper(window, &output.font_family, output.font_size));
             let mut counts = Vec::with_capacity(rows);
             let mut max_chars = 0usize;
             for row in &output.model.rows {
@@ -477,11 +574,12 @@ fn prepaint_output(
                     None => 1,
                 });
             }
-            let char_w = measure_char_width(window, &output.font_family);
+            let char_w = measure_char_width(window, &output.font_family, output.font_size);
             store.counts = counts;
             store.content_width = 30.0 + max_chars as f32 * char_w + TEXT_PAD_RIGHT;
             store.version = store.data_version;
             store.width = width_key;
+            store.font_key = current_font_key;
             needs_refresh = store.recompute_combined(rows) || wrap_changed;
         }
         store.metrics.clone()
@@ -508,6 +606,7 @@ pub struct InputPaint {
     pub wrap_store: Rc<RefCell<InputWrapStore>>,
     pub find_matches: Rc<SideRowMatches>,
     pub font_family: SharedString,
+    pub font_size: f32,
     pub palette: Palette,
     pub bounds_cell: Rc<RefCell<[Option<Bounds<Pixels>>; 3]>>,
     pub visible_cell: Rc<Cell<usize>>,
@@ -543,7 +642,9 @@ fn paint_input(
     ));
     let text_x =
         bounds.origin.x + px(text_offset) - px(if pane.wrap { 0.0 } else { pane.h_offset });
-    let mut wrapper = pane.wrap.then(|| make_wrapper(window, &pane.font_family));
+    let mut wrapper = pane
+        .wrap
+        .then(|| make_wrapper(window, &pane.font_family, pane.font_size));
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         window.paint_quad(quad(
@@ -677,10 +778,12 @@ fn paint_input(
             if pane.show_line_numbers {
                 let number = SharedString::from(format!("{:>5}", line_idx + 1));
                 let number_run = run(number.len(), &font, pane.palette.gutter_fg, None);
-                let shaped =
-                    window
-                        .text_system()
-                        .shape_line(number, px(FONT_SIZE), &[number_run], None);
+                let shaped = window.text_system().shape_line(
+                    number,
+                    px(pane.font_size),
+                    &[number_run],
+                    None,
+                );
                 let _ = shaped.paint(
                     Point {
                         x: bounds.origin.x + px(SUMMARY_WIDTH) + px(2.),
@@ -734,6 +837,7 @@ fn paint_input(
                         window,
                         CharHighlights {
                             font: &font,
+                            font_size: pane.font_size,
                             text: seg_text,
                             ranges: find_ranges,
                             base_char: base_chars,
@@ -752,7 +856,7 @@ fn paint_input(
                     );
                     let shaped = window.text_system().shape_line(
                         SharedString::from(display),
-                        px(FONT_SIZE),
+                        px(pane.font_size),
                         &runs,
                         None,
                     );
@@ -773,6 +877,7 @@ fn paint_input(
                     window,
                     CharHighlights {
                         font: &font,
+                        font_size: pane.font_size,
                         text: line,
                         ranges: find_ranges,
                         base_char: 0,
@@ -796,7 +901,7 @@ fn paint_input(
                 );
                 let shaped = window.text_system().shape_line(
                     SharedString::from(display),
-                    px(FONT_SIZE),
+                    px(pane.font_size),
                     &runs,
                     None,
                 );
@@ -919,13 +1024,20 @@ pub struct OutputPaint {
     pub selection: Option<(EditorPos, EditorPos)>,
     pub cursor: EditorPos,
     pub font_family: SharedString,
+    pub font_size: f32,
     pub palette: Palette,
     pub bounds_cell: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub visible_cell: Rc<Cell<usize>>,
 }
 
 /// Horizontal advance of `text[..col]` in the output monospace font.
-fn prefix_width(window: &mut Window, font: &Font, text: &str, col: usize) -> Pixels {
+fn prefix_width(
+    window: &mut Window,
+    font: &Font,
+    font_size: f32,
+    text: &str,
+    col: usize,
+) -> Pixels {
     if col == 0 || text.is_empty() {
         return px(0.);
     }
@@ -935,7 +1047,7 @@ fn prefix_width(window: &mut Window, font: &Font, text: &str, col: usize) -> Pix
     }
     let shaped = window.text_system().shape_line(
         SharedString::from(text.to_owned()),
-        px(FONT_SIZE),
+        px(font_size),
         &[run(text.len(), font, transparent_black(), None)],
         None,
     );
@@ -944,6 +1056,7 @@ fn prefix_width(window: &mut Window, font: &Font, text: &str, col: usize) -> Pix
 
 struct CharHighlights<'a> {
     font: &'a Font,
+    font_size: f32,
     text: &'a str,
     ranges: &'a [(usize, usize)],
     base_char: usize,
@@ -956,6 +1069,7 @@ struct CharHighlights<'a> {
 fn paint_char_highlights(window: &mut Window, highlight: CharHighlights<'_>) {
     let CharHighlights {
         font,
+        font_size,
         text,
         ranges,
         base_char,
@@ -981,8 +1095,8 @@ fn paint_char_highlights(window: &mut Window, highlight: CharHighlights<'_>) {
         }
         let byte_start = offsets[local_start];
         let byte_end = offsets[local_end];
-        let x0 = prefix_width(window, font, text, byte_start);
-        let x1 = prefix_width(window, font, text, byte_end);
+        let x0 = prefix_width(window, font, font_size, text, byte_start);
+        let x1 = prefix_width(window, font, font_size, text, byte_end);
         window.paint_quad(quad(
             Bounds {
                 origin: Point {
@@ -1001,14 +1115,20 @@ fn paint_char_highlights(window: &mut Window, highlight: CharHighlights<'_>) {
 }
 
 /// Byte column nearest to `rel_x` (relative to the output text origin).
-pub fn col_for_x(family: &SharedString, text: &str, rel_x: Pixels, window: &mut Window) -> usize {
+pub fn col_for_x(
+    family: &SharedString,
+    font_size: f32,
+    text: &str,
+    rel_x: Pixels,
+    window: &mut Window,
+) -> usize {
     if text.is_empty() || rel_x <= px(0.) {
         return 0;
     }
     let font = mono_font(family);
     let shaped = window.text_system().shape_line(
         SharedString::from(text.to_owned()),
-        px(FONT_SIZE),
+        px(font_size),
         &[run(text.len(), &font, transparent_black(), None)],
         None,
     );
@@ -1039,18 +1159,19 @@ pub fn col_for_x(family: &SharedString, text: &str, rel_x: Pixels, window: &mut 
 /// the row's top, `rel_x` relative to the text origin).
 pub fn wrapped_col_for_point(
     family: &SharedString,
+    font_size: f32,
     text: &str,
     wrap_width: Pixels,
     rel_y: f32,
     rel_x: Pixels,
     window: &mut Window,
 ) -> usize {
-    let mut wrapper = make_wrapper(window, family);
+    let mut wrapper = make_wrapper(window, family, font_size);
     let segments = wrapped_segments(&mut wrapper, text, wrap_width);
     let seg_idx = ((rel_y.max(0.0) / ROW_HEIGHT).floor() as usize).min(segments.len() - 1);
     let seg = segments[seg_idx].clone();
     let seg_text = &text[seg.clone()];
-    seg.start + col_for_x(family, seg_text, rel_x, window)
+    seg.start + col_for_x(family, font_size, seg_text, rel_x, window)
 }
 
 pub fn render_output_pane(output: OutputPaint) -> AnyElement {
@@ -1112,7 +1233,7 @@ fn paint_output(
         ));
         let mut wrapper = output
             .wrap
-            .then(|| make_wrapper(window, &output.font_family));
+            .then(|| make_wrapper(window, &output.font_family, output.font_size));
         for row_idx in visible.clone() {
             let row = &output.model.rows[row_idx];
             let y = bounds.origin.y + px(metrics.row_top(row_idx) - output.scroll_y);
@@ -1210,7 +1331,7 @@ fn paint_output(
                 let marker_run = run(marker_text.len(), &font, color, None);
                 let shaped = window.text_system().shape_line(
                     marker_text,
-                    px(FONT_SIZE),
+                    px(output.font_size),
                     &[marker_run],
                     None,
                 );
@@ -1275,8 +1396,9 @@ fn paint_output(
                     let seg_text = &row.text[seg.clone()];
                     let local_start = inter_start - seg.start;
                     let local_end = inter_end - seg.start;
-                    let start_x = prefix_width(window, &font, seg_text, local_start);
-                    let end_x = prefix_width(window, &font, seg_text, local_end);
+                    let start_x =
+                        prefix_width(window, &font, output.font_size, seg_text, local_start);
+                    let end_x = prefix_width(window, &font, output.font_size, seg_text, local_end);
                     let sel = Bounds {
                         origin: Point {
                             x: text_x + start_x,
@@ -1312,6 +1434,7 @@ fn paint_output(
                     window,
                     CharHighlights {
                         font: &font,
+                        font_size: output.font_size,
                         text: seg_text,
                         ranges: find_ranges,
                         base_char: seg_base_char,
@@ -1339,7 +1462,7 @@ fn paint_output(
                 let text_run = run(display.len(), &font, color, None);
                 let shaped = window.text_system().shape_line(
                     SharedString::from(display),
-                    px(FONT_SIZE),
+                    px(output.font_size),
                     &[text_run],
                     None,
                 );
@@ -1382,7 +1505,8 @@ fn paint_output(
             }
             let seg = &segments[seg_idx];
             let seg_text = &row.text[seg.clone()];
-            let caret_x = text_x + prefix_width(window, &font, seg_text, local_col);
+            let caret_x =
+                text_x + prefix_width(window, &font, output.font_size, seg_text, local_col);
             let caret = Bounds {
                 origin: Point {
                     x: caret_x,
@@ -1410,4 +1534,74 @@ fn paint_output(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid_palette() -> Palette {
+        let c = parse_hex_color("#010203").expect("valid color");
+        Palette {
+            bg: c,
+            fg: c,
+            muted_fg: c,
+            border: c,
+            surface: c,
+            accent: c,
+            danger: c,
+            warning: c,
+            side_a: c,
+            side_b: c,
+            side_c: c,
+            gutter_fg: c,
+            selection_bg: c,
+            current_bg: c,
+            conflict_bg: c,
+            a_bg: c,
+            b_bg: c,
+            c_bg: c,
+            fine_bg: c,
+            filler_bg: c,
+            output_bg: c,
+            edited_bg: c,
+            ws_marker: c,
+            ws_delta_bg: c,
+            editor_selection: c,
+            caret: c,
+            find_bg: c,
+        }
+    }
+
+    #[test]
+    fn parses_hex_colors_and_applies_overrides() {
+        let rgb_color = parse_hex_color("#ff0080").unwrap();
+        assert!((rgb_color.a - 1.0).abs() < 1e-6);
+        let rgba_color = parse_hex_color("#11223380").unwrap();
+        assert!((rgba_color.a - 128.0 / 255.0).abs() < 1e-4);
+        assert!(parse_hex_color("ff0080").is_none());
+        assert!(parse_hex_color("#gg0000").is_none());
+
+        let mut custom = BTreeMap::new();
+        custom.insert("side_b".to_owned(), "#ff0000".to_owned());
+        custom.insert("diff_bg".to_owned(), "#00ff00".to_owned());
+        custom.insert("conflict_bg".to_owned(), "#0000ffcc".to_owned());
+        custom.insert("current_bg".to_owned(), "#112233".to_owned());
+        custom.insert("ws_delta_bg".to_owned(), "#445566".to_owned());
+        let mut palette = solid_palette();
+        apply_color_overrides(&mut palette, &custom);
+        assert_eq!(palette.side_b, parse_hex_color("#ff0000").unwrap());
+        // diff_bg overrides all changed-row backgrounds, including B's tint.
+        assert_eq!(palette.a_bg, parse_hex_color("#00ff00").unwrap());
+        assert_eq!(palette.b_bg, parse_hex_color("#00ff00").unwrap());
+        assert_eq!(palette.c_bg, parse_hex_color("#00ff00").unwrap());
+        assert_eq!(palette.conflict_bg, parse_hex_color("#0000ffcc").unwrap());
+        assert_eq!(palette.current_bg, parse_hex_color("#112233").unwrap());
+        assert_eq!(palette.ws_delta_bg, parse_hex_color("#445566").unwrap());
+        // Invalid values leave the palette untouched.
+        let mut invalid = BTreeMap::new();
+        invalid.insert("side_a".to_owned(), "not-a-color".to_owned());
+        apply_color_overrides(&mut palette, &invalid);
+        assert_eq!(palette.side_a, parse_hex_color("#010203").unwrap());
+    }
 }

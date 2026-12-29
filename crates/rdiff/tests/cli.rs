@@ -180,6 +180,122 @@ fn auto_merge_ignored_without_output() {
 }
 
 #[test]
+fn config_overrides_apply_with_precedence_and_validation() {
+    let dir = TempDir::new("config");
+    let base = dir.write("base.txt", "x = 1;\n");
+    let local = dir.write("local.txt", "x  =  1;\n");
+    let remote = dir.write("remote.txt", "x   =   1;\n");
+    let out = dir.path("out.txt");
+    let cfg = dir.write(
+        "config.json",
+        r#"{"white_space_3file_default":1,"ignorable_cmdline_options":"-custom;-query"}"#,
+    );
+
+    // Config file applies (A = base) and its ignorable option is accepted.
+    let from_config = run(&[
+        "--config",
+        path_str(&cfg),
+        "--auto",
+        "-custom",
+        "-o",
+        path_str(&out),
+        path_str(&base),
+        path_str(&local),
+        path_str(&remote),
+    ]);
+    assert_eq!(
+        from_config.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&from_config.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "x = 1;\n");
+
+    // --cs overrides the config file (C = remote).
+    let from_cs = run(&[
+        "--cs",
+        "WhiteSpace3FileMergeDefault=C",
+        "--config",
+        path_str(&cfg),
+        "--auto",
+        "-o",
+        path_str(&out),
+        path_str(&base),
+        path_str(&local),
+        path_str(&remote),
+    ]);
+    assert_eq!(
+        from_cs.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&from_cs.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "x   =   1;\n");
+
+    // Default ignorable options are accepted without a config file.
+    let simple_base = dir.write("simple-base.txt", "a\n");
+    let simple_local = dir.write("simple-local.txt", "b\n");
+    let simple_remote = dir.write("simple-remote.txt", "a\n");
+    let default_ignored = run(&[
+        "--auto",
+        "-u",
+        "-query",
+        "-html",
+        "-abort",
+        "-o",
+        path_str(&out),
+        path_str(&simple_base),
+        path_str(&simple_local),
+        path_str(&simple_remote),
+    ]);
+    assert_eq!(default_ignored.status.code(), Some(0));
+
+    // Unknown options, unknown --cs keys and invalid values exit 2.
+    let unknown_option = run(&["--not-known", path_str(&base), path_str(&local)]);
+    assert_eq!(unknown_option.status.code(), Some(2));
+    let custom_unknown = run(&["--config", path_str(&cfg), "-other", "a", "b"]);
+    assert_eq!(custom_unknown.status.code(), Some(2));
+    let unknown_key = run(&["--cs", "Nope=1", path_str(&base), path_str(&local)]);
+    assert_eq!(unknown_key.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unknown_key.stderr).contains("未知配置键"));
+    let bad_value = run(&["--cs", "FontSize=99", path_str(&base), path_str(&local)]);
+    assert_eq!(bad_value.status.code(), Some(2));
+    let missing_config = run(&[
+        "--config",
+        path_str(&dir.path("missing.json")),
+        path_str(&base),
+        path_str(&local),
+    ]);
+    assert_eq!(missing_config.status.code(), Some(2));
+}
+
+#[test]
+fn confighelp_prints_keys_current_values_and_applies_cs() {
+    let dir = TempDir::new("confighelp");
+    let cfg = dir.write(
+        "config.json",
+        r#"{"theme":"dark","font_family":"Consolas"}"#,
+    );
+    let output = run(&[
+        "--config",
+        path_str(&cfg),
+        "--cs",
+        "FontSize=17",
+        "--cs",
+        "Language=English",
+        "--confighelp",
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Theme = Dark"));
+    assert!(text.contains("FontFamily = Consolas"));
+    assert!(text.contains("FontSize = 17"));
+    assert!(text.contains("Language = en"));
+    assert!(text.contains("WhiteSpace3FileMergeDefault = 0"));
+    assert!(text.contains("IgnorableCmdlineOptions = -u;-query;-html;-abort"));
+}
+
+#[test]
 fn auto_merge_binary_equal_copies_and_differing_fails() {
     let dir = TempDir::new("binary");
     let raw = b"abc\0def";

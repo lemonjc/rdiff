@@ -99,3 +99,29 @@
   - search/export/stats/view_model 测试：大小写/非重叠/Unicode 字符范围、输入与输出命中/冲突占位跳过/无 C 侧/高亮总数、HTML 转义与 `&#39;`/两栏/三栏/缺失行/合并输出列/冲突与差异样式、临时文件写出、文本与二进制统计与成对相等、四种概览模式 marks。
   - 无头 GPUI 测试：查找条输入/导航 `F3`/`Shift+F3`/按钮循环/`Aa`/输出与输入高亮/关闭清空（更新输入与观察更新分属两次 window update 以冲刷 GPUI effects）；拆分/合并差异组、确认、未解决禁存、Alt+2 解决后保存；自动复制输入选区标签格式、重复选区不覆盖剪贴板、输出选区复制与去重；概览模式切换、`.orig` 备份保存、自动复制/备份开关持久化、统计弹层（文本与二进制）；自动换行下概览条点击按 `RowMetrics` 命中 row 1；状态栏「导出 HTML」按钮渲染存在。
   - 环境限制：19:45 工作站仍锁定（`LogonUI.exe` 运行），S6 真实窗口截图/实时点击观感未重拍；`Ctrl+P`/按钮的真实浏览器打开与物理打印未在桌面会话验证，由 `export` 单测（HTML 生成/转义/写出）与无头按钮渲染断言替代。
+
+### S7 完成（G13/G14 设置面板、定制、语言与 CLI 配置覆盖）
+
+- 路线调整：计划拟议 gpui-component `dialog/setting/switch/select/color_picker`；实际沿用项目自建 `Modal` 风格与现有 Button/Input，自定义颜色用 hex 文本输入 + 色块（覆盖即写设置），快捷键捕获用应用级 `intercept_keystrokes`（动作分发前截获，Esc 取消）；用户可见能力与验收不变。
+- 实现：
+  - `crates/rdiff/Cargo.toml` / `main.rs`：引入 `rust-i18n`（`i18n!("locales", fallback = "zh-CN")`）；`locales/zh-CN.yml` 声明中文回退，`locales/en.yml` 覆盖 `src/ui/app.rs` 与 `src/export.rs` 全部界面字面量（含带参数模板与冲突占位等动态文案）。
+  - `crates/rdiff/src/settings.rs`：新增 `font_family`、`font_size`（8–18，默认 13）、`tab_size`（1–16，默认 4）、`replace_tabs`（默认 true）、`auto_indentation`（默认 true）、`language`（`zh-CN`/`en`）、`shortcuts: BTreeMap<String,String>`、`custom_colors: BTreeMap<String,String>`、`ignorable_cmdline_options`（默认 `-u;-query;-html;-abort`）；访问器 `font_family()/font_size()/custom_color()/ignorable_options()`、`set_font_size` 裁剪、`reset_defaults` 保留最近列表与 `path_override`；旧 JSON 缺字段由 `#[serde(default)]` 补齐。
+  - `crates/rdiff/src/config.rs`（新）：KDiff3 风格键表与 `--confighelp` 输出（键/当前值/说明）；`apply_assignment` 解析 `Key=Value`，布尔接受 true/false/1/0/yes/no/on/off，Theme/空白默认/数值/语言/快捷键/颜色均有校验，未知键/非法值返回 `无效配置: 键 (值): 原因`；`--cs` 可重复，优先级 默认 < 设置/`--config` 文件 < `--cs`；`Settings::load_from_path` 读取 `--config` 指定 JSON 并绑定 `path_override`。
+  - `crates/rdiff/src/cli.rs` / `main.rs`：预扫描 `--config <file>` 并读取设置，再以 `settings.ignorable_options()` 和 `config::apply_assignment` 处理 `--cs`/`--confighelp`/白名单未知选项；未知键/非法值/文件错误退出 2；`--confighelp` 打印后退出 0；`--help` 增加三个新选项说明。
+  - `crates/rdiff/src/shortcuts.rs`（新）：`SHORTCUTS` 表（动作 id、默认键、英文/中文标签，覆盖打开/保存/导航/采用/编辑/复制/自动解决/取消/差异跳转/查找/导出/设置）；`shortcut_specs(settings)` 纯函数生成 `KeyBinding` 规格（非法/空键回退默认，幂等 `no`）；`shortcut_label` 显示格式化。
+  - `crates/rdiff/src/ui/app.rs`：启动时在 `Rdiff` 上下文调用 `cx.bind_keys(shortcut_specs(&settings))`（不调用 `clear_key_bindings`）；`OutputEditor` 固定绑定新增 `OutputTab` 覆盖 Root 的 Tab 焦点导航；`Modal::Settings` 五页签「外观/编辑/差异与合并/快捷键/最近与重置」：
+    - 外观：主题三态、语言下拉（中文/English 立即重绘并更新 Input 占位符、重命名内存输入「剪贴板文本」、重建本地化 `OutputModel`）、字体族输入、字号输入（8–18）、7 个自定义颜色行（hex 输入 + 色块 + 默认）；输入有效即时应用并写盘。
+    - 编辑：换行/行号/空白字符/空白差异/并排-上下/A-B-C 显隐/Tab 宽度/Tab 空格/自动缩进/自动复制/.orig 备份。
+    - 差异与合并：忽略大小写/数字/注释（切走时统一确认重算）、自动前进与 ±50ms 延迟、两文件/三路空白默认来源、正则表达式与合并开始自动运行开关。
+    - 快捷键：逐动作显示当前键与标签，点击按钮进入捕获，按下新组合保存并写盘（重复/空组合拒绝），Esc/按钮恢复默认；提示重启生效。
+    - 最近与重置：最近输入/输出列表与分别清除/全部清除；恢复默认设置（保留最近与路径）；重置窗口与分栏；关闭设置后同步焦点/布局并触发重绘。
+  - `crates/rdiff/src/editor.rs`：Tab 键经 `OutputTab` 事件处理（`replace_tabs` 时插入到下一 `tab_size` 停靠点的空格，否则插入 `\t`）；Enter 在 `auto_indentation` 开启时复制当前行前导空白；设置经 `OutputPaint` 传入。
+  - `crates/rdiff/src/ui/paint.rs`：`InputPaint`/`OutputPaint` 增加 `font_family`/`font_size`，`shape_line`、`wrap_count`/`wrapped_segments`、`char_width`、前缀宽度、`col_for_x` 等全部按配置字号计算；`wrap_key` 加入 `font_key`（family+size）；`parse_hex_color` 解析 `#RRGGBB`/`#RRGGBBAA`；`palette(cx, &custom_colors)` 应用 `side_a/b/c`、`diff_bg`（覆盖 a/b/c 行背景）、`conflict_bg`、`current_bg`、`ws_delta_bg` 覆盖并用于亮/暗主题；输入/输出视图与统计/设置面板统一调用。
+  - `crates/rdiff/src/view_model.rs`：`OutputModel::build(session, locale)` 冲突占位使用 `translate`（中文/English）；`crates/rdiff/src/row_metrics.rs` wrap 缓存键类型带入字体键；`crates/rdiff/src/export.rs` HTML 标记与标题按 locale 输出（默认中文，保持既有测试）。
+  - `README.md` / `docs/architecture.md`：新增设置面板、配置覆盖章节/键表、JSON 字段、快捷键、语言与限制说明；架构补充 config/shortcuts/locales、渲染字体键/颜色覆盖、CLI 优先级、测试清单。
+- 验证：
+  - `cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿：104 rdiff（含设置/配置/快捷键/paint/词典/无头 GPUI S7 测试）+ 8 CLI + 60 core（S7 后新增 1 项 `--config`/`--cs` 子进程集成测试）。
+  - 单测：settings 全字段默认/规范化/非法颜色忽略/阈值裁剪/保存-重载往返/`reset_defaults` 保留最近与路径；`config` 全部键映射/布尔解析/错误信息/`confighelp` 文本；`shortcuts` 规格生成/非法键回退/label；`paint` 颜色解析与 Palette 覆盖（亮/暗）；`locale_dictionary_covers_ui_literals_and_english_has_no_chinese` 校验 app.rs/export.rs 全部字符串字面量均有英文且无中文残留；export 英文 locale；output model 中英文冲突占位。
+  - CLI 子进程：`--cs WhiteSpace3FileMergeDefault=C --auto` 自动解决并写出；`--config` 与 `--cs` 优先级；未知键/非法值退出 2；`--confighelp` 输出键与当前值退出 0；默认 ignorable 忽略 `-u`/`-query`，自定义 `ignorable_cmdline_options` 后未列入的 `-u` 退出 2。
+  - 无头 GPUI 交互：字体族/字号/颜色立即更新 paint 与设置；语言切 English 后命令栏/弹层/设置文案变英文且临时设置 `language=en`；恢复默认保留最近与路径；设置页内清空最近；重置窗口与分栏；快捷键捕获 `Ctrl+Alt+K` 保存为 `ctrl-alt-k` 并出现在重启绑定规格，再恢复默认；Tab 键按 `tab_size=2` 插入空格且 `replace_tabs=false` 插入制表符；Enter 自动缩进复制前导空白；设置页切换忽略大小写写盘并标记设置页 `S7 ignore-case 切回根` 生效。
+  - 环境限制：21:14 工作站仍锁定（`LogonUI.exe` 运行），S7 真实窗口截图/桌面键盘捕获与重启后真实快捷键触感未重拍；由无头 GPUI 事件/设置文件断言、启动 `shortcut_specs` 断言与词典覆盖测试替代；`--help`/底层 I/O 与正则错误文案仍中文（已写入 README 限制）。

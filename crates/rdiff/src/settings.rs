@@ -1,5 +1,6 @@
 //! Persistent UI settings (`%APPDATA%/rdiff/settings.json` on Windows).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,24 @@ pub struct Settings {
     pub create_backup_files: bool,
     /// Copy new input/output selections to the clipboard automatically.
     pub auto_copy_selection: bool,
+    /// Monospace family used by input panes and the output editor ("" = theme).
+    pub font_family: String,
+    /// Font size in px for input panes and the output editor (8–18).
+    pub font_size: f32,
+    /// Visual width of a tab stop (1–16).
+    pub tab_size: u8,
+    /// Insert spaces instead of a literal tab when pressing Tab.
+    pub replace_tabs: bool,
+    /// Carry the current line's indentation onto a new line.
+    pub auto_indentation: bool,
+    /// UI language: "zh-CN" or "en".
+    pub language: String,
+    /// Action id -> keystroke override (restart required).
+    pub shortcuts: BTreeMap<String, String>,
+    /// Palette overrides: color key -> #RRGGBB / #RRGGBBAA.
+    pub custom_colors: BTreeMap<String, String>,
+    /// Semicolon-separated unknown CLI options that are ignored.
+    pub ignorable_cmdline_options: String,
     /// Whole-line regular expression used by regex auto-merge.
     pub regex_auto_merge: String,
     /// Run regex auto-merge automatically when a merge starts.
@@ -99,12 +118,31 @@ impl Default for Settings {
             window_height: 0.0,
             create_backup_files: true,
             auto_copy_selection: false,
+            font_family: String::new(),
+            font_size: 13.0,
+            tab_size: 4,
+            replace_tabs: true,
+            auto_indentation: true,
+            language: "zh-CN".to_owned(),
+            shortcuts: BTreeMap::new(),
+            custom_colors: BTreeMap::new(),
+            ignorable_cmdline_options: "-u;-query;-html;-abort".to_owned(),
             regex_auto_merge: String::new(),
             regex_on_merge_start: false,
             recent_inputs: Vec::new(),
             recent_outputs: Vec::new(),
             path_override: None,
         }
+    }
+}
+
+/// Normalize a language setting to one of the supported UI locales.
+pub fn canonical_language(language: &str) -> String {
+    let lower = language.trim().to_ascii_lowercase();
+    if lower == "en" || lower.starts_with("en-") || lower.starts_with("en_") || lower == "english" {
+        "en".to_owned()
+    } else {
+        "zh-CN".to_owned()
     }
 }
 
@@ -135,6 +173,18 @@ impl Settings {
             }
             Err(_) => Self::default(),
         }
+    }
+
+    /// Load a specific JSON settings file (CLI `--config`). Missing or
+    /// malformed files are reported instead of silently falling back.
+    pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|err| format!("无法读取配置文件 {}: {err}", path.display()))?;
+        let mut settings: Settings = serde_json::from_str(&text)
+            .map_err(|err| format!("配置文件 {} 不是有效 JSON: {err}", path.display()))?;
+        settings.normalize();
+        settings.path_override = Some(path.to_path_buf());
+        Ok(settings)
     }
 
     /// Clamp numeric ranges and sanitize layout values.
@@ -169,6 +219,16 @@ impl Settings {
         } else {
             self.window_height = self.window_height.clamp(640.0, 8000.0);
         }
+        if !self.font_size.is_finite() || self.font_size <= 0.0 {
+            self.font_size = 13.0;
+        }
+        self.font_size = self.font_size.clamp(8.0, 18.0);
+        if self.tab_size == 0 {
+            self.tab_size = 4;
+        }
+        self.tab_size = self.tab_size.clamp(1, 16);
+        self.font_family = self.font_family.trim().to_owned();
+        self.language = canonical_language(&self.language);
     }
 
     pub fn output_ratio(&self) -> f32 {
@@ -210,6 +270,41 @@ impl Settings {
         self.split_orientation = SplitOrientation::SideBySide;
         self.window_width = 0.0;
         self.window_height = 0.0;
+    }
+
+    pub fn font_size(&self) -> f32 {
+        if self.font_size.is_finite() {
+            self.font_size.clamp(8.0, 18.0)
+        } else {
+            13.0
+        }
+    }
+
+    pub fn font_family(&self) -> Option<&str> {
+        let family = self.font_family.trim();
+        (!family.is_empty()).then_some(family)
+    }
+
+    /// Unknown CLI options to ignore (semicolon-separated, trimmed).
+    pub fn ignorable_options(&self) -> Vec<String> {
+        self.ignorable_cmdline_options
+            .split(';')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Reset user preferences while keeping the config file target and recent
+    /// file lists (cleared separately from the settings panel).
+    pub fn reset_defaults(&mut self) {
+        let path = self.path_override.take();
+        let recent_inputs = std::mem::take(&mut self.recent_inputs);
+        let recent_outputs = std::mem::take(&mut self.recent_outputs);
+        *self = Settings::default();
+        self.path_override = path;
+        self.recent_inputs = recent_inputs;
+        self.recent_outputs = recent_outputs;
     }
 
     /// Window size to open with (width, height), falling back to 1320×880.
@@ -326,6 +421,107 @@ mod tests {
         assert!(parsed.recent_inputs.is_empty());
         assert_eq!(parsed.auto_advance_delay_ms, 500);
         assert_eq!(parsed.white_space_3file_default, 0);
+        assert_eq!(parsed.font_family, "");
+        assert_eq!(parsed.font_size(), 13.0);
+        assert_eq!(parsed.tab_size, 4);
+        assert!(parsed.replace_tabs);
+        assert!(parsed.auto_indentation);
+        assert_eq!(parsed.language, "zh-CN");
+        assert!(parsed.shortcuts.is_empty());
+        assert!(parsed.custom_colors.is_empty());
+        assert_eq!(parsed.ignorable_cmdline_options, "-u;-query;-html;-abort");
+    }
+
+    #[test]
+    fn s7_fields_round_trip_normalize_and_reset() {
+        let mut settings = Settings {
+            font_family: "  Cascadia Mono  ".to_owned(),
+            font_size: 99.0,
+            tab_size: 0,
+            replace_tabs: false,
+            auto_indentation: false,
+            language: "English".to_owned(),
+            ignorable_cmdline_options: "-x; -y;;".to_owned(),
+            ..Settings::default()
+        };
+        settings
+            .shortcuts
+            .insert("save".to_owned(), "ctrl-alt-s".to_owned());
+        settings
+            .custom_colors
+            .insert("side_a".to_owned(), "#112233".to_owned());
+        settings.normalize();
+        assert_eq!(settings.font_family(), Some("Cascadia Mono"));
+        assert_eq!(settings.font_size(), 18.0);
+        assert_eq!(settings.tab_size, 4);
+        assert_eq!(settings.language, "en");
+        assert_eq!(settings.ignorable_options(), vec!["-x", "-y"]);
+        let json = serde_json::to_string(&settings).unwrap();
+        let parsed: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            parsed.shortcuts.get("save").map(String::as_str),
+            Some("ctrl-alt-s")
+        );
+        assert_eq!(
+            parsed.custom_colors.get("side_a").map(String::as_str),
+            Some("#112233")
+        );
+        assert!(!parsed.replace_tabs);
+        assert!(!parsed.auto_indentation);
+
+        let dir = std::env::temp_dir().join(format!("rdiff-settings-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        settings.path_override = Some(path.clone());
+        settings.save();
+        let reloaded = Settings::load_from_path(&path).unwrap();
+        assert_eq!(reloaded.font_family(), Some("Cascadia Mono"));
+        assert_eq!(reloaded.font_size(), 18.0);
+        assert_eq!(reloaded.tab_size, 4);
+        assert_eq!(reloaded.language, "en");
+        assert_eq!(
+            reloaded.shortcuts.get("save").map(String::as_str),
+            Some("ctrl-alt-s")
+        );
+        assert_eq!(
+            reloaded.custom_colors.get("side_a").map(String::as_str),
+            Some("#112233")
+        );
+        assert!(!reloaded.replace_tabs);
+        assert!(!reloaded.auto_indentation);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        settings.recent_inputs.push("in.txt".to_owned());
+        settings.recent_outputs.push("out.txt".to_owned());
+        settings.path_override = Some(PathBuf::from("custom.json"));
+        settings.reset_defaults();
+        assert_eq!(settings.path_override, Some(PathBuf::from("custom.json")));
+        assert_eq!(settings.recent_inputs, vec!["in.txt"]);
+        assert_eq!(settings.recent_outputs, vec!["out.txt"]);
+        assert_eq!(settings.font_size(), 13.0);
+        assert_eq!(settings.language, "zh-CN");
+        assert!(settings.shortcuts.is_empty());
+        assert!(settings.custom_colors.is_empty());
+        assert!(settings.replace_tabs);
+        assert!(settings.auto_indentation);
+    }
+
+    #[test]
+    fn load_from_path_reports_errors_and_sets_path() {
+        let dir = std::env::temp_dir().join(format!("rdiff-settings-s7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"theme":"light","font_size":16}"#).unwrap();
+        let settings = Settings::load_from_path(&path).unwrap();
+        assert_eq!(settings.theme, ThemePref::Light);
+        assert_eq!(settings.font_size, 16.0);
+        assert_eq!(settings.path_override, Some(path.clone()));
+        assert!(Settings::load_from_path(&dir.join("missing.json")).is_err());
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(Settings::load_from_path(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

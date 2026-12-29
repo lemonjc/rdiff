@@ -1,0 +1,3 @@
+_version: 1
+# Chinese is the source language; rust-i18n falls back to the key (the
+# original message) when no explicit entry is present.

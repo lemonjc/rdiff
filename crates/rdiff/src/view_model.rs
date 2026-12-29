@@ -81,17 +81,6 @@ pub enum OverviewMode {
     Bc,
 }
 
-impl OverviewMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            OverviewMode::Normal => "标准",
-            OverviewMode::Ab => "A↔B",
-            OverviewMode::Ac => "A↔C",
-            OverviewMode::Bc => "B↔C",
-        }
-    }
-}
-
 impl InputModel {
     pub fn build(rows: &[AlignRow], three_way: bool, merge: bool, doc: Option<&MergeDoc>) -> Self {
         let changed: Vec<bool> = rows.iter().map(|row| row_changed(row, three_way)).collect();
@@ -237,7 +226,13 @@ pub struct OutputModel {
 }
 
 impl OutputModel {
+    #[cfg(test)]
     pub fn build(doc: &MergeDoc) -> Self {
+        Self::build_with_placeholder(doc, "«合并冲突»")
+    }
+
+    /// Build with a localized placeholder text for unresolved conflicts.
+    pub fn build_with_placeholder(doc: &MergeDoc, placeholder: &str) -> Self {
         let mut rows = Vec::new();
         let mut group_rows = Vec::new();
         let mut groups = Vec::new();
@@ -255,7 +250,7 @@ impl OutputModel {
                 rows.push(OutputRowView {
                     group: gi,
                     text: if conflict {
-                        "«合并冲突»".to_owned()
+                        placeholder.to_owned()
                     } else {
                         doc.line_text(line).to_owned()
                     },

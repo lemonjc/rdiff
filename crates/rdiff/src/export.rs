@@ -49,12 +49,32 @@ fn highlight_html(text: &str, ranges: &[(usize, usize)]) -> String {
     out
 }
 
-/// Render the current comparison as a standalone HTML document.
+fn translate(locale: &str, key: &str) -> String {
+    rust_i18n::t!(key, locale = locale).to_string()
+}
+
+fn translate_args(locale: &str, key: &str, args: &[(&str, &str)]) -> String {
+    let mut text = translate(locale, key);
+    for (name, value) in args {
+        text = text.replace(&format!("%{{{name}}}"), value);
+    }
+    text
+}
+
+/// Render the current comparison as a standalone HTML document (Chinese).
+#[cfg(test)]
 pub fn render_html(session: &Session) -> String {
+    render_html_for(session, "zh-CN")
+}
+
+/// Render the comparison as standalone HTML in the requested UI locale.
+pub fn render_html_for(session: &Session, locale: &str) -> String {
     let labels = session.pane_labels();
     let side_count = session.inputs.len().min(3);
     let merge_output = session.merge.then_some(session.doc.as_ref()).flatten();
-    let output_model = merge_output.map(OutputModel::build);
+    let conflict_label = translate(locale, "«合并冲突»");
+    let output_model =
+        merge_output.map(|doc| OutputModel::build_with_placeholder(doc, &conflict_label));
     let input_model = InputModel::build(
         &session.rows,
         session.three_way(),
@@ -62,11 +82,20 @@ pub fn render_html(session: &Session) -> String {
         session.doc.as_ref(),
     );
 
+    let html_lang = if locale.starts_with("en") {
+        "en"
+    } else {
+        "zh-CN"
+    };
+    let title = translate(locale, "rdiff 对照视图");
     let mut html = String::new();
+    let _ = write!(
+        html,
+        "<!DOCTYPE html><html lang=\"{html_lang}\"><head><meta charset=\"utf-8\"><title>{}</title><style>",
+        escape_html(&title)
+    );
     html.push_str(
-        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
-<title>rdiff 对照视图</title><style>\
-body{font-family:system-ui,'Segoe UI',sans-serif;margin:24px;color:#1f2328;background:#fff}\
+        "body{font-family:system-ui,'Segoe UI',sans-serif;margin:24px;color:#1f2328;background:#fff}\
 h1{font-size:18px;margin:0 0 12px}\
 .meta{color:#57606a;font-size:12px;margin-bottom:16px}\
 table{border-collapse:collapse;width:100%;table-layout:fixed;font-family:ui-monospace,Consolas,monospace;font-size:13px}\
@@ -86,26 +115,38 @@ th{background:#f6f8fa;text-align:left;font-family:system-ui,sans-serif}\
 </style></head><body>",
     );
     let mode = if merge_output.is_some() {
-        "合并对照"
+        translate(locale, "合并对照")
     } else if side_count == 3 {
-        "三路 diff"
+        translate(locale, "三路 diff")
     } else {
-        "双栏 diff"
+        translate(locale, "双栏 diff")
     };
-    let _ = write!(html, "<h1>rdiff — {mode}</h1>");
+    let _ = write!(html, "<h1>rdiff — {}</h1>", escape_html(&mode));
     let _ = write!(
         html,
-        "<div class=\"meta\">共 {} 对齐行</div>",
-        session.rows.len()
+        "<div class=\"meta\">{}</div>",
+        escape_html(&translate_args(
+            locale,
+            "共 %{count} 对齐行",
+            &[("count", &session.rows.len().to_string())]
+        ))
     );
-    html.push_str("<table><thead><tr><th>行</th>");
+    let _ = write!(
+        html,
+        "<table><thead><tr><th>{}</th>",
+        escape_html(&translate(locale, "行"))
+    );
     let roles = ["A", "B", "C"];
     for (side, role) in roles.iter().enumerate().take(side_count) {
         let label = labels.get(side).cloned().unwrap_or_default();
         let _ = write!(html, "<th>{}: {}</th>", role, escape_html(&label));
     }
     if output_model.is_some() {
-        html.push_str("<th>合并输出</th>");
+        let _ = write!(
+            html,
+            "<th>{}</th>",
+            escape_html(&translate(locale, "合并输出"))
+        );
     }
     html.push_str("</tr></thead><tbody>");
 
@@ -188,7 +229,17 @@ th{background:#f6f8fa;text-align:left;font-family:system-ui,sans-serif}\
 }
 
 /// Write the HTML report to a temp file (or `dir`) and return its path.
+#[cfg(test)]
 pub fn write_html_report(session: &Session, dir: Option<&Path>) -> std::io::Result<PathBuf> {
+    write_html_report_for(session, dir, "zh-CN")
+}
+
+/// Write the HTML report using the requested UI locale.
+pub fn write_html_report_for(
+    session: &Session,
+    dir: Option<&Path>,
+    locale: &str,
+) -> std::io::Result<PathBuf> {
     let dir = dir
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
@@ -198,7 +249,7 @@ pub fn write_html_report(session: &Session, dir: Option<&Path>) -> std::io::Resu
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let path = dir.join(format!("rdiff-diff-{}-{stamp}.html", std::process::id()));
-    std::fs::write(&path, render_html(session))?;
+    std::fs::write(&path, render_html_for(session, locale))?;
     Ok(path)
 }
 
@@ -314,6 +365,22 @@ mod tests {
         assert!(html.contains("output-line"));
         assert!(html.contains(">B<"));
         assert!(html.contains(">b<"));
+    }
+
+    #[test]
+    fn english_html_uses_english_labels_and_placeholder() {
+        let s = session(
+            &[("base", "a\n"), ("local", "b\n"), ("remote", "c\n")],
+            true,
+        );
+        let html = render_html_for(&s, "en");
+        assert!(html.contains("<html lang=\"en\">"));
+        assert!(html.contains("rdiff comparison view"));
+        assert!(html.contains("Merge comparison"));
+        assert!(html.contains("Merge output"));
+        assert!(html.contains("Merge conflict"));
+        assert!(html.contains("aligned rows"));
+        assert!(!html.contains("合并"));
     }
 
     #[test]

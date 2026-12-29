@@ -16,6 +16,8 @@
 - Diff 段落与保护：拆分/合并差异组（Split/Join Diff），合并多个组为一个未解决冲突占位；会丢失手动选择/编辑的操作先弹确认；覆盖保存既有输出前按设置生成 `<输出>.orig` 备份；可选自动复制选区到剪贴板。
 - 概览与统计：概览条支持 标准 / A↔B / A↔C / B↔C 模式（刻度定位与自动换行行高一致）；统计弹层显示各输入行数/字节/编码/行尾、两两相等性、二进制状态与冲突计数。
 - 导出对照 HTML：`Ctrl+P` 或状态栏「导出 HTML」生成自包含 HTML（2 栏 / 3 栏 / 合并含输出列，含细粒度、差异与冲突样式及 HTML 转义），用默认浏览器打开供打印或存 PDF。
+- 设置面板与定制：`Ctrl+,` 或「设置…」打开分页设置（外观/编辑/差异与合并/快捷键/最近与重置）；可改主题、字体族/字号、自定义 A/B/C/冲突/差异背景/当前组/空白高亮颜色、Tab 宽度与空格/自动缩进、diff/merge 选项、正则、备份、自动复制、界面语言（中文/English，立即切换）与最近文件；快捷键可点击捕获重绑（重启生效）；支持恢复默认设置与重置窗口/分栏。
+- CLI 配置覆盖：`--cs Key=Value`（可重复）、`--config <file>`、`--confighelp` 与可配置的 `ignorable_cmdline_options`，优先级为 默认 < 设置/`--config` 文件 < `--cs`。
 - `--auto` 无头模式：无冲突时直接写出结果并退出 0，适合 `git mergetool`。
 
 ![三路合并（有冲突）](docs/screenshots/merge-conflict.png)
@@ -56,6 +58,9 @@ rdiff --merge base.txt local.txt remote.txt -o merged.txt
 | `--qall` | 不自动解决冲突（关闭合并开始时的自动解决/正则自动合并） |
 | `--L1/--L2/--L3 <别名>` | 替换输入 A/B/C 的显示名称 |
 | `-L, --fname <别名>` | 依次替换输入显示名称（可重复） |
+| `--cs <键=值>` | 临时覆盖配置（可重复，键名见 `--confighelp`） |
+| `--config <文件>` | 本次运行改用指定 JSON 设置文件 |
+| `--confighelp` | 列出配置键、当前值与说明后退出 0 |
 | `-h, --help` / `-V, --version` | 帮助 / 版本 |
 
 退出码：`0` 成功（合并已保存或纯 diff 查看）；`1` 取消/未保存/错误；`2` 命令行用法错误。
@@ -77,6 +82,22 @@ git mergetool --tool=rdiff
 也可以直接复用/替换现有的 kdiff3 配置（`difftool.kdiff3.cmd` / `mergetool.kdiff3.cmd`）。无共同祖先的两文件合并由 Git 自动使用 `--L1/--L2 -o "$MERGED" "$LOCAL" "$REMOTE"` 形态。
 
 `--auto` 语义与 KDiff3 一致：无未解决冲突时直接写输出、退出 0、不显示窗口；仍有冲突时打开界面，解决并保存后关闭窗口退出 0，取消/未保存退出 1。
+
+## 配置覆盖（`--cs` / `--config` / `--confighelp`）
+
+```powershell
+# 临时用 C 方的空白解决三路空白冲突，再走无头保存
+rdiff --cs WhiteSpace3FileMergeDefault=C --auto -o out.txt base.txt local.txt remote.txt
+# 本次改用指定 JSON 设置文件，可叠加多个 --cs（后者覆盖前者与设置文件）
+rdiff --config my-rdiff.json --cs IgnoreCase=true --cs Language=English a.txt b.txt
+# 列出全部键、当前值与说明后退出
+rdiff --confighelp
+```
+
+- 优先级：默认值 < 设置文件（或 `--config` 指定文件）< `--cs`。
+- 支持的键：`Theme`、`ShowWhitespace`、`HighlightWhitespaceDelta`、`ShowLineNumbers`、`WordWrap`、`IgnoreCase`、`IgnoreNumbers`、`IgnoreComments`、`AutoAdvance`、`AutoAdvanceDelay`（0–2000 ms）、`WhiteSpace2FileMergeDefault` / `WhiteSpace3FileMergeDefault`（`0`/`off`、`1`/`A`、`2`/`B`、`3`/`C`）、`AutoMergeRegExp`、`RunRegExpAutoMergeOnMergeStart`、`CreateBakFiles`、`AutoCopySelection`、`Language`（`zh-CN`/`en`）、`TabSize`（1–16）、`ReplaceTabs`、`AutoIndentation`、`FontFamily`、`FontSize`（8–18 px）、`IgnorableCmdlineOptions`。
+- 布尔值接受 `true/false`、`1/0`、`yes/no`、`on/off`；未知键或非法值 stderr 报错并退出 2；`--config` 文件缺失或不是有效 JSON 退出 2。
+- `ignorable_cmdline_options`（默认 `-u;-query;-html;-abort`）列出允许忽略的未知参数（分号分隔）；未列入的未知选项仍退出 2。
 
 ## 界面与快捷键
 
@@ -106,6 +127,7 @@ git mergetool --tool=rdiff
 | `Ctrl+F` | 打开查找条（输入框内回车 / `F3` / `Shift+F3` 下一个/上一个） |
 | `F3` / `Shift+F3` | 下一个 / 上一个查找命中（查找条打开时） |
 | `Ctrl+P` | 导出对照 HTML 并在默认浏览器打开 |
+| `Ctrl+,` | 打开设置面板（快捷键可在设置面板中重绑，重启后生效） |
 | 输入区聚焦：`↑` `↓` `PgUp` `PgDn` `Home` `End` | 移动当前行并同步滚动与输出选中 |
 | `Ctrl+S` / `Ctrl+Shift+S` | 保存 / 另存为 |
 | `Esc` | 取消编辑/关闭弹层 |
@@ -127,6 +149,14 @@ git mergetool --tool=rdiff
 概览与统计：选项弹层可切换概览模式（标准 / A↔B / A↔C / B↔C）；统计弹层显示每个输入的行数、字节数、编码、行尾、两两相同/不同状态（二进制按原始字节）与对齐行差异数，合并会话额外显示冲突组、已解决/未解决与空白冲突计数。
 
 导出 HTML：`Ctrl+P` 或状态栏「导出 HTML」把当前对照写入系统临时目录的 `rdiff-diff-<pid>-<时间戳>.html`，再用系统默认浏览器打开；HTML 为自包含表格，文本经过转义，包含输入角色列、行号、细粒度/行级/冲突/空白样式，合并会话附带带来源/`m`/`?` 标记的输出列，供浏览器打印或另存 PDF。
+
+设置面板：`Ctrl+,`、命令栏「设置…」或 `--cs`/设置文件打开的分页设置包含：
+- 外观：主题（跟随系统/亮/暗）、界面语言（中文/English，切换立即生效）、字体族与字号（8–18 px，传入输入窗格、输出编辑器与折行缓存键）、7 个自定义颜色（`side_a`/`side_b`/`side_c`/`diff_bg`/`conflict_bg`/`current_bg`/`ws_delta_bg`，格式 `#RRGGBB` 或 `#RRGGBBAA`，留空恢复主题默认；亮/暗主题下覆盖均即时生效）。
+- 编辑：自动换行、行号、显示空白字符、高亮空白差异、输入窗格方向与 A/B/C 显示开关、Tab 宽度（1–16）、Tab 插入空格、自动缩进、自动复制选区、`.orig` 备份。
+- 差异与合并：忽略大小写/数字/C/C++ 注释、自动前进与延迟（±50 ms）、两文件/三路空白冲突默认来源、正则自动合并表达式与合并开始时运行开关。
+- 快捷键：列出全部可重绑的全局动作与当前按键；点击按键按钮后按下新组合即可捕获（Esc 取消），可单项恢复默认；修改写入设置并在重启 rdiff 后生效。输出编辑器内的编辑快捷键保持固定。
+- 最近与重置：查看最近输入/输出并可分别或全部清除；「恢复默认设置」（保留最近列表与配置文件路径）与「重置窗口与分栏」。
+- 字体族、字号存入 wrap 缓存键，修改后立即重新折行；自定义颜色通过 `Palette` 覆盖并同时适用于亮/暗主题。
 
 ## 配置
 
@@ -156,7 +186,16 @@ git mergetool --tool=rdiff
   "window_width": 0.0,
   "window_height": 0.0,
   "create_backup_files": true,
-  "auto_copy_selection": false
+  "auto_copy_selection": false,
+  "font_family": "",
+  "font_size": 13.0,
+  "tab_size": 4,
+  "replace_tabs": true,
+  "auto_indentation": true,
+  "language": "zh-CN",
+  "shortcuts": {},
+  "custom_colors": {},
+  "ignorable_cmdline_options": "-u;-query;-html;-abort"
 }
 ```
 
@@ -166,13 +205,19 @@ git mergetool --tool=rdiff
 - `white_space_2file_default` / `white_space_3file_default`：0 关闭、1=A、2=B、3=C；合并开始时对未解决空白冲突应用（`--qall` 关闭）。
 - 布局：`word_wrap` 自动换行、`show_line_numbers` 行号开关、`split_orientation`（`side_by_side` / `stacked`）、`pane_hidden`（A/B/C 隐藏标记）、`layout_output_ratio`（输出区高度占比 0.12–0.6，默认 0.28）、`layout_pane_ratios`（输入窗格相对宽/高比例，读取时归一化）、`window_width`/`window_height`（上次关闭时视口尺寸，0 使用默认 1320×880；最小 1000×640）。
 - `create_backup_files` 控制覆盖保存前的 `.orig` 备份（默认 `true`）；`auto_copy_selection` 控制选区自动复制（默认 `false`）。
+- `font_family`（空=主题等宽字体）/ `font_size`（8–18）/ `tab_size`（1–16）/ `replace_tabs` / `auto_indentation`：字体与输出编辑器 Tab/缩进行为；字号/字体族变化会使折行缓存失效并即时重排。
+- `language`：`zh-CN`（默认）或 `en`；设置面板切换立即生效；`rust-i18n` 词典位于 `crates/rdiff/locales/{zh-CN,en}.yml`（中文源文案作为回退键，英文词典覆盖全部界面文案）。
+- `custom_colors`：颜色键到 `#RRGGBB`/`#RRGGBBAA` 的映射（`side_a`/`side_b`/`side_c`/`diff_bg`/`conflict_bg`/`current_bg`/`ws_delta_bg`）；无效值忽略，留空恢复主题默认。
+- `shortcuts`：动作 id 到按键字符串的覆盖（如 `{"save":"ctrl-alt-s"}`）；可用动作 id 由设置面板快捷键页列出（`save`、`save_as`、`open`、`reload`、`paste_input`、`next_delta`、`prev_delta`、`next_conflict`、`prev_conflict`、`next_unsolved`、`prev_unsolved`、`choose_a`/`b`/`c`、`edit_line`、`copy_line`、`auto_solve`、`cancel`、`current_delta`、`first_delta`、`last_delta`、`open_find`、`find_next`、`find_prev`、`print_html`、`open_settings`）；启动时在 `Rdiff` 上下文用 `cx.bind_keys` 生成绑定，不调用 `clear_key_bindings`。
+- `ignorable_cmdline_options`：默认 `-u;-query;-html;-abort`；分号分隔的未知 CLI 参数被忽略。
+- 设置面板「恢复默认设置」会重置所有偏好字段，但保留 `recent_inputs`/`recent_outputs` 与当前配置文件路径（最近列表可在同页单独清除）。
 
 ## 限制（v1 未包含）
 
 - 目录比较/合并、历史/日志自动合并、预处理命令（sed 等）、KIO/远程访问、资源管理器集成。
 - 无原生打印对话框：`Ctrl+P`/「导出 HTML」生成临时 HTML 并由默认浏览器打开打印/存 PDF；物理打印未自动化验证。
 - 二进制文件仅支持相同字节直接复制（`--auto`）或提示差异，不提供二进制 diff/合并。
-- 界面文字为中文；`--L1/--L2/--L3` 别名照常显示。
+- 界面支持中文（默认）/English（设置面板或 `--cs Language=en` 切换）；`--help` 和部分底层 I/O/正则错误文案保持中文。
 - `ignore_comments` 为词法级注释剥离（不解析原始字符串字面量/预处理续行等极端 C 语法）。
 - 编码列表基于 WHATWG `encoding_rs`：不支持 UTF-32；手动编码标签按 encoding_rs 接受的标签解析。
 - Linux/macOS 未实测。

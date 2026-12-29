@@ -159,6 +159,7 @@ pub struct InputWrapStore {
     pub visible: [bool; 3],
     pub side_versions: [u64; 3],
     pub side_widths: [f32; 3],
+    pub side_font_keys: [u64; 3],
     pub side_counts: [Vec<u16>; 3],
     pub side_content_widths: [f32; 3],
     pub metrics: RowMetrics,
@@ -173,6 +174,7 @@ impl InputWrapStore {
             visible: [true; 3],
             side_versions: [0; 3],
             side_widths: [-1.0; 3],
+            side_font_keys: [0; 3],
             side_counts: [Vec::new(), Vec::new(), Vec::new()],
             side_content_widths: [0.0; 3],
             metrics: RowMetrics::uniform(rows),
@@ -213,6 +215,7 @@ impl InputWrapStore {
 
     pub fn invalidate_widths(&mut self) {
         self.side_widths = [-1.0; 3];
+        self.side_font_keys = [0; 3];
     }
 }
 
@@ -223,6 +226,7 @@ pub struct OutputWrapStore {
     pub data_version: u64,
     pub wrap: bool,
     pub width: f32,
+    pub font_key: u64,
     pub version: u64,
     pub counts: Vec<u16>,
     pub content_width: f32,
@@ -235,6 +239,7 @@ impl OutputWrapStore {
             data_version: 1,
             wrap: false,
             width: -1.0,
+            font_key: 0,
             version: 0,
             counts: Vec::new(),
             content_width: 0.0,
@@ -256,6 +261,7 @@ impl OutputWrapStore {
 
     pub fn invalidate(&mut self) {
         self.width = -1.0;
+        self.font_key = 0;
         self.version = 0;
     }
 }

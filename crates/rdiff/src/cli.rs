@@ -17,6 +17,12 @@ pub struct Cli {
     pub l3: Option<String>,
     /// `-L/--fname` aliases in order.
     pub labels: Vec<String>,
+    /// `--config <file>` alternate JSON settings for this invocation.
+    pub config: Option<PathBuf>,
+    /// `--cs Key=Value` overrides in command-line order.
+    pub cs: Vec<String>,
+    /// `--confighelp`: print configuration keys/values and exit.
+    pub confighelp: bool,
     pub help: bool,
     pub version: bool,
 }
@@ -41,6 +47,9 @@ rdiff — 原生 2/3 文件 diff 与三路 merge 工具（KDiff3 风格）
   --qall                  不自动解决冲突（关闭合并开始时的自动解决）
   --L1/--L2/--L3 <别名>   替换输入 A/B/C 的显示名称
   -L, --fname <别名>      依次替换输入显示名称（可重复）
+  --cs <键=值>            临时覆盖配置（可重复，如 --cs WhiteSpace3FileMergeDefault=C）
+  --config <文件>         本次运行改用指定 JSON 设置文件
+  --confighelp            列出配置键、当前值与说明后退出
   -h, --help              显示帮助
   -V, --version           显示版本
 
@@ -85,7 +94,38 @@ fn need_value(
         .ok_or_else(|| format!("选项 {option} 缺少参数"))
 }
 
+/// Find `--config <file>` / `--config=<file>` without validating the rest of
+/// the command line (used to load configurable ignorable options).
+pub fn scan_config_path(args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut config = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--config" {
+            index += 1;
+            let value = args
+                .get(index)
+                .ok_or_else(|| "选项 --config 缺少参数".to_owned())?;
+            config = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix("--config=") {
+            config = Some(PathBuf::from(value));
+        }
+        index += 1;
+    }
+    Ok(config)
+}
+
+#[cfg(test)]
 pub fn parse(args: &[String]) -> Result<Cli, String> {
+    parse_with_ignorable(args, &[])
+}
+
+/// Parse with a list of unknown options that are accepted and ignored
+/// (`ignorable_cmdline_options`).
+pub fn parse_with_ignorable(args: &[String], ignorable: &[String]) -> Result<Cli, String> {
     let mut cli = Cli::default();
     let mut positionals: Vec<PathBuf> = Vec::new();
     let mut index = 0usize;
@@ -127,6 +167,15 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 let value = need_value(args, &mut index, inline, name)?;
                 cli.labels.push(value);
             }
+            "--config" => {
+                let value = need_value(args, &mut index, inline, name)?;
+                cli.config = Some(PathBuf::from(value));
+            }
+            "--cs" => {
+                let value = need_value(args, &mut index, inline, name)?;
+                cli.cs.push(value);
+            }
+            "--confighelp" => cli.confighelp = true,
             "-h" | "--help" => cli.help = true,
             "-V" | "--version" => cli.version = true,
             "--" => {
@@ -134,14 +183,16 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 break;
             }
             other if other.starts_with('-') && other != "-" => {
-                return Err(format!("未知选项: {other}"));
+                if !ignorable.iter().any(|item| item == other || item == arg) {
+                    return Err(format!("未知选项: {other}"));
+                }
             }
             _ => positionals.push(PathBuf::from(arg)),
         }
         index += 1;
     }
 
-    if cli.help || cli.version {
+    if cli.help || cli.version || cli.confighelp {
         return Ok(cli);
     }
 
@@ -345,5 +396,47 @@ mod tests {
         assert!(help.help);
         let version = parse(&args(&["-V"])).unwrap();
         assert!(version.version);
+    }
+
+    #[test]
+    fn parses_config_cs_and_confighelp() {
+        let cli = parse(&args(&[
+            "--config",
+            "alt.json",
+            "--cs",
+            "IgnoreCase=true",
+            "--cs=WhiteSpace3FileMergeDefault=C",
+            "--confighelp",
+        ]))
+        .unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("alt.json")));
+        assert_eq!(
+            cli.cs,
+            vec![
+                "IgnoreCase=true".to_owned(),
+                "WhiteSpace3FileMergeDefault=C".to_owned()
+            ]
+        );
+        assert!(cli.confighelp);
+        assert_eq!(
+            scan_config_path(&args(&["a", "--config=cfg.json", "b"])).unwrap(),
+            Some(PathBuf::from("cfg.json"))
+        );
+        assert_eq!(scan_config_path(&args(&["a", "b"])).unwrap(), None);
+        assert!(parse(&args(&["--cs"])).is_err());
+        assert!(parse(&args(&["--config"])).is_err());
+    }
+
+    #[test]
+    fn ignorable_options_are_skipped_only_when_listed() {
+        let ignorable = vec!["-u".to_owned(), "-query".to_owned()];
+        let cli =
+            parse_with_ignorable(&args(&["-u", "-query", "a.txt", "b.txt"]), &ignorable).unwrap();
+        assert_eq!(
+            cli.files,
+            vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]
+        );
+        assert!(parse_with_ignorable(&args(&["-html", "a", "b"]), &ignorable).is_err());
+        assert!(parse_with_ignorable(&args(&["--nope", "a", "b"]), &ignorable).is_err());
     }
 }

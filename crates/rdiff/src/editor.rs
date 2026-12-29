@@ -559,6 +559,21 @@ impl OutputEditor {
         self.replace_range(doc, start, end, "\n", false)
     }
 
+    /// Insert a newline followed by `indent` (auto-indentation on Enter).
+    pub fn insert_newline_with_indent(
+        &mut self,
+        doc: &mut MergeDoc,
+        indent: &str,
+    ) -> Result<bool, EditorError> {
+        if indent.is_empty() {
+            return self.insert_newline(doc);
+        }
+        let start = self.anchor;
+        let end = self.cursor;
+        let text = format!("\n{indent}");
+        self.replace_range(doc, start, end, &text, false)
+    }
+
     pub fn delete_selection(&mut self, doc: &mut MergeDoc) -> Result<bool, EditorError> {
         if !self.has_selection() {
             return Ok(false);

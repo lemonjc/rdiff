@@ -23,10 +23,10 @@ use gpui_kit::{
 };
 use rdiff_core::{AlignAnchor, GlobalScope, GroupKind, Side, TextEncoding, validate_anchors};
 
-use crate::editor::{EditorError, EditorPos, OutputEditor};
+use crate::editor::{EditorError, EditorPos, OutputEditor, clamp_col};
 use crate::row_metrics::{InputWrapStore, OutputWrapStore};
 use crate::search::{OutputRowMatches, SearchHit, SearchTarget, SideRowMatches};
-use crate::session::{InputSlot, LineEndingChoice, OutputEncodingChoice, Session};
+use crate::session::{InputOrigin, InputSlot, LineEndingChoice, OutputEncodingChoice, Session};
 use crate::settings::{Settings, SplitOrientation, ThemePref};
 use crate::ui::paint::{self, Palette, ROW_HEIGHT};
 use crate::view_model::{InputModel, OutputModel, OverviewMode, row_line};
@@ -64,17 +64,105 @@ mod actions {
             OutputRedo,
             OutputLineBelow,
             OutputDeleteLine,
+            OutputTab,
             CurrentDelta,
             FirstDelta,
             LastDelta,
             OpenFind,
             FindNext,
             FindPrev,
-            PrintHtml
+            PrintHtml,
+            OpenSettings
         ]
     );
 }
 use actions::*;
+
+/// Look up `key` in the requested locale (source Chinese text is the key).
+fn translate(locale: &str, key: &str) -> String {
+    rust_i18n::t!(key, locale = locale).to_string()
+}
+
+fn translate_args(locale: &str, key: &str, args: &[(&str, &str)]) -> String {
+    let mut text = translate(locale, key);
+    for (name, value) in args {
+        text = text.replace(&format!("%{{{name}}}"), value);
+    }
+    text
+}
+
+fn visual_column(prefix: &str, tab_size: usize) -> usize {
+    let tab_size = tab_size.max(1);
+    let mut col = 0usize;
+    for ch in prefix.chars() {
+        if ch == '\t' {
+            col += tab_size - col % tab_size;
+        } else {
+            col += 1;
+        }
+    }
+    col
+}
+
+fn shortcut_action(id: &str) -> Option<Box<dyn gpui_kit::Action>> {
+    Some(match id {
+        "save" => Box::new(Save),
+        "save_as" => Box::new(SaveAs),
+        "open" => Box::new(Open),
+        "reload" => Box::new(Reload),
+        "paste_input" => Box::new(PasteInput),
+        "next_delta" => Box::new(NextDelta),
+        "prev_delta" => Box::new(PrevDelta),
+        "next_conflict" => Box::new(NextConflict),
+        "prev_conflict" => Box::new(PrevConflict),
+        "next_unsolved" => Box::new(NextUnsolved),
+        "prev_unsolved" => Box::new(PrevUnsolved),
+        "choose_a" => Box::new(ChooseA),
+        "choose_b" => Box::new(ChooseB),
+        "choose_c" => Box::new(ChooseC),
+        "edit_line" => Box::new(EditLine),
+        "copy_line" => Box::new(CopyLine),
+        "auto_solve" => Box::new(AutoSolve),
+        "cancel" => Box::new(Cancel),
+        "current_delta" => Box::new(CurrentDelta),
+        "first_delta" => Box::new(FirstDelta),
+        "last_delta" => Box::new(LastDelta),
+        "open_find" => Box::new(OpenFind),
+        "find_next" => Box::new(FindNext),
+        "find_prev" => Box::new(FindPrev),
+        "print_html" => Box::new(PrintHtml),
+        "open_settings" => Box::new(OpenSettings),
+        _ => return None,
+    })
+}
+
+fn shortcut_bindings(settings: &Settings, cx: &App) -> Vec<KeyBinding> {
+    let context = std::rc::Rc::new(
+        gpui_kit::KeyBindingContextPredicate::parse("Rdiff").expect("valid Rdiff shortcut context"),
+    );
+    let mut bindings = Vec::new();
+    for (def, keystroke) in crate::shortcuts::shortcut_specs(&settings.shortcuts) {
+        let Some(action) = shortcut_action(def.id) else {
+            continue;
+        };
+        let binding = KeyBinding::load(&keystroke, action, Some(context.clone()), false, None, cx)
+            .or_else(|_| {
+                let fallback = shortcut_action(def.id).expect("known shortcut action");
+                KeyBinding::load(
+                    def.default,
+                    fallback,
+                    Some(context.clone()),
+                    false,
+                    None,
+                    cx,
+                )
+            });
+        if let Ok(binding) = binding {
+            bindings.push(binding);
+        }
+    }
+    bindings
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitKind {
@@ -112,6 +200,35 @@ enum Picker {
     OutputEncoding,
     OutputLineEnding,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    Appearance,
+    Editor,
+    DiffMerge,
+    Shortcuts,
+    Recent,
+}
+
+const COLOR_KEYS: [&str; 7] = [
+    "side_a",
+    "side_b",
+    "side_c",
+    "diff_bg",
+    "conflict_bg",
+    "current_bg",
+    "ws_delta_bg",
+];
+
+const COLOR_LABELS: [&str; 7] = [
+    "A 颜色",
+    "B 颜色",
+    "C 颜色",
+    "差异背景",
+    "冲突背景",
+    "当前组高亮",
+    "空白差异高亮",
+];
 
 #[derive(Clone, Debug)]
 enum PendingAction {
@@ -160,6 +277,7 @@ enum Modal {
     ConfirmModified(PendingAction),
     ConfirmLineEnding { path: PathBuf, close_after: bool },
     Stats,
+    Settings,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -204,6 +322,15 @@ pub struct RdiffApp {
     find_hits: Vec<SearchHit>,
     find_index: Option<usize>,
     _find_subscription: Option<Vec<Subscription>>,
+    settings_tab: SettingsTab,
+    settings_font_input: Entity<InputState>,
+    settings_font_size_input: Entity<InputState>,
+    settings_tab_size_input: Entity<InputState>,
+    settings_regex_input: Entity<InputState>,
+    settings_color_inputs: [Entity<InputState>; 7],
+    capturing_shortcut: Option<String>,
+    _keystroke_interceptor: Option<Subscription>,
+    _settings_subscriptions: Vec<Subscription>,
     find_side_matches: [Rc<SideRowMatches>; 3],
     find_output_matches: Rc<OutputRowMatches>,
     last_auto_copy_input: Option<(usize, usize)>,
@@ -243,25 +370,8 @@ impl RdiffApp {
         focus.focus(window, cx);
         crate::ui::apply_theme(settings.theme, window, cx);
         window.set_window_title("rdiff");
-        cx.bind_keys([
-            KeyBinding::new("ctrl-s", Save, None),
-            KeyBinding::new("ctrl-shift-s", SaveAs, None),
-            KeyBinding::new("ctrl-o", Open, None),
-            KeyBinding::new("f5", Reload, None),
-            KeyBinding::new("ctrl-v", PasteInput, None),
-            KeyBinding::new("f8", NextDelta, None),
-            KeyBinding::new("shift-f8", PrevDelta, None),
-            KeyBinding::new("f6", NextConflict, None),
-            KeyBinding::new("shift-f6", PrevConflict, None),
-            KeyBinding::new("f7", NextUnsolved, None),
-            KeyBinding::new("shift-f7", PrevUnsolved, None),
-            KeyBinding::new("alt-1", ChooseA, None),
-            KeyBinding::new("alt-2", ChooseB, None),
-            KeyBinding::new("alt-3", ChooseC, None),
-            KeyBinding::new("f2", EditLine, None),
-            KeyBinding::new("ctrl-shift-c", CopyLine, None),
-            KeyBinding::new("ctrl-m", AutoSolve, None),
-            KeyBinding::new("escape", Cancel, None),
+        let mut bindings = shortcut_bindings(&settings, &*cx);
+        bindings.extend([
             KeyBinding::new("ctrl-a", OutputSelectAll, Some("OutputEditor")),
             KeyBinding::new("ctrl-c", OutputCopy, Some("OutputEditor")),
             KeyBinding::new("ctrl-x", OutputCut, Some("OutputEditor")),
@@ -271,14 +381,9 @@ impl RdiffApp {
             KeyBinding::new("ctrl-y", OutputRedo, Some("OutputEditor")),
             KeyBinding::new("ctrl-enter", OutputLineBelow, Some("OutputEditor")),
             KeyBinding::new("ctrl-d", OutputDeleteLine, Some("OutputEditor")),
-            KeyBinding::new("ctrl-space", CurrentDelta, None),
-            KeyBinding::new("ctrl-home", FirstDelta, None),
-            KeyBinding::new("ctrl-end", LastDelta, None),
-            KeyBinding::new("ctrl-f", OpenFind, None),
-            KeyBinding::new("f3", FindNext, None),
-            KeyBinding::new("shift-f3", FindPrev, None),
-            KeyBinding::new("ctrl-p", PrintHtml, None),
+            KeyBinding::new("tab", OutputTab, Some("OutputEditor")),
         ]);
+        cx.bind_keys(bindings);
 
         let show_whitespace_chars = settings.show_whitespace_chars;
         let highlight_whitespace_delta = settings.highlight_whitespace_delta;
@@ -292,11 +397,12 @@ impl RdiffApp {
             session.merge_active(),
             session.doc.as_ref(),
         ));
+        let conflict_label = translate(&settings.language, "«合并冲突»");
         let output_model = if session.merge_active() {
             session
                 .doc
                 .as_ref()
-                .map(|doc| Rc::new(OutputModel::build(doc)))
+                .map(|doc| Rc::new(OutputModel::build_with_placeholder(doc, &conflict_label)))
         } else {
             None
         };
@@ -311,15 +417,139 @@ impl RdiffApp {
         input_metrics.borrow_mut().show_line_numbers = show_line_numbers;
         output_metrics.borrow_mut().wrap = word_wrap;
 
+        let language = settings.language.clone();
         let regex_value = settings.regex_auto_merge.clone();
         let regex_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("正则自动合并（整行匹配）")
+                .placeholder(translate(&language, "正则自动合并（整行匹配）"))
+                .default_value(regex_value.clone())
+        });
+        let encoding_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(translate(&language, "编码标签，如 gbk / shift_jis"))
+        });
+        let find_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(translate(&language, "查找文本（Ctrl+F）"))
+        });
+        let settings_font_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(translate(&language, "字体族（留空沿用主题字体）"))
+                .default_value(settings.font_family.clone())
+        });
+        let settings_font_size_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(translate(&language, "字号 8–18"))
+                .default_value(settings.font_size().to_string())
+        });
+        let settings_tab_size_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(translate(&language, "Tab 宽度 1–16"))
+                .default_value(settings.tab_size.to_string())
+        });
+        let settings_regex_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(translate(&language, "正则自动合并（整行匹配）"))
                 .default_value(regex_value)
         });
-        let encoding_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("编码标签，如 gbk / shift_jis"));
-        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("查找文本（Ctrl+F）"));
+        let color_values =
+            COLOR_KEYS.map(|key| settings.custom_colors.get(key).cloned().unwrap_or_default());
+        let settings_color_inputs: [Entity<InputState>; 7] = std::array::from_fn(|idx| {
+            let value = color_values[idx].clone();
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("#RRGGBB")
+                    .default_value(value)
+            })
+        });
+
+        let font_family_sub = cx.observe(&settings_font_input, |this, input, cx| {
+            let value = input.read(cx).value().trim().to_owned();
+            if this.settings.font_family != value {
+                this.settings.font_family = value;
+                this.settings.save();
+                cx.notify();
+            }
+        });
+        let font_size_sub = cx.observe(&settings_font_size_input, |this, input, cx| {
+            let value = input.read(cx).value().trim().parse::<f32>();
+            if let Ok(value) = value
+                && value.is_finite()
+                && (8.0..=18.0).contains(&value)
+                && (this.settings.font_size - value).abs() > f32::EPSILON
+            {
+                this.settings.font_size = value;
+                this.settings.save();
+                cx.notify();
+            }
+        });
+        let tab_size_sub = cx.observe(&settings_tab_size_input, |this, input, cx| {
+            let value = input.read(cx).value().trim().parse::<u8>();
+            if let Ok(value) = value
+                && (1..=16).contains(&value)
+                && this.settings.tab_size != value
+            {
+                this.settings.tab_size = value;
+                this.settings.save();
+                cx.notify();
+            }
+        });
+        let regex_sub = cx.observe(&settings_regex_input, |this, input, cx| {
+            let value = input.read(cx).value().to_string();
+            if value == this.settings.regex_auto_merge {
+                return;
+            }
+            if !value.is_empty() && rdiff_core::validate_regex(&value).is_err() {
+                return;
+            }
+            this.settings.regex_auto_merge = value;
+            this.settings.save();
+            cx.notify();
+        });
+        let color_subs: Vec<Subscription> = (0..COLOR_KEYS.len())
+            .map(|idx| {
+                let entity = settings_color_inputs[idx].clone();
+                cx.observe(&entity, move |this, input, cx| {
+                    let raw = input.read(cx).value().trim().to_string();
+                    if raw.is_empty() {
+                        if this
+                            .settings
+                            .custom_colors
+                            .remove(COLOR_KEYS[idx])
+                            .is_some()
+                        {
+                            this.settings.save();
+                            cx.notify();
+                        }
+                    } else if paint::parse_hex_color(&raw).is_some() {
+                        let normalized = raw.to_ascii_uppercase();
+                        if this.settings.custom_colors.get(COLOR_KEYS[idx]) != Some(&normalized) {
+                            this.settings
+                                .custom_colors
+                                .insert(COLOR_KEYS[idx].to_owned(), normalized);
+                            this.settings.save();
+                            cx.notify();
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut settings_subscriptions =
+            vec![font_family_sub, font_size_sub, tab_size_sub, regex_sub];
+        settings_subscriptions.extend(color_subs);
+
+        let capture_weak = cx.weak_entity();
+        let keystroke_interceptor = cx.intercept_keystrokes(move |event, _window, cx| {
+            let Some(entity) = capture_weak.upgrade() else {
+                return;
+            };
+            if entity.read(cx).capturing_shortcut.is_none() {
+                return;
+            }
+            cx.stop_propagation();
+            entity.update(cx, |this, cx| {
+                this.handle_captured_keystroke(&event.keystroke, cx)
+            });
+        });
         let mut app = Self {
             focus,
             session,
@@ -352,6 +582,15 @@ impl RdiffApp {
             find_hits: Vec::new(),
             find_index: None,
             _find_subscription: None,
+            settings_tab: SettingsTab::Appearance,
+            settings_font_input,
+            settings_font_size_input,
+            settings_tab_size_input,
+            settings_regex_input,
+            settings_color_inputs,
+            capturing_shortcut: None,
+            _keystroke_interceptor: Some(keystroke_interceptor),
+            _settings_subscriptions: settings_subscriptions,
             find_side_matches: std::array::from_fn(|_| Rc::new(Vec::new())),
             find_output_matches: Rc::new(Vec::new()),
             last_auto_copy_input: None,
@@ -434,12 +673,15 @@ impl RdiffApp {
                 self.selection_anchor = None;
                 let count = self.manual_anchors.len();
                 self.recompute_alignment(cx);
-                self.toast = Some(format!("已添加手动对齐（共 {count} 个）并重新计算"));
+                self.toast = Some(self.trf(
+                    "已添加手动对齐（共 %{count} 个）并重新计算",
+                    &[("count", &count.to_string())],
+                ));
             }
             PendingAction::ManualClear => {
                 self.manual_anchors.clear();
                 self.recompute_alignment(cx);
-                self.toast = Some("已清除手动对齐并重新计算".to_owned());
+                self.toast = Some(self.tr("已清除手动对齐并重新计算"));
             }
             PendingAction::GlobalChoose(side, scope) => {
                 if let Some(doc) = self.session.doc.as_mut() {
@@ -462,9 +704,15 @@ impl RdiffApp {
                         self.mark_unsaved();
                         self.sync_models(cx);
                         self.reset_editor_for_doc();
-                        self.toast = Some(format!("正则自动合并：已解决 {count} 个冲突组"));
+                        self.toast = Some(self.trf(
+                            "正则自动合并：已解决 %{count} 个冲突组",
+                            &[("count", &count.to_string())],
+                        ));
                     }
-                    Err(err) => self.toast = Some(format!("正则无效：{err}")),
+                    Err(err) => {
+                        self.toast =
+                            Some(self.trf("正则无效：%{err}", &[("err", &err.to_string())]))
+                    }
                 }
             }
             PendingAction::ResetAuto => {
@@ -474,7 +722,7 @@ impl RdiffApp {
                 self.mark_unsaved();
                 self.sync_models(cx);
                 self.reset_editor_for_doc();
-                self.toast = Some("已自动解决所有简单冲突".to_owned());
+                self.toast = Some(self.tr("已自动解决所有简单冲突"));
             }
             PendingAction::DeltasToConflicts => {
                 if let Some(doc) = self.session.doc.as_mut() {
@@ -483,14 +731,14 @@ impl RdiffApp {
                 self.mark_unsaved();
                 self.sync_models(cx);
                 self.reset_editor_for_doc();
-                self.toast = Some("所有差异已设为冲突".to_owned());
+                self.toast = Some(self.tr("所有差异已设为冲突"));
             }
             PendingAction::ApplyDiffOptions { settings } => {
                 self.settings = *settings;
                 self.settings.save();
                 self.session.options = self.settings.diff_options();
                 self.recompute_alignment(cx);
-                self.toast = Some("差异选项已应用并重新计算".to_owned());
+                self.toast = Some(self.tr("差异选项已应用并重新计算"));
             }
             PendingAction::Reload => self.reload_inputs_now(window, cx),
             PendingAction::ToggleMerge => self.toggle_merge_now(window, cx),
@@ -529,11 +777,14 @@ impl RdiffApp {
                     self.recompute_alignment(cx);
                     self.refresh_lines();
                     self.toast = Some(if had_errors {
-                        format!("已按 {label} 重新解码（部分字节无法映射）")
+                        self.trf(
+                            "已按 %{label} 重新解码（部分字节无法映射）",
+                            &[("label", label)],
+                        )
                     } else if encoding.is_some() {
-                        format!("已按 {label} 手动重新解码")
+                        self.trf("已按 %{label} 手动重新解码", &[("label", label)])
                     } else {
-                        format!("已恢复自动检测：{label}")
+                        self.trf("已恢复自动检测：%{label}", &[("label", label)])
                     });
                 }
             }
@@ -551,9 +802,12 @@ impl RdiffApp {
                     self.mark_unsaved();
                     self.sync_models(cx);
                     self.reset_editor_for_doc();
-                    self.toast = Some(format!("已拆分差异组（新增 {splits} 个分组）"));
+                    self.toast = Some(self.trf(
+                        "已拆分差异组（新增 %{count} 个分组）",
+                        &[("count", &splits.to_string())],
+                    ));
                 } else {
-                    self.toast = Some("选区边界不在分组内部，无需拆分".to_owned());
+                    self.toast = Some(self.tr("选区边界不在分组内部，无需拆分"));
                 }
             }
             PendingAction::JoinDiff {
@@ -570,13 +824,28 @@ impl RdiffApp {
                     self.mark_unsaved();
                     self.sync_models(cx);
                     self.reset_editor_for_doc();
-                    self.toast = Some("已合并所选分组为未解决冲突".to_owned());
+                    self.toast = Some(self.tr("已合并所选分组为未解决冲突"));
                 } else {
-                    self.toast = Some("请选择跨多个合并组的行范围".to_owned());
+                    self.toast = Some(self.tr("请选择跨多个合并组的行范围"));
                 }
             }
         }
         cx.notify();
+    }
+
+    fn tr(&self, key: &str) -> String {
+        translate(&self.settings.language, key)
+    }
+
+    fn trf(&self, key: &str, args: &[(&str, &str)]) -> String {
+        translate_args(&self.settings.language, key, args)
+    }
+
+    fn ui_font_family(&self, cx: &Context<Self>) -> SharedString {
+        self.settings
+            .font_family()
+            .map(SharedString::from)
+            .unwrap_or_else(|| cx.theme().mono_font_family.clone())
     }
 
     fn mark_unsaved(&mut self) {
@@ -649,11 +918,12 @@ impl RdiffApp {
             self.session.merge_active(),
             self.session.doc.as_ref(),
         ));
+        let conflict_label = self.tr("«合并冲突»");
         self.output_model = if self.session.merge_active() {
             self.session
                 .doc
                 .as_ref()
-                .map(|doc| Rc::new(OutputModel::build(doc)))
+                .map(|doc| Rc::new(OutputModel::build_with_placeholder(doc, &conflict_label)))
         } else {
             None
         };
@@ -806,7 +1076,7 @@ impl RdiffApp {
         };
         let paths: Vec<PathBuf> = state.slots.iter().flatten().cloned().collect();
         if paths.is_empty() {
-            self.toast = Some("请至少选择一个输入文件".to_owned());
+            self.toast = Some(self.tr("请至少选择一个输入文件"));
             cx.notify();
             return;
         }
@@ -945,7 +1215,7 @@ impl RdiffApp {
             window,
             cx,
             None,
-            Some(format!("已清空输入 {}", slot_letter(side))),
+            Some(self.trf("已清空输入 %{slot}", &[("slot", slot_letter(side))])),
         );
     }
 
@@ -959,7 +1229,7 @@ impl RdiffApp {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.toast = Some("剪贴板没有可粘贴的文本".to_owned());
+            self.toast = Some(self.tr("剪贴板没有可粘贴的文本"));
             cx.notify();
             return;
         };
@@ -968,13 +1238,13 @@ impl RdiffApp {
         if len == 0 {
             self.session.merge = false;
         }
-        let slot = InputSlot::from_memory(&text, "剪贴板文本");
+        let slot = InputSlot::from_memory(&text, self.tr("剪贴板文本"));
         self.request(
             PendingAction::SetInput {
                 side: Some(target),
                 slot: Box::new(slot),
                 remember: None,
-                toast: Some("已粘贴剪贴板文本为输入".to_owned()),
+                toast: Some(self.tr("已粘贴剪贴板文本为输入")),
             },
             window,
             cx,
@@ -1012,7 +1282,7 @@ impl RdiffApp {
         }
         let paths: Vec<PathBuf> = raw_paths.iter().take(3).cloned().collect();
         if raw_paths.len() > 3 {
-            self.toast = Some("一次最多使用前三个文件".to_owned());
+            self.toast = Some(self.tr("一次最多使用前三个文件"));
         }
         if paths.len() == 1 {
             // Drop a single file onto the active slot.
@@ -1069,7 +1339,7 @@ impl RdiffApp {
             return;
         }
         if self.session.inputs.is_empty() {
-            self.toast = Some("没有可重载的输入".to_owned());
+            self.toast = Some(self.tr("没有可重载的输入"));
             cx.notify();
             return;
         }
@@ -1080,10 +1350,16 @@ impl RdiffApp {
         let (reloaded, skipped, errors) = self.session.reload_inputs();
         let mut parts = Vec::new();
         if reloaded > 0 {
-            parts.push(format!("已重载 {reloaded} 个文件"));
+            parts.push(self.trf(
+                "已重载 %{count} 个文件",
+                &[("count", &reloaded.to_string())],
+            ));
         }
         if skipped > 0 {
-            parts.push(format!("跳过 {skipped} 个内存输入"));
+            parts.push(self.trf(
+                "跳过 %{count} 个内存输入",
+                &[("count", &skipped.to_string())],
+            ));
         }
         parts.extend(errors);
         self.manual_anchors.clear();
@@ -1105,7 +1381,7 @@ impl RdiffApp {
             return;
         }
         if self.session.inputs.len() < 2 || self.session.is_binary {
-            self.toast = Some("需要两个文本输入才能切换合并视图".to_owned());
+            self.toast = Some(self.tr("需要两个文本输入才能切换合并视图"));
             cx.notify();
             return;
         }
@@ -1115,11 +1391,10 @@ impl RdiffApp {
     fn toggle_merge_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.session.merge = !self.session.merge;
         let message = if self.session.merge {
-            "已切换到合并视图"
+            self.tr("已切换到合并视图")
         } else {
-            "已切换到 diff 视图"
-        }
-        .to_owned();
+            self.tr("已切换到 diff 视图")
+        };
         if !self.session.merge {
             self.focus.focus(window, cx);
         }
@@ -1376,11 +1651,13 @@ impl RdiffApp {
             .as_ref()
             .and_then(|doc| crate::editor::row_text(doc, &rows, row))
             .unwrap_or_default();
-        let family = cx.theme().mono_font_family.clone();
+        let family = self.ui_font_family(cx);
+        let font_size = self.settings.font_size();
         let col = if self.word_wrap {
             let wrap_width = paint::output_wrap_width(bounds.size.width.as_f32());
             paint::wrapped_col_for_point(
                 &family,
+                font_size,
                 &text,
                 px(wrap_width),
                 rel_y_in_row,
@@ -1388,7 +1665,7 @@ impl RdiffApp {
                 window,
             )
         } else {
-            paint::col_for_x(&family, &text, rel_x, window)
+            paint::col_for_x(&family, font_size, &text, rel_x, window)
         };
         Some(EditorPos { row, col })
     }
@@ -1513,9 +1790,9 @@ impl RdiffApp {
             cursor += direction as i64;
         }
         self.toast = Some(if direction > 0 {
-            "已到最后一个差异".to_owned()
+            self.tr("已到最后一个差异")
         } else {
-            "已到第一个差异".to_owned()
+            self.tr("已到第一个差异")
         });
         cx.notify();
     }
@@ -1561,7 +1838,7 @@ impl RdiffApp {
         if let Some(group) = target {
             self.select_group(group, cx);
         } else {
-            self.toast = Some("没有更多冲突".to_owned());
+            self.toast = Some(self.tr("没有更多冲突"));
         }
         cx.notify();
     }
@@ -1625,7 +1902,7 @@ impl RdiffApp {
             }
         };
         match outcome {
-            None => self.toast = Some("当前组没有可选择的差异".to_owned()),
+            None => self.toast = Some(self.tr("当前组没有可选择的差异")),
             Some(resolved) => {
                 self.mark_unsaved();
                 self.sync_models(cx);
@@ -1665,12 +1942,12 @@ impl RdiffApp {
     fn apply_regex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pattern = self.regex_input.read(cx).value().to_string();
         if pattern.trim().is_empty() {
-            self.toast = Some("请输入正则表达式".to_owned());
+            self.toast = Some(self.tr("请输入正则表达式"));
             cx.notify();
             return;
         }
         if let Err(err) = rdiff_core::validate_regex(&pattern) {
-            self.toast = Some(format!("正则无效：{err}"));
+            self.toast = Some(self.trf("正则无效：%{err}", &[("err", &err.to_string())]));
             cx.notify();
             return;
         }
@@ -1698,7 +1975,7 @@ impl RdiffApp {
 
     fn add_manual_anchor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((start, end)) = self.selection else {
-            self.toast = Some("请先在输入窗格选择行范围（Shift+点击扩展）".to_owned());
+            self.toast = Some(self.tr("请先在输入窗格选择行范围（Shift+点击扩展）"));
             cx.notify();
             return;
         };
@@ -1721,8 +1998,9 @@ impl RdiffApp {
             }
             if !found {
                 let label = slot_letter(side);
-                self.toast = Some(format!(
-                    "所选范围不包含 {label} 的行，请选择覆盖全部输入行的连续范围"
+                self.toast = Some(self.trf(
+                    "所选范围不包含 %{label} 的行，请选择覆盖全部输入行的连续范围",
+                    &[("label", label)],
                 ));
                 cx.notify();
                 return;
@@ -2327,7 +2605,7 @@ impl RdiffApp {
         let Some(row) = (0..self.model.rows.len())
             .find(|row| self.model.changed[*row] || self.model.conflict[*row])
         else {
-            self.toast = Some("没有差异".to_owned());
+            self.toast = Some(self.tr("没有差异"));
             cx.notify();
             return;
         };
@@ -2341,7 +2619,7 @@ impl RdiffApp {
             .rev()
             .find(|row| self.model.changed[*row] || self.model.conflict[*row])
         else {
-            self.toast = Some("没有差异".to_owned());
+            self.toast = Some(self.tr("没有差异"));
             cx.notify();
             return;
         };
@@ -2368,7 +2646,7 @@ impl RdiffApp {
                 .find(|row| self.model.changed[*row] || self.model.conflict[*row])
         };
         let Some(row) = target else {
-            self.toast = Some("当前没有差异".to_owned());
+            self.toast = Some(self.tr("当前没有差异"));
             cx.notify();
             return;
         };
@@ -2487,6 +2765,274 @@ impl RdiffApp {
         cx.notify();
     }
 
+    // ---- settings panel ----
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_advance();
+        self.picker = None;
+        self.open_modal = None;
+        self.capturing_shortcut = None;
+        self.settings_tab = SettingsTab::Appearance;
+        let value = self.settings.regex_auto_merge.clone();
+        self.settings_regex_input
+            .update(cx, |state, cx| state.set_value(value, window, cx));
+        self.modal = Some(Modal::Settings);
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capturing_shortcut = None;
+        self.modal = None;
+        let value = self.settings.regex_auto_merge.clone();
+        self.regex_input
+            .update(cx, |state, cx| state.set_value(value, window, cx));
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn handle_captured_keystroke(
+        &mut self,
+        keystroke: &gpui_kit::Keystroke,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(action_id) = self.capturing_shortcut.clone() else {
+            return;
+        };
+        let key = keystroke.key.to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "control"
+                | "ctrl"
+                | "shift"
+                | "alt"
+                | "platform"
+                | "cmd"
+                | "super"
+                | "win"
+                | "function"
+                | "fn"
+        ) {
+            return;
+        }
+        if key == "escape" && !keystroke.modifiers.modified() {
+            self.capturing_shortcut = None;
+            cx.notify();
+            return;
+        }
+        let text = keystroke.unparse(cx.platform_info().os);
+        if !crate::shortcuts::validate_keystroke(&text) {
+            self.toast = Some(self.tr("快捷键无效，请重试"));
+            cx.notify();
+            return;
+        }
+        self.settings.shortcuts.insert(action_id, text.clone());
+        self.settings.save();
+        self.capturing_shortcut = None;
+        self.toast = Some(self.trf("已设置快捷键 %{key}（重启后生效）", &[("key", &text)]));
+        cx.notify();
+    }
+
+    fn set_theme_pref(&mut self, theme: ThemePref, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.theme = theme;
+        self.settings.save();
+        crate::ui::apply_theme(theme, window, cx);
+        cx.notify();
+    }
+
+    fn apply_language_ui(
+        &mut self,
+        old: &str,
+        new: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholders = [
+            (
+                self.regex_input.clone(),
+                translate(new, "正则自动合并（整行匹配）"),
+            ),
+            (
+                self.encoding_input.clone(),
+                translate(new, "编码标签，如 gbk / shift_jis"),
+            ),
+            (
+                self.find_input.clone(),
+                translate(new, "查找文本（Ctrl+F）"),
+            ),
+            (
+                self.settings_font_input.clone(),
+                translate(new, "字体族（留空沿用主题字体）"),
+            ),
+            (
+                self.settings_font_size_input.clone(),
+                translate(new, "字号 8–18"),
+            ),
+            (
+                self.settings_tab_size_input.clone(),
+                translate(new, "Tab 宽度 1–16"),
+            ),
+            (
+                self.settings_regex_input.clone(),
+                translate(new, "正则自动合并（整行匹配）"),
+            ),
+        ];
+        for (entity, placeholder) in placeholders {
+            entity.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx);
+            });
+        }
+        let old_name = translate(old, "剪贴板文本");
+        let new_name = translate(new, "剪贴板文本");
+        for slot in &mut self.session.inputs {
+            if let InputOrigin::Memory { name } = &mut slot.origin
+                && *name == old_name
+            {
+                *name = new_name.clone();
+            }
+        }
+        self.sync_models(cx);
+    }
+
+    fn set_language(&mut self, language: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let old = self.settings.language.clone();
+        let new = crate::settings::canonical_language(language);
+        if old == new {
+            return;
+        }
+        self.settings.language = new.clone();
+        self.settings.save();
+        self.apply_language_ui(&old, &new, window, cx);
+        self.toast = Some(translate(&new, "界面语言已切换（立即生效）"));
+        cx.notify();
+    }
+
+    fn reset_all_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let old_language = self.settings.language.clone();
+        self.settings.reset_defaults();
+        self.settings.save();
+        let settings = self.settings.clone();
+        self.settings_font_input.update(cx, |state, cx| {
+            state.set_value(settings.font_family.clone(), window, cx)
+        });
+        self.settings_font_size_input.update(cx, |state, cx| {
+            state.set_value(settings.font_size().to_string(), window, cx)
+        });
+        self.settings_tab_size_input.update(cx, |state, cx| {
+            state.set_value(settings.tab_size.to_string(), window, cx)
+        });
+        self.settings_regex_input.update(cx, |state, cx| {
+            state.set_value(settings.regex_auto_merge.clone(), window, cx)
+        });
+        self.regex_input.update(cx, |state, cx| {
+            state.set_value(settings.regex_auto_merge.clone(), window, cx)
+        });
+        for (idx, key) in COLOR_KEYS.iter().enumerate() {
+            let value = settings
+                .custom_colors
+                .get(*key)
+                .cloned()
+                .unwrap_or_default();
+            self.settings_color_inputs[idx]
+                .update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        self.show_whitespace_chars = settings.show_whitespace_chars;
+        self.highlight_whitespace_delta = settings.highlight_whitespace_delta;
+        self.auto_advance = settings.auto_advance;
+        self.word_wrap = settings.word_wrap;
+        self.show_line_numbers = settings.show_line_numbers;
+        self.capturing_shortcut = None;
+        {
+            let mut store = self.input_metrics.borrow_mut();
+            store.wrap = self.word_wrap;
+            store.show_line_numbers = self.show_line_numbers;
+            store.invalidate_widths();
+        }
+        {
+            let mut store = self.output_metrics.borrow_mut();
+            store.wrap = self.word_wrap;
+            store.invalidate();
+        }
+        let rows = self.model.rows.len();
+        let visible = self.visible_input_sides();
+        {
+            let mut store = self.input_metrics.borrow_mut();
+            store.set_visible(visible, rows);
+            store.recompute_combined(rows);
+        }
+        let out_rows = self
+            .output_model
+            .as_ref()
+            .map(|model| model.rows.len())
+            .unwrap_or(0);
+        self.output_metrics
+            .borrow_mut()
+            .recompute_combined(out_rows);
+        crate::ui::apply_theme(self.settings.theme, window, cx);
+        let new_language = self.settings.language.clone();
+        self.apply_language_ui(&old_language, &new_language, window, cx);
+        self.toast = Some(self.tr("已恢复默认设置"));
+        cx.notify();
+    }
+
+    fn reset_shortcut(&mut self, action_id: &str, cx: &mut Context<Self>) {
+        if self.settings.shortcuts.remove(action_id).is_some() {
+            self.settings.save();
+            self.capturing_shortcut = None;
+            cx.notify();
+        }
+    }
+
+    fn cycle_whitespace_default(&mut self, three_way: bool, cx: &mut Context<Self>) {
+        if three_way {
+            self.settings.white_space_3file_default =
+                (self.settings.white_space_3file_default + 1) % 4;
+        } else {
+            self.settings.white_space_2file_default =
+                (self.settings.white_space_2file_default + 1) % 3;
+        }
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn adjust_advance_delay(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let next = (self.settings.auto_advance_delay_ms.min(2000) as i64 + delta).clamp(0, 2000);
+        self.settings.auto_advance_delay_ms = next as u64;
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn clear_recent(&mut self, which: u8, cx: &mut Context<Self>) {
+        if which == 0 || which == 1 {
+            self.settings.recent_inputs.clear();
+        }
+        if which == 0 || which == 2 {
+            self.settings.recent_outputs.clear();
+        }
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn toggle_diff_option_in_settings(
+        &mut self,
+        which: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.settings.clone();
+        match which {
+            0 => next.ignore_case = !next.ignore_case,
+            1 => next.ignore_numbers = !next.ignore_numbers,
+            _ => next.ignore_comments = !next.ignore_comments,
+        }
+        self.request(
+            PendingAction::ApplyDiffOptions {
+                settings: Box::new(next),
+            },
+            window,
+            cx,
+        );
+    }
+
     fn toggle_find_case(&mut self, cx: &mut Context<Self>) {
         self.find_case = !self.find_case;
         self.refresh_find_hits();
@@ -2511,7 +3057,7 @@ impl RdiffApp {
         }
         let len = self.find_hits.len();
         if len == 0 {
-            self.toast = Some("未找到匹配".to_owned());
+            self.toast = Some(self.tr("未找到匹配"));
             cx.notify();
             return;
         }
@@ -2560,7 +3106,7 @@ impl RdiffApp {
             return;
         }
         let Some((first_row, last_row)) = self.selected_row_bounds() else {
-            self.toast = Some("请先在输入窗格选择行范围".to_owned());
+            self.toast = Some(self.tr("请先在输入窗格选择行范围"));
             cx.notify();
             return;
         };
@@ -2579,7 +3125,7 @@ impl RdiffApp {
             return;
         }
         let Some((first_row, last_row)) = self.selected_row_bounds() else {
-            self.toast = Some("请先在输入窗格选择行范围".to_owned());
+            self.toast = Some(self.tr("请先在输入窗格选择行范围"));
             cx.notify();
             return;
         };
@@ -2658,18 +3204,25 @@ impl RdiffApp {
     }
 
     fn export_html(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        match crate::export::write_html_report(&self.session, None) {
+        match crate::export::write_html_report_for(&self.session, None, &self.settings.language) {
             Ok(path) => {
                 let open_error = crate::export::open_in_browser(&path).err();
+                let path_text = path.display().to_string();
                 self.toast = Some(match open_error {
-                    Some(err) => format!(
-                        "已生成对照 HTML（打开浏览器失败：{err}）：{}",
-                        path.display()
+                    Some(err) => self.trf(
+                        "已生成对照 HTML（打开浏览器失败：%{err}）：%{path}",
+                        &[("err", &err.to_string()), ("path", &path_text)],
                     ),
-                    None => format!("已生成对照 HTML 并在浏览器打开：{}", path.display()),
+                    None => self.trf(
+                        "已生成对照 HTML 并在浏览器打开：%{path}",
+                        &[("path", &path_text)],
+                    ),
                 });
             }
-            Err(err) => self.toast = Some(format!("生成对照 HTML 失败：{err}")),
+            Err(err) => {
+                self.toast =
+                    Some(self.trf("生成对照 HTML 失败：%{err}", &[("err", &err.to_string())]))
+            }
         }
         cx.notify();
     }
@@ -2684,10 +3237,35 @@ impl RdiffApp {
                 cx.notify();
             }
             Err(EditorError::ReadOnly) => {
-                self.toast = Some("冲突占位行只读，请先采用 A/B/C".to_owned());
+                self.toast = Some(self.tr("冲突占位行只读，请先采用 A/B/C"));
                 cx.notify();
             }
         }
+    }
+
+    fn output_tab(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() || !self.is_merge() {
+            return;
+        }
+        let width = self.settings.tab_size.max(1) as usize;
+        let text = if self.settings.replace_tabs {
+            let line = self
+                .session
+                .doc
+                .as_ref()
+                .and_then(|doc| self.editor.current_row_text(doc))
+                .unwrap_or_default();
+            let col = clamp_col(&line, self.editor.cursor.col);
+            let used = visual_column(&line[..col], width);
+            " ".repeat(width - used % width)
+        } else {
+            "\t".to_owned()
+        };
+        let result = match self.session.doc.as_mut() {
+            Some(doc) => self.editor.insert_text(doc, &text),
+            None => return,
+        };
+        self.apply_editor_result(result, cx);
     }
 
     fn on_output_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -2705,7 +3283,19 @@ impl RdiffApp {
             return;
         };
         let result = match key {
-            "enter" => self.editor.insert_newline(doc),
+            "enter" => {
+                let indent = if self.settings.auto_indentation {
+                    let text = self.editor.current_row_text(doc).unwrap_or_default();
+                    let col = clamp_col(&text, self.editor.cursor.col);
+                    text[..col]
+                        .chars()
+                        .take_while(|ch| *ch == ' ' || *ch == '\t')
+                        .collect::<String>()
+                } else {
+                    String::new()
+                };
+                self.editor.insert_newline_with_indent(doc, &indent)
+            }
             "backspace" => self.editor.backspace(doc),
             "delete" => self.editor.delete(doc),
             "left" => {
@@ -2732,7 +3322,18 @@ impl RdiffApp {
                 self.editor.move_end(doc, extend);
                 Ok(false)
             }
-            "tab" => self.editor.insert_text(doc, "\t"),
+            "tab" => {
+                let text = if self.settings.replace_tabs {
+                    let width = self.settings.tab_size.max(1) as usize;
+                    let line = self.editor.current_row_text(doc).unwrap_or_default();
+                    let col = clamp_col(&line, self.editor.cursor.col);
+                    let used = visual_column(&line[..col], width);
+                    " ".repeat(width - used % width)
+                } else {
+                    "\t".to_owned()
+                };
+                self.editor.insert_text(doc, &text)
+            }
             _ => {
                 if let Some(ch) = key_char.as_deref() {
                     if ch.chars().any(|c| !c.is_control()) {
@@ -2782,7 +3383,7 @@ impl RdiffApp {
             .or_else(|| self.editor.current_row_text(doc));
         if let Some(text) = text {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.toast = Some("已复制输出文本".to_owned());
+            self.toast = Some(self.tr("已复制输出文本"));
             cx.notify();
         }
     }
@@ -2797,7 +3398,7 @@ impl RdiffApp {
             .as_ref()
             .and_then(|doc| self.editor.selected_text(doc));
         let Some(text) = text else {
-            self.toast = Some("请先选择要剪切的文本".to_owned());
+            self.toast = Some(self.tr("请先选择要剪切的文本"));
             cx.notify();
             return;
         };
@@ -2815,7 +3416,7 @@ impl RdiffApp {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.toast = Some("剪贴板没有可粘贴的文本".to_owned());
+            self.toast = Some(self.tr("剪贴板没有可粘贴的文本"));
             cx.notify();
             return;
         };
@@ -2911,7 +3512,7 @@ impl RdiffApp {
                 return;
             };
             let Some(row_idx) = self.current_output_row else {
-                self.toast = Some("请先在输出窗格选择一行".to_owned());
+                self.toast = Some(self.tr("请先在输出窗格选择一行"));
                 cx.notify();
                 return;
             };
@@ -2919,7 +3520,7 @@ impl RdiffApp {
         };
         if let Some(text) = text {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.toast = Some("已复制当前输出行".to_owned());
+            self.toast = Some(self.tr("已复制当前输出行"));
             cx.notify();
         }
     }
@@ -2935,7 +3536,8 @@ impl RdiffApp {
                 self.settings.remember_output(path);
                 self.settings.save();
                 self.saved_ok.set(true);
-                self.toast = Some(format!("已保存到 {}", path.display()));
+                self.toast =
+                    Some(self.trf("已保存到 %{path}", &[("path", &path.display().to_string())]));
                 cx.notify();
                 true
             }
@@ -2956,7 +3558,10 @@ impl RdiffApp {
     }
 
     fn save_with(&mut self, close_after: bool, cx: &mut Context<Self>) {
-        if !self.is_merge() {
+        if !self.is_merge()
+            || self.capturing_shortcut.is_some()
+            || matches!(self.modal, Some(Modal::Settings))
+        {
             return;
         }
         match self.session.output.clone() {
@@ -2966,7 +3571,10 @@ impl RdiffApp {
     }
 
     fn save_as_with(&mut self, close_after: bool, cx: &mut Context<Self>) {
-        if !self.is_merge() {
+        if !self.is_merge()
+            || self.capturing_shortcut.is_some()
+            || matches!(self.modal, Some(Modal::Settings))
+        {
             return;
         }
         let existing = self.session.output.clone();
@@ -3141,14 +3749,19 @@ impl RdiffApp {
         let entity = cx.entity();
         let open_entity = entity.clone();
         let input_entity = self.encoding_input.clone();
+        let manual_label = self.tr("手动");
+        let auto_label = self.tr("自动");
         let trigger_label = match current {
             Some((encoding, manual)) => format!(
                 "{}·{} ▾",
                 encoding.label(),
-                if manual { "手动" } else { "自动" }
+                if manual { manual_label } else { auto_label }
             ),
             None => "—".to_owned(),
         };
+        let input_heading = self.tr("输入编码（重新解码当前文件）");
+        let auto_detect = self.tr("自动检测");
+        let apply_label = self.tr("应用");
         Popover::new(format!("pane-encoding-picker-{side}"))
             .open(is_open)
             .on_open_change(move |&now_open, window, cx: &mut App| {
@@ -3174,12 +3787,10 @@ impl RdiffApp {
                     .label(trigger_label),
             )
             .content(move |_state, _window, cx| {
-                let mut menu = v_flex().w(px(230.)).gap_1().child(
-                    div()
-                        .text_xs()
-                        .font_medium()
-                        .child("输入编码（重新解码当前文件）"),
-                );
+                let mut menu = v_flex()
+                    .w(px(230.))
+                    .gap_1()
+                    .child(div().text_xs().font_medium().child(input_heading.clone()));
                 let manual = current.map(|(_, manual)| manual).unwrap_or(false);
                 let current_encoding = current.map(|(encoding, _)| encoding);
                 let auto_entity = entity.clone();
@@ -3187,7 +3798,7 @@ impl RdiffApp {
                     Button::new(format!("pane-encoding-auto-{side}"))
                         .small()
                         .ghost()
-                        .label("自动检测")
+                        .label(auto_detect.clone())
                         .toggled(!manual)
                         .on_click(move |_, window, cx| {
                             auto_entity.update(cx, |app, cx| {
@@ -3230,14 +3841,16 @@ impl RdiffApp {
                             .child(
                                 Button::new(format!("pane-encoding-apply-{side}"))
                                     .small()
-                                    .label("应用")
+                                    .label(apply_label.clone())
                                     .on_click(move |_, window, cx| {
                                         let raw = input_for_click.read(cx).value().to_string();
                                         apply_entity.update(cx, |app, cx| {
                                             let Some(encoding) = TextEncoding::from_label(&raw)
                                             else {
-                                                app.toast =
-                                                    Some(format!("无法识别的编码标签：{raw}"));
+                                                app.toast = Some(app.trf(
+                                                    "无法识别的编码标签：%{raw}",
+                                                    &[("raw", &raw)],
+                                                ));
                                                 cx.notify();
                                                 return;
                                             };
@@ -3263,7 +3876,15 @@ impl RdiffApp {
         let entity = cx.entity();
         let open_entity = entity.clone();
         let input_entity = self.encoding_input.clone();
-        let trigger_label = format!("编码 {} ▾", self.session.output_settings.encoding.label());
+        let trigger_label = format!(
+            "{} {} ▾",
+            self.tr("编码"),
+            self.session.output_settings.encoding.label()
+        );
+        let heading = self.tr("输出编码");
+        let auto_label = self.tr("自动（沿用 A）");
+        let from_labels = [self.tr("来自 A"), self.tr("来自 B"), self.tr("来自 C")];
+        let apply_label = self.tr("应用");
         Popover::new("output-encoding-picker")
             .open(is_open)
             .on_open_change(move |&now_open, window, cx: &mut App| {
@@ -3292,15 +3913,15 @@ impl RdiffApp {
                 let mut menu = v_flex()
                     .w(px(240.))
                     .gap_1()
-                    .child(div().text_xs().font_medium().child("输出编码"));
+                    .child(div().text_xs().font_medium().child(heading.clone()));
                 menu = menu.child(Self::output_encoding_choice_button(
                     entity.clone(),
                     "output-encoding-auto",
-                    "自动（沿用 A）",
+                    &auto_label,
                     OutputEncodingChoice::Auto,
                     choice == OutputEncodingChoice::Auto,
                 ));
-                for (idx, name) in [(0usize, "来自 A"), (1, "来自 B"), (2, "来自 C")] {
+                for (idx, name) in from_labels.iter().enumerate() {
                     if idx >= input_count {
                         continue;
                     }
@@ -3308,7 +3929,7 @@ impl RdiffApp {
                     menu = menu.child(Self::output_encoding_choice_button(
                         entity.clone(),
                         &id,
-                        name,
+                        name.as_str(),
                         OutputEncodingChoice::Input(idx),
                         choice == OutputEncodingChoice::Input(idx),
                     ));
@@ -3339,14 +3960,16 @@ impl RdiffApp {
                             .child(
                                 Button::new("output-encoding-apply")
                                     .small()
-                                    .label("应用")
+                                    .label(apply_label.clone())
                                     .on_click(move |_, window, cx| {
                                         let raw = input_for_click.read(cx).value().to_string();
                                         apply_entity.update(cx, |app, cx| {
                                             let Some(encoding) = TextEncoding::from_label(&raw)
                                             else {
-                                                app.toast =
-                                                    Some(format!("无法识别的编码标签：{raw}"));
+                                                app.toast = Some(app.trf(
+                                                    "无法识别的编码标签：%{raw}",
+                                                    &[("raw", &raw)],
+                                                ));
                                                 cx.notify();
                                                 return;
                                             };
@@ -3369,13 +3992,17 @@ impl RdiffApp {
         let choice = self.session.output_line_ending_choice;
         let entity = cx.entity();
         let open_entity = entity.clone();
+        let line_ending_word = self.tr("行尾");
+        let auto_word = self.tr("自动");
         let trigger_label = match choice {
             LineEndingChoice::Auto => format!(
-                "行尾 自动({}) ▾",
+                "{line_ending_word} {auto_word}({}) ▾",
                 self.session.output_settings.line_ending.label()
             ),
-            explicit => format!("行尾 {} ▾", explicit.label()),
+            explicit => format!("{line_ending_word} {} ▾", explicit.label()),
         };
+        let heading = self.tr("输出行尾");
+        let auto_by_input = self.tr("自动（按输入）");
         Popover::new("output-line-ending-picker")
             .open(is_open)
             .on_open_change(move |&now_open, window, cx: &mut App| {
@@ -3402,9 +4029,13 @@ impl RdiffApp {
                 let mut menu = v_flex()
                     .w(px(180.))
                     .gap_1()
-                    .child(div().text_xs().font_medium().child("输出行尾"));
+                    .child(div().text_xs().font_medium().child(heading.clone()));
                 for (label, id, target) in [
-                    ("自动（按输入）", "output-le-auto", LineEndingChoice::Auto),
+                    (
+                        auto_by_input.as_str(),
+                        "output-le-auto",
+                        LineEndingChoice::Auto,
+                    ),
                     ("LF", "output-le-lf", LineEndingChoice::Lf),
                     ("CRLF", "output-le-crlf", LineEndingChoice::CrLf),
                     ("CR", "output-le-cr", LineEndingChoice::Cr),
@@ -3432,18 +4063,17 @@ impl RdiffApp {
 
     fn mode_name(&self) -> String {
         if self.session.is_binary {
-            return "二进制文件".to_owned();
+            return self.tr("二进制文件");
         }
         match (self.session.merge, self.session.inputs.len()) {
-            (true, 3) => "三路合并",
-            (true, 2) => "两文件合并",
-            (true, 1) => "合并（等待更多输入）",
-            (false, 3) => "三路 diff",
-            (false, 2) => "双栏 diff",
-            (false, 1) => "单文件（等待第二输入）",
-            _ => "未打开文件",
+            (true, 3) => self.tr("三路合并"),
+            (true, 2) => self.tr("两文件合并"),
+            (true, 1) => self.tr("合并（等待更多输入）"),
+            (false, 3) => self.tr("三路 diff"),
+            (false, 2) => self.tr("双栏 diff"),
+            (false, 1) => self.tr("单文件（等待第二输入）"),
+            _ => self.tr("未打开文件"),
         }
-        .to_owned()
     }
 
     fn side_role_label(&self, side: usize) -> &'static str {
@@ -3461,11 +4091,11 @@ impl RdiffApp {
         }
     }
 
-    fn theme_label(&self) -> &'static str {
+    fn theme_label(&self) -> String {
         match self.settings.theme {
-            ThemePref::System => "主题: 系统",
-            ThemePref::Light => "主题: 亮",
-            ThemePref::Dark => "主题: 暗",
+            ThemePref::System => self.tr("主题: 系统"),
+            ThemePref::Light => self.tr("主题: 亮"),
+            ThemePref::Dark => self.tr("主题: 暗"),
         }
     }
 
@@ -3475,7 +4105,7 @@ impl RdiffApp {
             if let Some(output) = &self.session.output {
                 format!("{mode} · {}", output.display())
             } else {
-                format!("{mode} · 输出未保存")
+                self.trf("%{mode} · 输出未保存", &[("mode", &mode)])
             }
         } else {
             mode
@@ -3500,7 +4130,7 @@ impl RdiffApp {
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().warning)
-                                .child("● 未保存"),
+                                .child(self.tr("● 未保存")),
                         )
                     })
                     .child(div().flex_1())
@@ -3508,7 +4138,7 @@ impl RdiffApp {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Ctrl+O 打开 · F5 重载 · F8 下一个差异 · F7 下一个未解决 · Alt+1/2/3 采用 · Ctrl+S 保存"),
+                            .child(self.tr("Ctrl+O 打开 · F5 重载 · F8 下一个差异 · F7 下一个未解决 · Alt+1/2/3 采用 · Ctrl+S 保存")),
                     ),
             )
             .into_any_element()
@@ -3538,22 +4168,25 @@ impl RdiffApp {
             .child(
                 Button::new("open-btn")
                     .small()
-                    .label("打开…")
+                    .label(self.tr("打开…"))
                     .on_click(cx.listener(|this, _, _window, cx| this.open_open_modal(cx))),
             )
             .child(
                 Button::new("paste-input-btn")
                     .small()
-                    .label("粘贴输入")
+                    .label(self.tr("粘贴输入"))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.paste_into_pane(None, window, cx)),
                     ),
             )
             .when(self.session.has_file_inputs(), |this| {
                 this.child(
-                    Button::new("reload-btn").small().label("重载").on_click(
-                        cx.listener(|this, _, window, cx| this.reload_inputs(window, cx)),
-                    ),
+                    Button::new("reload-btn")
+                        .small()
+                        .label(self.tr("重载"))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.reload_inputs(window, cx)),
+                        ),
                 )
             })
             .when(merge, |this| {
@@ -3562,9 +4195,9 @@ impl RdiffApp {
                         .small()
                         .primary()
                         .label(if self.saved_ok.get() {
-                            "保存"
+                            self.tr("保存")
                         } else {
-                            "保存*"
+                            self.tr("保存*")
                         })
                         .disabled(unsolved > 0)
                         .on_click(cx.listener(|this, _, _window, cx| this.save(cx))),
@@ -3572,7 +4205,7 @@ impl RdiffApp {
                 .child(
                     Button::new("save-as-btn")
                         .small()
-                        .label("另存为")
+                        .label(self.tr("另存为"))
                         .disabled(unsolved > 0)
                         .on_click(cx.listener(|this, _, _window, cx| this.save_as(cx))),
                 )
@@ -3583,7 +4216,7 @@ impl RdiffApp {
                     this.child(
                         Button::new("merge-toggle-btn")
                             .small()
-                            .label("合并视图")
+                            .label(self.tr("合并视图"))
                             .toggled(self.session.merge)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_merge_mode(window, cx)
@@ -3594,39 +4227,39 @@ impl RdiffApp {
             .child(
                 Button::new("prev-delta-btn")
                     .small()
-                    .label("上一个差异")
+                    .label(self.tr("上一个差异"))
                     .on_click(cx.listener(|this, _, _window, cx| this.nav_delta(-1, cx))),
             )
             .child(
                 Button::new("next-delta-btn")
                     .small()
-                    .label("下一个差异")
+                    .label(self.tr("下一个差异"))
                     .disabled(!has_diff_rows)
                     .on_click(cx.listener(|this, _, _window, cx| this.nav_delta(1, cx))),
             )
             .child(
                 Button::new("find-btn")
                     .small()
-                    .label("查找")
+                    .label(self.tr("查找"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
             )
             .child(
                 Button::new("current-delta-btn")
                     .small()
-                    .label("当前差异")
+                    .label(self.tr("当前差异"))
                     .on_click(cx.listener(|this, _, _window, cx| this.jump_current_delta(cx))),
             )
             .child(
                 Button::new("first-delta-btn")
                     .small()
-                    .label("首个差异")
+                    .label(self.tr("首个差异"))
                     .disabled(!has_diff_rows)
                     .on_click(cx.listener(|this, _, _window, cx| this.jump_first_delta(cx))),
             )
             .child(
                 Button::new("last-delta-btn")
                     .small()
-                    .label("末个差异")
+                    .label(self.tr("末个差异"))
                     .disabled(!has_diff_rows)
                     .on_click(cx.listener(|this, _, _window, cx| this.jump_last_delta(cx))),
             )
@@ -3634,23 +4267,29 @@ impl RdiffApp {
             .child(
                 Button::new("options-btn")
                     .small()
-                    .label("选项…")
+                    .label(self.tr("选项…"))
                     .on_click(cx.listener(|this, _, _window, cx| {
                         this.modal = Some(Modal::Options);
                         cx.notify();
                     })),
             )
             .child(
+                Button::new("settings-btn")
+                    .small()
+                    .label(self.tr("设置…"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+            )
+            .child(
                 Button::new("whitespace-btn")
                     .small()
-                    .label("显示空白")
+                    .label(self.tr("显示空白"))
                     .toggled(self.show_whitespace_chars)
                     .on_click(cx.listener(|this, _, _window, cx| this.toggle_whitespace(cx))),
             )
             .child(
                 Button::new("manual-add-btn")
                     .small()
-                    .label("添加手动对齐")
+                    .label(self.tr("添加手动对齐"))
                     .disabled(!has_selection)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.add_manual_anchor(window, cx)),
@@ -3660,7 +4299,10 @@ impl RdiffApp {
                 this.child(
                     Button::new("manual-clear-btn")
                         .small()
-                        .label(format!("清除手动对齐 ({anchor_count})"))
+                        .label(self.trf(
+                            "清除手动对齐 (%{count})",
+                            &[("count", &anchor_count.to_string())],
+                        ))
                         .on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.clear_manual_anchors(window, cx)
@@ -3707,26 +4349,32 @@ impl RdiffApp {
                     } else {
                         cx.theme().success
                     })
-                    .child(format!("未解决冲突 {unsolved}")),
+                    .child(self.trf("未解决冲突 %{count}", &[("count", &unsolved.to_string())])),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("已解决 {solved} · 空白冲突 {whitespace}")),
+                    .child(self.trf(
+                        "已解决 %{solved} · 空白冲突 %{whitespace}",
+                        &[
+                            ("solved", &solved.to_string()),
+                            ("whitespace", &whitespace.to_string()),
+                        ],
+                    )),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("当前组:"),
+                    .child(self.tr("当前组:")),
             );
 
         for (idx, side) in [Side::A, Side::B, Side::C].into_iter().enumerate() {
             if idx == 2 && !three_way {
                 continue;
             }
-            let label = format!("采用 {}", side.label());
+            let label = self.trf("采用 %{side}", &[("side", side.label())]);
             bar = bar.child(
                 Button::new(format!("choose-{}-btn", side.label()))
                     .small()
@@ -3743,7 +4391,7 @@ impl RdiffApp {
             .child(
                 Button::new("global-menu-btn")
                     .small()
-                    .label("全局选择…")
+                    .label(self.tr("全局选择…"))
                     .on_click(cx.listener(|this, _, _window, cx| {
                         this.modal = Some(Modal::GlobalMenu);
                         cx.notify();
@@ -3752,25 +4400,25 @@ impl RdiffApp {
             .child(
                 Button::new("auto-solve-btn")
                     .small()
-                    .label("自动解决")
+                    .label(self.tr("自动解决"))
                     .on_click(cx.listener(|this, _, window, cx| this.reset_auto(window, cx))),
             )
             .child(
                 Button::new("split-diff-btn")
                     .small()
-                    .label("拆分差异")
+                    .label(self.tr("拆分差异"))
                     .on_click(cx.listener(|this, _, window, cx| this.split_diff(window, cx))),
             )
             .child(
                 Button::new("join-diff-btn")
                     .small()
-                    .label("合并差异")
+                    .label(self.tr("合并差异"))
                     .on_click(cx.listener(|this, _, window, cx| this.join_diff(window, cx))),
             )
             .child(
                 Button::new("deltas-to-conflicts-btn")
                     .small()
-                    .label("全部设为冲突")
+                    .label(self.tr("全部设为冲突"))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.deltas_to_conflicts(window, cx)),
                     ),
@@ -3778,7 +4426,7 @@ impl RdiffApp {
             .child(
                 Button::new("auto-advance-btn")
                     .small()
-                    .label("自动前进")
+                    .label(self.tr("自动前进"))
                     .toggled(self.auto_advance)
                     .on_click(cx.listener(|this, _, _window, cx| this.toggle_auto_advance(cx))),
             )
@@ -3787,14 +4435,14 @@ impl RdiffApp {
             .child(
                 Button::new("apply-regex-btn")
                     .small()
-                    .label("应用正则")
+                    .label(self.tr("应用正则"))
                     .on_click(cx.listener(|this, _, window, cx| this.apply_regex(window, cx))),
             );
         bar.into_any_element()
     }
 
     fn render_pane_header(&mut self, side: usize, cx: &mut Context<Self>) -> AnyElement {
-        let palette = paint::palette(cx);
+        let palette = paint::palette(cx, &self.settings.custom_colors);
         let role = self.side_role_label(side);
         let labels = self.session.pane_labels();
         let present = side < self.session.inputs.len();
@@ -3803,7 +4451,7 @@ impl RdiffApp {
             let name = labels.get(side).cloned().unwrap_or_default();
             (name, slot.source.line_ending.label().to_owned())
         } else {
-            ("等待输入…".to_owned(), "—".to_owned())
+            (self.tr("等待输入…"), "—".to_owned())
         };
         let encoding_picker = if present {
             Some(self.render_input_encoding_picker(side, cx))
@@ -3848,7 +4496,7 @@ impl RdiffApp {
                 Button::new(format!("pane-replace-{side}"))
                     .small()
                     .ghost()
-                    .label("更换")
+                    .label(self.tr("更换"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.replace_input_file(side, window, cx)
                     })),
@@ -3858,7 +4506,7 @@ impl RdiffApp {
                     Button::new(format!("pane-clear-{side}"))
                         .small()
                         .ghost()
-                        .label("清空")
+                        .label(self.tr("清空"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.clear_input(side, window, cx)
                         })),
@@ -3889,6 +4537,7 @@ impl RdiffApp {
             wrap_store: self.input_metrics.clone(),
             find_matches: self.find_side_matches[side.min(2)].clone(),
             font_family: mono.clone(),
+            font_size: self.settings.font_size(),
             palette: *palette,
             bounds_cell: self.input_bounds.clone(),
             visible_cell: self.input_visible.clone(),
@@ -3943,18 +4592,18 @@ impl RdiffApp {
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child("等待第二个输入"),
+                            .child(self.tr("等待第二个输入")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("拖放文件、粘贴剪贴板或点击「更换」打开文件"),
+                            .child(self.tr("拖放文件、粘贴剪贴板或点击「更换」打开文件")),
                     )
                     .child(
                         Button::new(format!("placeholder-paste-{side}"))
                             .small()
-                            .label("粘贴剪贴板")
+                            .label(self.tr("粘贴剪贴板"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.paste_into_pane(Some(side), window, cx)
                             })),
@@ -4021,14 +4670,16 @@ impl RdiffApp {
             .output
             .as_ref()
             .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "未命名（保存时选择路径）".to_owned());
+            .unwrap_or_else(|| self.tr("未命名（保存时选择路径）"));
         let encoding_picker = self.render_output_encoding_picker(cx);
         let line_ending_picker = self.render_output_line_ending_picker(cx);
         let line_ending_chip = if self.session.output_settings.line_ending_conflict {
-            Some(format!(
-                "输入行尾不一致：{}；当前按 {} 保存",
-                self.session.line_ending_conflict_detail(),
-                self.session.output_settings.line_ending.label()
+            Some(self.trf(
+                "输入行尾不一致：%{detail}；当前按 %{ending} 保存",
+                &[
+                    ("detail", &self.session.line_ending_conflict_detail()),
+                    ("ending", self.session.output_settings.line_ending.label()),
+                ],
             ))
         } else {
             None
@@ -4042,7 +4693,7 @@ impl RdiffApp {
             .border_b_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().muted)
-            .child(div().text_xs().font_medium().child("合并输出"))
+            .child(div().text_xs().font_medium().child(self.tr("合并输出")))
             .child(
                 div()
                     .flex_1()
@@ -4073,15 +4724,18 @@ impl RdiffApp {
                     } else {
                         cx.theme().success
                     })
-                    .child(format!(
-                        "未解决 {} · 已解决 {}",
-                        model.unsolved, model.solved
+                    .child(self.trf(
+                        "未解决 %{unsolved} · 已解决 %{solved}",
+                        &[
+                            ("unsolved", &model.unsolved.to_string()),
+                            ("solved", &model.solved.to_string()),
+                        ],
                     )),
             )
             .child(
                 Button::new("edit-line-btn")
                     .small()
-                    .label("编辑 (F2)")
+                    .label(self.tr("编辑 (F2)"))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.focus_output_editor(window, cx)),
                     ),
@@ -4089,7 +4743,7 @@ impl RdiffApp {
             .child(
                 Button::new("copy-line-btn")
                     .small()
-                    .label("复制行")
+                    .label(self.tr("复制行"))
                     .on_click(cx.listener(|this, _, _window, cx| this.copy_current_line(cx))),
             );
 
@@ -4107,6 +4761,7 @@ impl RdiffApp {
             selection,
             cursor,
             font_family: mono.clone(),
+            font_size: self.settings.font_size(),
             palette: *palette,
             bounds_cell: self.output_bounds.clone(),
             visible_cell: self.output_visible.clone(),
@@ -4158,6 +4813,7 @@ impl RdiffApp {
                     .on_action(cx.listener(|this, _: &OutputDeleteLine, window, cx| {
                         this.output_delete_current_line(window, cx)
                     }))
+                    .on_action(cx.listener(|this, _: &OutputTab, _window, cx| this.output_tab(cx)))
                     .child(paint::render_output_pane(paint_data))
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                         this.on_output_scroll(event, cx)
@@ -4221,7 +4877,7 @@ impl RdiffApp {
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child("所有输入窗格已隐藏（可在选项…中重新显示）"),
+                            .child(self.tr("所有输入窗格已隐藏（可在选项…中重新显示）")),
                     ),
                 );
             } else {
@@ -4292,7 +4948,7 @@ impl RdiffApp {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("输入窗格已隐藏（可在选项…中重新显示）"),
+                    .child(self.tr("输入窗格已隐藏（可在选项…中重新显示）")),
             )
             .into_any_element()
     }
@@ -4370,19 +5026,19 @@ impl RdiffApp {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("打开、拖放或粘贴 2–3 个文件开始比较 / 合并"),
+                    .child(self.tr("打开、拖放或粘贴 2–3 个文件开始比较 / 合并")),
             )
             .child(
                 h_flex()
                     .gap_2()
                     .child(
                         Button::new("empty-open-btn")
-                            .label("打开文件… (Ctrl+O)")
+                            .label(self.tr("打开文件… (Ctrl+O)"))
                             .on_click(cx.listener(|this, _, _window, cx| this.open_open_modal(cx))),
                     )
                     .child(
                         Button::new("empty-paste-btn")
-                            .label("粘贴剪贴板为输入")
+                            .label(self.tr("粘贴剪贴板为输入"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.paste_into_pane(None, window, cx)
                             })),
@@ -4397,7 +5053,7 @@ impl RdiffApp {
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("最近文件"),
+                                .child(self.tr("最近文件")),
                         )
                         .child(h_flex().gap_1().children(recent.into_iter().map(|path| {
                             let label = path.clone();
@@ -4416,13 +5072,13 @@ impl RdiffApp {
     fn render_binary_notice(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let (title, detail) = if self.session.binary_copy_source.is_some() {
             (
-                "二进制文件相同",
-                "输入文件按字节相同，没有文本 diff 可显示。",
+                self.tr("二进制文件相同"),
+                self.tr("输入文件按字节相同，没有文本 diff 可显示。"),
             )
         } else {
             (
-                "二进制文件不同",
-                "输入包含二进制内容且字节不同，无法进行文本合并。",
+                self.tr("二进制文件不同"),
+                self.tr("输入包含二进制内容且字节不同，无法进行文本合并。"),
             )
         };
         v_flex()
@@ -4447,10 +5103,16 @@ impl RdiffApp {
             if self.session.inputs.is_empty() {
                 String::new()
             } else {
-                "空".to_owned()
+                self.tr("空")
             }
         } else {
-            format!("行 {}/{}", self.current_row + 1, total)
+            self.trf(
+                "行 %{current}/%{total}",
+                &[
+                    ("current", &(self.current_row + 1).to_string()),
+                    ("total", &total.to_string()),
+                ],
+            )
         };
         let right_text = if self.is_merge() {
             let (unsolved, whitespace) = self
@@ -4458,15 +5120,23 @@ impl RdiffApp {
                 .as_ref()
                 .map(|model| (model.unsolved, model.whitespace_conflicts))
                 .unwrap_or((0, 0));
-            format!(
-                "未解决冲突 {} · 空白冲突 {} · 输出编码 {} · 行尾 {}",
-                unsolved,
-                whitespace,
-                self.session.output_settings.encoding.label(),
-                self.session.output_settings.line_ending.label()
+            self.trf(
+                "未解决冲突 %{unsolved} · 空白冲突 %{whitespace} · 输出编码 %{encoding} · 行尾 %{ending}",
+                &[
+                    ("unsolved", &unsolved.to_string()),
+                    ("whitespace", &whitespace.to_string()),
+                    ("encoding", self.session.output_settings.encoding.label()),
+                    (
+                        "ending",
+                        self.session.output_settings.line_ending.label(),
+                    ),
+                ],
             )
         } else if self.session.is_binary {
-            format!("{} 个输入", self.session.inputs.len())
+            self.trf(
+                "%{count} 个输入",
+                &[("count", &self.session.inputs.len().to_string())],
+            )
         } else if self.session.inputs.is_empty() {
             String::new()
         } else {
@@ -4477,11 +5147,13 @@ impl RdiffApp {
                 .filter(|changed| **changed)
                 .count();
             let first = &self.session.inputs[0].source;
-            format!(
-                "差异行 {} · 编码 {} · 行尾 {}",
-                changed,
-                first.encoding.label(),
-                first.line_ending.label()
+            self.trf(
+                "差异行 %{count} · 编码 %{encoding} · 行尾 %{ending}",
+                &[
+                    ("count", &changed.to_string()),
+                    ("encoding", first.encoding.label()),
+                    ("ending", first.line_ending.label()),
+                ],
             )
         };
         StatusBar::new()
@@ -4494,7 +5166,7 @@ impl RdiffApp {
                     } else if self.session.inputs.is_empty() {
                         format!("{mode} · {left_extra}")
                     } else {
-                        format!("{mode} · {left_extra} · ↑↓/PgUp/PgDn 导航")
+                        format!("{mode} · {left_extra} · {}", self.tr("↑↓/PgUp/PgDn 导航"))
                     }),
             )
             .right(
@@ -4510,7 +5182,7 @@ impl RdiffApp {
                     .child(
                         Button::new("print-btn")
                             .small()
-                            .label("导出 HTML")
+                            .label(self.tr("导出 HTML"))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.export_html(window, cx)),
                             ),
@@ -4518,7 +5190,7 @@ impl RdiffApp {
                     .child(
                         Button::new("stats-btn")
                             .small()
-                            .label("统计")
+                            .label(self.tr("统计"))
                             .on_click(cx.listener(|this, _, _window, cx| this.open_stats(cx))),
                     ),
             )
@@ -4535,18 +5207,18 @@ impl RdiffApp {
             .bg(cx.theme().popover)
             .border_1()
             .border_color(cx.theme().border)
-            .child(div().text_sm().font_medium().child("全局选择"))
+            .child(div().text_sm().font_medium().child(self.tr("全局选择")))
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("把同一来源应用到所选范围的所有组；会重置手动选择与编辑。"),
+                    .child(self.tr("把同一来源应用到所选范围的所有组；会重置手动选择与编辑。")),
             );
         for (label, scope) in [
-            ("全部差异与冲突", GlobalScope::AllGroups),
-            ("仅未解决冲突", GlobalScope::UnsolvedConflicts),
+            (self.tr("全部差异与冲突"), GlobalScope::AllGroups),
+            (self.tr("仅未解决冲突"), GlobalScope::UnsolvedConflicts),
             (
-                "仅空白冲突（未解决）",
+                self.tr("仅空白冲突（未解决）"),
                 GlobalScope::UnsolvedWhitespaceConflicts,
             ),
         ] {
@@ -4573,7 +5245,7 @@ impl RdiffApp {
             h_flex().justify_end().child(
                 Button::new("global-close-btn")
                     .small()
-                    .label("关闭")
+                    .label(self.tr("关闭"))
                     .on_click(cx.listener(|this, _, _window, cx| {
                         this.modal = None;
                         cx.notify();
@@ -4592,12 +5264,17 @@ impl RdiffApp {
             .bg(cx.theme().popover)
             .border_1()
             .border_color(cx.theme().border)
-            .child(div().text_sm().font_medium().child("合并结果尚未保存"))
+            .child(
+                div()
+                    .text_sm()
+                    .font_medium()
+                    .child(self.tr("合并结果尚未保存")),
+            )
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("关闭窗口前是否保存合并输出？不保存退出将以失败退出码结束。"),
+                    .child(self.tr("关闭窗口前是否保存合并输出？不保存退出将以失败退出码结束。")),
             )
             .child(
                 h_flex()
@@ -4606,7 +5283,7 @@ impl RdiffApp {
                     .child(
                         Button::new("close-cancel-btn")
                             .small()
-                            .label("取消")
+                            .label(self.tr("取消"))
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.modal = None;
                                 cx.notify();
@@ -4616,7 +5293,7 @@ impl RdiffApp {
                         Button::new("close-discard-btn")
                             .small()
                             .danger()
-                            .label("不保存退出")
+                            .label(self.tr("不保存退出"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.modal = None;
                                 window.remove_window();
@@ -4627,7 +5304,7 @@ impl RdiffApp {
                         Button::new("close-save-btn")
                             .small()
                             .primary()
-                            .label("保存并退出")
+                            .label(self.tr("保存并退出"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_with(true, cx);
                                 if this.modal.is_none() && this.saved_ok.get() {
@@ -4644,27 +5321,32 @@ impl RdiffApp {
         let Some(state) = self.open_modal.clone() else {
             return div().into_any_element();
         };
-        let mut panel = v_flex()
-            .w(px(640.))
-            .gap_3()
-            .p_4()
-            .rounded_lg()
-            .bg(cx.theme().popover)
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(div().text_sm().font_medium().child("打开文件"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("选择 1–3 个输入文件；填写输出路径后点击「合并」，否则点击「比较」。"),
-            );
+        let mut panel =
+            v_flex()
+                .w(px(640.))
+                .gap_3()
+                .p_4()
+                .rounded_lg()
+                .bg(cx.theme().popover)
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(div().text_sm().font_medium().child(self.tr("打开文件")))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(self.tr(
+                            "选择 1–3 个输入文件；填写输出路径后点击「合并」，否则点击「比较」。",
+                        )),
+                );
+        let select_label = self.tr("选择…");
+        let clear_label = self.tr("清空");
 
         for slot in 0..3 {
             let path_label = state.slots[slot]
                 .as_ref()
                 .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "未选择".to_owned());
+                .unwrap_or_else(|| self.tr("未选择"));
             let present = state.slots[slot].is_some();
             panel = panel.child(
                 h_flex()
@@ -4688,7 +5370,7 @@ impl RdiffApp {
                     .child(
                         Button::new(format!("open-slot-{slot}-pick"))
                             .small()
-                            .label("选择…")
+                            .label(select_label.clone())
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 if let Some(path) = rfd::FileDialog::new().pick_file() {
                                     if let Some(state) = this.open_modal.as_mut() {
@@ -4701,7 +5383,7 @@ impl RdiffApp {
                     .child(
                         Button::new(format!("open-slot-{slot}-clear"))
                             .small()
-                            .label("清空")
+                            .label(clear_label.clone())
                             .disabled(!present)
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 if let Some(state) = this.open_modal.as_mut() {
@@ -4717,14 +5399,20 @@ impl RdiffApp {
             .output
             .as_ref()
             .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "未选择（保存时再选）".to_owned());
+            .unwrap_or_else(|| self.tr("未选择（保存时再选）"));
         let output_present = state.output.is_some();
         panel = panel
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().w(px(24.)).text_xs().font_medium().child("输出"))
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .text_xs()
+                            .font_medium()
+                            .child(self.tr("输出")),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -4736,7 +5424,7 @@ impl RdiffApp {
                     .child(
                         Button::new("open-output-pick")
                             .small()
-                            .label("选择…")
+                            .label(select_label)
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 if let Some(path) = rfd::FileDialog::new()
                                     .set_file_name("merged.txt")
@@ -4752,7 +5440,7 @@ impl RdiffApp {
                     .child(
                         Button::new("open-output-clear")
                             .small()
-                            .label("清空")
+                            .label(clear_label)
                             .disabled(!output_present)
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 if let Some(state) = this.open_modal.as_mut() {
@@ -4776,7 +5464,7 @@ impl RdiffApp {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("最近文件（点击填入首个空槽）"),
+                    .child(self.tr("最近文件（点击填入首个空槽）")),
             );
             panel = panel.child(h_flex().gap_1().children(recent.into_iter().map(|path| {
                 let label = path.clone();
@@ -4796,7 +5484,7 @@ impl RdiffApp {
                 .child(
                     Button::new("open-cancel-btn")
                         .small()
-                        .label("取消")
+                        .label(self.tr("取消"))
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.open_modal = None;
                             cx.notify();
@@ -4805,7 +5493,7 @@ impl RdiffApp {
                 .child(
                     Button::new("open-compare-btn")
                         .small()
-                        .label("比较")
+                        .label(self.tr("比较"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.apply_open_modal(false, window, cx)
                         })),
@@ -4814,7 +5502,7 @@ impl RdiffApp {
                     Button::new("open-merge-btn")
                         .small()
                         .primary()
-                        .label("合并")
+                        .label(self.tr("合并"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.apply_open_modal(true, window, cx)
                         })),
@@ -4832,28 +5520,35 @@ impl RdiffApp {
             .bg(cx.theme().popover)
             .border_1()
             .border_color(cx.theme().border)
-            .child(div().text_sm().font_medium().child("差异与显示选项"))
+            .child(
+                div()
+                    .text_sm()
+                    .font_medium()
+                    .child(self.tr("差异与显示选项")),
+            )
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("忽略选项改变行匹配并重新计算对齐/合并；显示选项仅影响绘制。"),
+                    .child(self.tr("忽略选项改变行匹配并重新计算对齐/合并；显示选项仅影响绘制。")),
             );
+        let on_label = self.tr("开");
+        let off_label = self.tr("关");
         for (label, id, which, toggled) in [
             (
-                "忽略大小写",
+                self.tr("忽略大小写"),
                 "opt-ignore-case-btn",
                 0u8,
                 self.settings.ignore_case,
             ),
             (
-                "忽略数字",
+                self.tr("忽略数字"),
                 "opt-ignore-numbers-btn",
                 1u8,
                 self.settings.ignore_numbers,
             ),
             (
-                "忽略 C/C++ 注释",
+                self.tr("忽略 C/C++ 注释"),
                 "opt-ignore-comments-btn",
                 2u8,
                 self.settings.ignore_comments,
@@ -4867,7 +5562,11 @@ impl RdiffApp {
                     .child(
                         Button::new(id)
                             .small()
-                            .label(if toggled { "开" } else { "关" })
+                            .label(if toggled {
+                                on_label.clone()
+                            } else {
+                                off_label.clone()
+                            })
                             .toggled(toggled)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.toggle_diff_option(which, window, cx)
@@ -4885,15 +5584,15 @@ impl RdiffApp {
                         div()
                             .flex_1()
                             .text_xs()
-                            .child("显示空白字符（空格 · / Tab →）"),
+                            .child(self.tr("显示空白字符（空格 · / Tab →）")),
                     )
                     .child(
                         Button::new("opt-show-ws-chars-btn")
                             .small()
                             .label(if self.show_whitespace_chars {
-                                "开"
+                                on_label.clone()
                             } else {
-                                "关"
+                                off_label.clone()
                             })
                             .toggled(self.show_whitespace_chars)
                             .on_click(
@@ -4909,15 +5608,15 @@ impl RdiffApp {
                         div()
                             .flex_1()
                             .text_xs()
-                            .child("高亮空白差异（摘要列/行底色）"),
+                            .child(self.tr("高亮空白差异（摘要列/行底色）")),
                     )
                     .child(
                         Button::new("opt-highlight-ws-btn")
                             .small()
                             .label(if self.highlight_whitespace_delta {
-                                "开"
+                                on_label.clone()
                             } else {
-                                "关"
+                                off_label.clone()
                             })
                             .toggled(self.highlight_whitespace_delta)
                             .on_click(
@@ -4926,16 +5625,25 @@ impl RdiffApp {
                     ),
             )
             .child(div().border_t_1().border_color(cx.theme().border))
-            .child(div().text_xs().font_medium().child("布局与显示"))
+            .child(div().text_xs().font_medium().child(self.tr("布局与显示")))
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().text_xs().child("自动换行（长行折行）"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .child(self.tr("自动换行（长行折行）")),
+                    )
                     .child(
                         Button::new("opt-word-wrap-btn")
                             .small()
-                            .label(if self.word_wrap { "开" } else { "关" })
+                            .label(if self.word_wrap {
+                                on_label.clone()
+                            } else {
+                                off_label.clone()
+                            })
                             .toggled(self.word_wrap)
                             .on_click(
                                 cx.listener(|this, _, _window, cx| this.toggle_word_wrap(cx)),
@@ -4946,11 +5654,15 @@ impl RdiffApp {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().text_xs().child("显示行号"))
+                    .child(div().flex_1().text_xs().child(self.tr("显示行号")))
                     .child(
                         Button::new("opt-line-numbers-btn")
                             .small()
-                            .label(if self.show_line_numbers { "开" } else { "关" })
+                            .label(if self.show_line_numbers {
+                                on_label.clone()
+                            } else {
+                                off_label.clone()
+                            })
                             .toggled(self.show_line_numbers)
                             .on_click(
                                 cx.listener(|this, _, _window, cx| this.toggle_line_numbers(cx)),
@@ -4961,13 +5673,13 @@ impl RdiffApp {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().text_xs().child("输入窗格方向"))
+                    .child(div().flex_1().text_xs().child(self.tr("输入窗格方向")))
                     .child(
                         Button::new("opt-split-orientation-btn")
                             .small()
                             .label(match self.settings.split_orientation {
-                                SplitOrientation::SideBySide => "并排",
-                                SplitOrientation::Stacked => "上下",
+                                SplitOrientation::SideBySide => self.tr("并排"),
+                                SplitOrientation::Stacked => self.tr("上下"),
                             })
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.toggle_split_orientation(cx)
@@ -4978,7 +5690,7 @@ impl RdiffApp {
             let mut row = h_flex()
                 .gap_2()
                 .items_center()
-                .child(div().flex_1().text_xs().child("显示输入窗格"));
+                .child(div().flex_1().text_xs().child(self.tr("显示输入窗格")));
             for side in 0..self.session.inputs.len().min(3) {
                 let visible = !self.settings.pane_is_hidden(side);
                 row = row.child(
@@ -4995,22 +5707,28 @@ impl RdiffApp {
         }
         panel = panel
             .child(div().border_t_1().border_color(cx.theme().border))
-            .child(div().text_xs().font_medium().child("概览模式"))
+            .child(div().text_xs().font_medium().child(self.tr("概览模式")))
             .child({
                 let mut row = h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().text_xs().child("概览条显示"));
+                    .child(div().flex_1().text_xs().child(self.tr("概览条显示")));
                 for (mode, id) in [
                     (OverviewMode::Normal, "opt-overview-normal"),
                     (OverviewMode::Ab, "opt-overview-ab"),
                     (OverviewMode::Ac, "opt-overview-ac"),
                     (OverviewMode::Bc, "opt-overview-bc"),
                 ] {
+                    let mode_label = match mode {
+                        OverviewMode::Normal => self.tr("标准"),
+                        OverviewMode::Ab => "A↔B".to_owned(),
+                        OverviewMode::Ac => "A↔C".to_owned(),
+                        OverviewMode::Bc => "B↔C".to_owned(),
+                    };
                     row = row.child(
                         Button::new(id)
                             .small()
-                            .label(mode.label())
+                            .label(mode_label)
                             .toggled(self.overview_mode == mode)
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.overview_mode = mode;
@@ -5021,19 +5739,24 @@ impl RdiffApp {
                 row
             })
             .child(div().border_t_1().border_color(cx.theme().border))
-            .child(div().text_xs().font_medium().child("保存与剪贴板"))
+            .child(div().text_xs().font_medium().child(self.tr("保存与剪贴板")))
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().text_xs().child("覆盖保存前生成 .orig 备份"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .child(self.tr("覆盖保存前生成 .orig 备份")),
+                    )
                     .child(
                         Button::new("opt-backup-btn")
                             .small()
                             .label(if self.settings.create_backup_files {
-                                "开"
+                                on_label.clone()
                             } else {
-                                "关"
+                                off_label.clone()
                             })
                             .toggled(self.settings.create_backup_files)
                             .on_click(cx.listener(|this, _, _window, cx| {
@@ -5048,14 +5771,19 @@ impl RdiffApp {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().text_xs().child("自动复制选区到剪贴板"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .child(self.tr("自动复制选区到剪贴板")),
+                    )
                     .child(
                         Button::new("opt-autocopy-btn")
                             .small()
                             .label(if self.settings.auto_copy_selection {
-                                "开"
+                                on_label.clone()
                             } else {
-                                "关"
+                                off_label.clone()
                             })
                             .toggled(self.settings.auto_copy_selection)
                             .on_click(cx.listener(|this, _, _window, cx| {
@@ -5073,7 +5801,7 @@ impl RdiffApp {
                 h_flex().justify_end().child(
                     Button::new("opt-reset-layout-btn")
                         .small()
-                        .label("恢复默认布局")
+                        .label(self.tr("恢复默认布局"))
                         .on_click(cx.listener(|this, _, window, cx| this.reset_layout(window, cx))),
                 ),
             )
@@ -5081,7 +5809,7 @@ impl RdiffApp {
                 h_flex().justify_end().child(
                     Button::new("options-close-btn")
                         .small()
-                        .label("关闭")
+                        .label(self.tr("关闭"))
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.modal = None;
                             cx.notify();
@@ -5100,12 +5828,12 @@ impl RdiffApp {
             .bg(cx.theme().popover)
             .border_1()
             .border_color(cx.theme().border)
-            .child(div().text_sm().font_medium().child("输出已修改"))
+            .child(div().text_sm().font_medium().child(self.tr("输出已修改")))
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("当前合并结果包含手动选择或编辑，继续将执行该操作，可能改变或重置这些修改。是否继续？"),
+                    .child(self.tr("当前合并结果包含手动选择或编辑，继续将执行该操作，可能改变或重置这些修改。是否继续？")),
             )
             .child(
                 h_flex()
@@ -5114,7 +5842,7 @@ impl RdiffApp {
                     .child(
                         Button::new("confirm-cancel-btn")
                             .small()
-                            .label("取消")
+                            .label(self.tr("取消"))
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.modal = None;
                                 cx.notify();
@@ -5124,7 +5852,7 @@ impl RdiffApp {
                         Button::new("confirm-continue-btn")
                             .small()
                             .primary()
-                            .label("继续")
+                            .label(self.tr("继续"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let Some(Modal::ConfirmModified(action)) = this.modal.take() else {
                                     return;
@@ -5148,21 +5876,30 @@ impl RdiffApp {
             .bg(cx.theme().popover)
             .border_1()
             .border_color(cx.theme().border)
-            .child(div().text_sm().font_medium().child("输入行尾不一致"))
+            .child(
+                div()
+                    .text_sm()
+                    .font_medium()
+                    .child(self.tr("输入行尾不一致")),
+            )
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "输入行尾：{detail}。当前按 {ending} 保存到 {}。",
-                        path.display()
+                    .child(self.trf(
+                        "输入行尾：%{detail}。当前按 %{ending} 保存到 %{path}。",
+                        &[
+                            ("detail", &detail),
+                            ("ending", ending),
+                            ("path", &path.display().to_string()),
+                        ],
                     )),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("如需其他行尾，请取消后在输出栏选择行尾再保存。"),
+                    .child(self.tr("如需其他行尾，请取消后在输出栏选择行尾再保存。")),
             )
             .child(
                 h_flex()
@@ -5171,7 +5908,7 @@ impl RdiffApp {
                     .child(
                         Button::new("le-save-cancel-btn")
                             .small()
-                            .label("取消")
+                            .label(self.tr("取消"))
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.modal = None;
                                 cx.notify();
@@ -5181,7 +5918,7 @@ impl RdiffApp {
                         Button::new("le-save-confirm-btn")
                             .small()
                             .primary()
-                            .label(format!("按 {ending} 保存"))
+                            .label(self.trf("按 %{ending} 保存", &[("ending", ending)]))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let Some(Modal::ConfirmLineEnding { path, close_after }) =
                                     this.modal.take()
@@ -5214,7 +5951,7 @@ impl RdiffApp {
             .border_b_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().muted)
-            .child(div().text_xs().child("查找"))
+            .child(div().text_xs().child(self.tr("查找")))
             .child(Input::new(&self.find_input).w(px(240.)))
             .child(
                 Button::new("find-case-btn")
@@ -5232,20 +5969,20 @@ impl RdiffApp {
             .child(
                 Button::new("find-prev-btn")
                     .small()
-                    .label("上一个")
+                    .label(self.tr("上一个"))
                     .on_click(cx.listener(|this, _, _window, cx| this.find_next(-1, cx))),
             )
             .child(
                 Button::new("find-next-btn")
                     .small()
-                    .label("下一个")
+                    .label(self.tr("下一个"))
                     .on_click(cx.listener(|this, _, _window, cx| this.find_next(1, cx))),
             )
             .child(div().flex_1())
             .child(
                 Button::new("find-close-btn")
                     .small()
-                    .label("关闭")
+                    .label(self.tr("关闭"))
                     .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
             )
             .into_any_element()
@@ -5259,6 +5996,885 @@ impl RdiffApp {
         cx.notify();
     }
 
+    fn settings_tab_button(
+        &self,
+        tab: SettingsTab,
+        id: &'static str,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.settings_tab == tab;
+        Button::new(id)
+            .small()
+            .label(label)
+            .toggled(active)
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.settings_tab = tab;
+                this.capturing_shortcut = None;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn render_settings_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let language = self.settings.language.clone();
+        let tabs = h_flex()
+            .gap_2()
+            .items_center()
+            .child(self.settings_tab_button(
+                SettingsTab::Appearance,
+                "settings-tab-appearance",
+                translate(&language, "外观"),
+                cx,
+            ))
+            .child(self.settings_tab_button(
+                SettingsTab::Editor,
+                "settings-tab-editor",
+                translate(&language, "编辑"),
+                cx,
+            ))
+            .child(self.settings_tab_button(
+                SettingsTab::DiffMerge,
+                "settings-tab-diff-merge",
+                translate(&language, "差异与合并"),
+                cx,
+            ))
+            .child(self.settings_tab_button(
+                SettingsTab::Shortcuts,
+                "settings-tab-shortcuts",
+                translate(&language, "快捷键"),
+                cx,
+            ))
+            .child(self.settings_tab_button(
+                SettingsTab::Recent,
+                "settings-tab-recent",
+                translate(&language, "最近与重置"),
+                cx,
+            ));
+
+        let body = match self.settings_tab {
+            SettingsTab::Appearance => self.render_settings_appearance(&language, cx),
+            SettingsTab::Editor => self.render_settings_editor(&language, cx),
+            SettingsTab::DiffMerge => self.render_settings_merge(&language, cx),
+            SettingsTab::Shortcuts => self.render_settings_shortcuts(&language, cx),
+            SettingsTab::Recent => self.render_settings_recent(&language, cx),
+        };
+
+        let footer = h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                Button::new("settings-reset-btn")
+                    .small()
+                    .label(translate(&language, "恢复默认设置"))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.reset_all_settings(window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("settings-reset-layout-btn")
+                    .small()
+                    .label(translate(&language, "重置窗口与分栏"))
+                    .on_click(cx.listener(|this, _, window, cx| this.reset_layout(window, cx))),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("settings-close-btn")
+                    .small()
+                    .primary()
+                    .label(translate(&language, "关闭"))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_settings(window, cx))),
+            );
+
+        v_flex()
+            .w(px(780.))
+            .h(px(640.))
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .child(translate(&language, "设置")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(translate(
+                                &language,
+                                "外观/编辑/差异选项即时生效；快捷键在重启后生效",
+                            )),
+                    ),
+            )
+            .child(tabs)
+            .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
+            .child(footer)
+            .into_any_element()
+    }
+
+    fn render_settings_appearance(&mut self, language: &str, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = v_flex().gap_2();
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(130.))
+                        .text_xs()
+                        .child(translate(language, "主题")),
+                )
+                .child(
+                    Button::new("settings-theme-system")
+                        .small()
+                        .label(translate(language, "跟随系统"))
+                        .toggled(self.settings.theme == ThemePref::System)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_theme_pref(ThemePref::System, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("settings-theme-light")
+                        .small()
+                        .label(translate(language, "亮"))
+                        .toggled(self.settings.theme == ThemePref::Light)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_theme_pref(ThemePref::Light, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("settings-theme-dark")
+                        .small()
+                        .label(translate(language, "暗"))
+                        .toggled(self.settings.theme == ThemePref::Dark)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_theme_pref(ThemePref::Dark, window, cx)
+                        })),
+                ),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(130.))
+                        .text_xs()
+                        .child(translate(language, "界面语言")),
+                )
+                .child(
+                    Button::new("settings-lang-zh")
+                        .small()
+                        .label(translate(language, "中文"))
+                        .toggled(self.settings.language == "zh-CN")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_language("zh-CN", window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("settings-lang-en")
+                        .small()
+                        .label("English")
+                        .toggled(self.settings.language == "en")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.set_language("en", window, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(translate(language, "切换后立即生效")),
+                ),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(130.))
+                        .text_xs()
+                        .child(translate(language, "字体族")),
+                )
+                .child(Input::new(&self.settings_font_input).w(px(280.))),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(130.))
+                        .text_xs()
+                        .child(translate(language, "字号 (8–18)")),
+                )
+                .child(Input::new(&self.settings_font_size_input).w(px(90.))),
+        );
+        panel = panel.child(
+            div()
+                .pt_2()
+                .text_xs()
+                .font_medium()
+                .child(translate(language, "自定义颜色（#RRGGBB 或 #RRGGBBAA）")),
+        );
+        for (idx, key) in COLOR_KEYS.iter().enumerate() {
+            let swatch = self
+                .settings
+                .custom_colors
+                .get(*key)
+                .and_then(|value| paint::parse_hex_color(value))
+                .unwrap_or_else(|| cx.theme().border);
+            panel = panel.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(130.))
+                            .text_xs()
+                            .child(translate(language, COLOR_LABELS[idx])),
+                    )
+                    .child(Input::new(&self.settings_color_inputs[idx]).w(px(140.)))
+                    .child(
+                        div()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded_sm()
+                            .bg(swatch)
+                            .border_1()
+                            .border_color(cx.theme().border),
+                    )
+                    .child(
+                        Button::new(format!("settings-color-reset-{key}"))
+                            .small()
+                            .label(translate(language, "默认"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.settings.custom_colors.remove(*key);
+                                this.settings.save();
+                                this.settings_color_inputs[idx]
+                                    .update(cx, |state, cx| state.set_value("", window, cx));
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        panel.into_any_element()
+    }
+
+    fn render_settings_editor(&mut self, language: &str, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = v_flex().gap_2();
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "自动换行")),
+                )
+                .child(
+                    Button::new("settings-word-wrap-btn")
+                        .small()
+                        .label(translate(
+                            language,
+                            if self.settings.word_wrap {
+                                "开"
+                            } else {
+                                "关"
+                            },
+                        ))
+                        .toggled(self.settings.word_wrap)
+                        .on_click(cx.listener(|this, _, _window, cx| this.toggle_word_wrap(cx))),
+                ),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "显示行号")),
+                )
+                .child(
+                    Button::new("settings-line-numbers-btn")
+                        .small()
+                        .label(translate(
+                            language,
+                            if self.settings.show_line_numbers {
+                                "开"
+                            } else {
+                                "关"
+                            },
+                        ))
+                        .toggled(self.settings.show_line_numbers)
+                        .on_click(cx.listener(|this, _, _window, cx| this.toggle_line_numbers(cx))),
+                ),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "显示空白字符")),
+                )
+                .child(
+                    Button::new("settings-whitespace-btn")
+                        .small()
+                        .label(translate(
+                            language,
+                            if self.settings.show_whitespace_chars {
+                                "开"
+                            } else {
+                                "关"
+                            },
+                        ))
+                        .toggled(self.settings.show_whitespace_chars)
+                        .on_click(cx.listener(|this, _, _window, cx| this.toggle_whitespace(cx))),
+                ),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "高亮空白差异")),
+                )
+                .child(
+                    Button::new("settings-highlight-ws-btn")
+                        .small()
+                        .label(translate(
+                            language,
+                            if self.settings.highlight_whitespace_delta {
+                                "开"
+                            } else {
+                                "关"
+                            },
+                        ))
+                        .toggled(self.settings.highlight_whitespace_delta)
+                        .on_click(cx.listener(|this, _, _window, cx| this.toggle_highlight_ws(cx))),
+                ),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "输入窗格方向")),
+                )
+                .child(
+                    Button::new("settings-split-orientation-btn")
+                        .small()
+                        .label(match self.settings.split_orientation {
+                            SplitOrientation::SideBySide => translate(language, "并排"),
+                            SplitOrientation::Stacked => translate(language, "上下"),
+                        })
+                        .on_click(
+                            cx.listener(|this, _, _window, cx| this.toggle_split_orientation(cx)),
+                        ),
+                ),
+        );
+        if self.session.inputs.len() >= 2 {
+            let mut row = h_flex().gap_2().items_center().child(
+                div()
+                    .w(px(220.))
+                    .text_xs()
+                    .child(translate(language, "显示输入窗格")),
+            );
+            for side in 0..self.session.inputs.len().min(3) {
+                let visible = !self.settings.pane_is_hidden(side);
+                row = row.child(
+                    Button::new(format!("settings-pane-{side}-btn"))
+                        .small()
+                        .label(slot_letter(side))
+                        .toggled(visible)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.toggle_pane_visibility(side, cx)
+                        })),
+                );
+            }
+            panel = panel.child(row);
+        }
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "Tab 宽度 (1–16)")),
+                )
+                .child(Input::new(&self.settings_tab_size_input).w(px(90.))),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "Tab 插入空格")),
+                )
+                .child(
+                    Button::new("settings-replace-tabs-btn")
+                        .small()
+                        .label(translate(
+                            language,
+                            if self.settings.replace_tabs {
+                                "开"
+                            } else {
+                                "关"
+                            },
+                        ))
+                        .toggled(self.settings.replace_tabs)
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.settings.replace_tabs = !this.settings.replace_tabs;
+                            this.settings.save();
+                            cx.notify();
+                        })),
+                ),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "自动缩进")),
+                )
+                .child(
+                    Button::new("settings-auto-indent-btn")
+                        .small()
+                        .label(translate(
+                            language,
+                            if self.settings.auto_indentation {
+                                "开"
+                            } else {
+                                "关"
+                            },
+                        ))
+                        .toggled(self.settings.auto_indentation)
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.settings.auto_indentation = !this.settings.auto_indentation;
+                            this.settings.save();
+                            cx.notify();
+                        })),
+                ),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "自动复制选区到剪贴板")),
+                )
+                .child(
+                    Button::new("settings-autocopy-btn")
+                        .small()
+                        .label(translate(
+                            language,
+                            if self.settings.auto_copy_selection {
+                                "开"
+                            } else {
+                                "关"
+                            },
+                        ))
+                        .toggled(self.settings.auto_copy_selection)
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.settings.auto_copy_selection = !this.settings.auto_copy_selection;
+                            this.last_auto_copy_input = None;
+                            this.last_auto_copy_output = None;
+                            this.settings.save();
+                            cx.notify();
+                        })),
+                ),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "覆盖保存前生成 .orig 备份")),
+                )
+                .child(
+                    Button::new("settings-backup-btn")
+                        .small()
+                        .label(translate(
+                            language,
+                            if self.settings.create_backup_files {
+                                "开"
+                            } else {
+                                "关"
+                            },
+                        ))
+                        .toggled(self.settings.create_backup_files)
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.settings.create_backup_files = !this.settings.create_backup_files;
+                            this.settings.save();
+                            cx.notify();
+                        })),
+                ),
+        );
+        panel.into_any_element()
+    }
+
+    fn render_settings_merge(&mut self, language: &str, cx: &mut Context<Self>) -> AnyElement {
+        let ws_label = |value: u8| -> String {
+            match value {
+                1 => "A".to_owned(),
+                2 => "B".to_owned(),
+                3 => "C".to_owned(),
+                _ => translate(language, "关闭"),
+            }
+        };
+        let mut panel = v_flex().gap_2();
+        for (which, label, enabled, id) in [
+            (
+                0u8,
+                translate(language, "忽略大小写"),
+                self.settings.ignore_case,
+                "settings-ignore-case-btn",
+            ),
+            (
+                1,
+                translate(language, "忽略数字"),
+                self.settings.ignore_numbers,
+                "settings-ignore-numbers-btn",
+            ),
+            (
+                2,
+                translate(language, "忽略 C/C++ 注释"),
+                self.settings.ignore_comments,
+                "settings-ignore-comments-btn",
+            ),
+        ] {
+            panel = panel.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(px(220.)).text_xs().child(label))
+                    .child(
+                        Button::new(id)
+                            .small()
+                            .label(translate(language, if enabled { "开" } else { "关" }))
+                            .toggled(enabled)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_diff_option_in_settings(which, window, cx)
+                            })),
+                    ),
+            );
+        }
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "自动前进")),
+                )
+                .child(
+                    Button::new("settings-auto-advance-btn")
+                        .small()
+                        .label(translate(
+                            language,
+                            if self.settings.auto_advance {
+                                "开"
+                            } else {
+                                "关"
+                            },
+                        ))
+                        .toggled(self.settings.auto_advance)
+                        .on_click(cx.listener(|this, _, _window, cx| this.toggle_auto_advance(cx))),
+                ),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "自动前进延迟 (0–2000 ms)")),
+                )
+                .child(
+                    Button::new("settings-delay-dec")
+                        .small()
+                        .label("-")
+                        .on_click(
+                            cx.listener(|this, _, _window, cx| this.adjust_advance_delay(-50, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(80.))
+                        .text_xs()
+                        .child(format!("{} ms", self.settings.auto_advance_delay_ms)),
+                )
+                .child(
+                    Button::new("settings-delay-inc")
+                        .small()
+                        .label("+")
+                        .on_click(
+                            cx.listener(|this, _, _window, cx| this.adjust_advance_delay(50, cx)),
+                        ),
+                ),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "两文件空白冲突默认来源")),
+                )
+                .child(
+                    Button::new("settings-ws2-btn")
+                        .small()
+                        .label(ws_label(self.settings.white_space_2file_default))
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.cycle_whitespace_default(false, cx)
+                        })),
+                ),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "三路空白冲突默认来源")),
+                )
+                .child(
+                    Button::new("settings-ws3-btn")
+                        .small()
+                        .label(ws_label(self.settings.white_space_3file_default))
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.cycle_whitespace_default(true, cx)
+                        })),
+                ),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "正则自动合并表达式")),
+                )
+                .child(Input::new(&self.settings_regex_input).w(px(280.))),
+        );
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .text_xs()
+                        .child(translate(language, "合并开始时运行正则自动合并")),
+                )
+                .child(
+                    Button::new("settings-regex-start-btn")
+                        .small()
+                        .label(translate(
+                            language,
+                            if self.settings.regex_on_merge_start {
+                                "开"
+                            } else {
+                                "关"
+                            },
+                        ))
+                        .toggled(self.settings.regex_on_merge_start)
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.settings.regex_on_merge_start =
+                                !this.settings.regex_on_merge_start;
+                            this.settings.save();
+                            cx.notify();
+                        })),
+                ),
+        );
+        panel.into_any_element()
+    }
+
+    fn render_settings_shortcuts(&mut self, language: &str, cx: &mut Context<Self>) -> AnyElement {
+        let entries = crate::shortcuts::SHORTCUTS;
+        let half = entries.len().div_ceil(2);
+        let mut columns = Vec::new();
+        for slice in [&entries[..half], &entries[half..]] {
+            let mut column = v_flex().flex_1().gap_1();
+            for def in slice {
+                let capturing = self.capturing_shortcut.as_deref() == Some(def.id);
+                let key_label = if capturing {
+                    translate(language, "按下快捷键…")
+                } else {
+                    crate::shortcuts::effective_keystroke(def.id, &self.settings.shortcuts)
+                };
+                let action_id = def.id.to_owned();
+                let action_id_reset = def.id.to_owned();
+                column = column.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(130.))
+                                .text_xs()
+                                .truncate()
+                                .child(translate(language, def.label)),
+                        )
+                        .child(
+                            Button::new(format!("shortcut-key-{}", def.id))
+                                .small()
+                                .label(key_label)
+                                .toggled(capturing)
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.capturing_shortcut = Some(action_id.clone());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new(format!("shortcut-reset-{}", def.id))
+                                .small()
+                                .label(translate(language, "默认"))
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.reset_shortcut(&action_id_reset, cx)
+                                })),
+                        ),
+                );
+            }
+            columns.push(column);
+        }
+        let grid = h_flex()
+            .gap_4()
+            .items_start()
+            .child(columns.remove(0))
+            .child(columns.remove(0));
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(translate(
+                        language,
+                        "点击按键按钮后按下新组合；修改保存在设置中，重启 rdiff 后生效。",
+                    )),
+            )
+            .child(grid)
+            .into_any_element()
+    }
+
+    fn render_settings_recent(&mut self, language: &str, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let list_column = |title: String, items: &[String]| {
+            let mut column = v_flex().flex_1().gap_1();
+            column = column.child(div().text_xs().font_medium().child(title));
+            if items.is_empty() {
+                column = column.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(translate(language, "（无）")),
+                );
+            }
+            for item in items.iter().take(9) {
+                column = column.child(div().w(px(340.)).text_xs().truncate().child(item.clone()));
+            }
+            if items.len() > 9 {
+                column = column.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("… +{}", items.len() - 9)),
+                );
+            }
+            column.into_any_element()
+        };
+        let inputs = list_column(
+            format!(
+                "{} ({})",
+                translate(language, "最近输入"),
+                self.settings.recent_inputs.len()
+            ),
+            &self.settings.recent_inputs,
+        );
+        let outputs = list_column(
+            format!(
+                "{} ({})",
+                translate(language, "最近输出"),
+                self.settings.recent_outputs.len()
+            ),
+            &self.settings.recent_outputs,
+        );
+        v_flex()
+            .gap_3()
+            .child(h_flex().gap_4().items_start().child(inputs).child(outputs))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("settings-clear-recent-inputs")
+                            .small()
+                            .label(translate(language, "清除最近输入"))
+                            .on_click(cx.listener(|this, _, _window, cx| this.clear_recent(1, cx))),
+                    )
+                    .child(
+                        Button::new("settings-clear-recent-outputs")
+                            .small()
+                            .label(translate(language, "清除最近输出"))
+                            .on_click(cx.listener(|this, _, _window, cx| this.clear_recent(2, cx))),
+                    )
+                    .child(
+                        Button::new("settings-clear-recent-all")
+                            .small()
+                            .label(translate(language, "清除全部最近"))
+                            .on_click(cx.listener(|this, _, _window, cx| this.clear_recent(0, cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_stats_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let stats = crate::stats::compute_stats(&self.session, &self.model);
         let roles = ["A", "B", "C"];
@@ -5270,37 +6886,44 @@ impl RdiffApp {
             .bg(cx.theme().popover)
             .border_1()
             .border_color(cx.theme().border)
-            .child(div().text_sm().font_medium().child("统计"))
+            .child(div().text_sm().font_medium().child(self.tr("统计")))
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "对齐行 {} · 差异行 {}",
-                        self.model.rows.len(),
-                        stats.changed_rows
+                    .child(self.trf(
+                        "对齐行 %{rows} · 差异行 %{changed}",
+                        &[
+                            ("rows", &self.model.rows.len().to_string()),
+                            ("changed", &stats.changed_rows.to_string()),
+                        ],
                     )),
             );
         for (idx, input) in stats.inputs.iter().enumerate() {
-            panel = panel.child(div().text_xs().child(format!(
-                "{}：{} 行 · {} 字节 · {} · 行尾 {}",
-                roles.get(idx).copied().unwrap_or("?"),
-                input.lines,
-                input.bytes,
-                input.encoding,
-                input.line_ending
+            panel = panel.child(div().text_xs().child(self.trf(
+                "%{role}：%{lines} 行 · %{bytes} 字节 · %{encoding} · 行尾 %{ending}",
+                &[
+                    ("role", roles.get(idx).copied().unwrap_or("?")),
+                    ("lines", &input.lines.to_string()),
+                    ("bytes", &input.bytes.to_string()),
+                    ("encoding", &input.encoding),
+                    ("ending", &input.line_ending),
+                ],
             )));
         }
         if stats.binary {
-            panel = panel.child(div().text_xs().child(format!(
-                "二进制：是 · 全部字节相同：{}",
-                if stats.binary_all_equal == Some(true) {
-                    "是"
-                } else {
-                    "否"
-                }
+            let all_equal = if stats.binary_all_equal == Some(true) {
+                self.tr("是")
+            } else {
+                self.tr("否")
+            };
+            panel = panel.child(div().text_xs().child(self.trf(
+                "二进制：是 · 全部字节相同：%{equal}",
+                &[("equal", &all_equal)],
             )));
         }
+        let same = self.tr("相同");
+        let different = self.tr("不同");
         let pairs: Vec<String> = stats
             .pairwise_equal
             .iter()
@@ -5309,7 +6932,7 @@ impl RdiffApp {
                     "{}↔{}: {}",
                     roles.get(*a).copied().unwrap_or("?"),
                     roles.get(*b).copied().unwrap_or("?"),
-                    if *equal { "相同" } else { "不同" }
+                    if *equal { &same } else { &different }
                 )
             })
             .collect();
@@ -5317,13 +6940,18 @@ impl RdiffApp {
             panel = panel.child(
                 div()
                     .text_xs()
-                    .child(format!("输入比较：{}", pairs.join(" · "))),
+                    .child(self.trf("输入比较：%{pairs}", &[("pairs", &pairs.join(" · "))])),
             );
         }
         if stats.conflict_total > 0 || self.is_merge() {
-            panel = panel.child(div().text_xs().child(format!(
-                "冲突组 {} · 已解决 {} · 未解决 {} · 空白冲突 {}",
-                stats.conflict_total, stats.solved, stats.unsolved, stats.whitespace_conflicts
+            panel = panel.child(div().text_xs().child(self.trf(
+                "冲突组 %{total} · 已解决 %{solved} · 未解决 %{unsolved} · 空白冲突 %{ws}",
+                &[
+                    ("total", &stats.conflict_total.to_string()),
+                    ("solved", &stats.solved.to_string()),
+                    ("unsolved", &stats.unsolved.to_string()),
+                    ("ws", &stats.whitespace_conflicts.to_string()),
+                ],
             )));
         }
         panel
@@ -5331,7 +6959,7 @@ impl RdiffApp {
                 h_flex().justify_end().child(
                     Button::new("stats-close-btn")
                         .small()
-                        .label("关闭")
+                        .label(self.tr("关闭"))
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.modal = None;
                             cx.notify();
@@ -5349,13 +6977,14 @@ impl RdiffApp {
             Modal::ConfirmModified(_) => self.render_confirm_modified(cx),
             Modal::ConfirmLineEnding { path, .. } => self.render_line_ending_confirm(path, cx),
             Modal::Stats => self.render_stats_modal(cx),
+            Modal::Settings => self.render_settings_modal(cx),
         };
         modal_overlay(cx).child(panel).into_any_element()
     }
 
     fn render_root(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let palette = paint::palette(cx);
-        let mono = cx.theme().mono_font_family.clone();
+        let palette = paint::palette(cx, &self.settings.custom_colors);
+        let mono = self.ui_font_family(cx);
 
         let mut root = v_flex()
             .relative()
@@ -5430,6 +7059,9 @@ impl RdiffApp {
             .on_action(cx.listener(|this, _: &FindNext, _window, cx| this.find_next(1, cx)))
             .on_action(cx.listener(|this, _: &FindPrev, _window, cx| this.find_next(-1, cx)))
             .on_action(cx.listener(|this, _: &PrintHtml, window, cx| this.export_html(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
+            )
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.handle_drop(paths, window, cx)
             }))
@@ -7153,5 +8785,378 @@ mod tests {
             app.read_with(cx, |app, _| assert!(app.modal.is_none()));
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn settings_panel_applies_typography_colors_language_and_reset(cx: &mut TestAppContext) {
+        let mut session = file_session(&[
+            ("base.txt", "a\n"),
+            ("local.txt", "b\n"),
+            ("remote.txt", "c\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        let handle: AnyWindowHandle = handle.into();
+        let mut old_font_key = 0u64;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            old_font_key = app.read_with(cx, |app, _| app.input_metrics.borrow().side_font_keys[0]);
+            assert_ne!(old_font_key, 0);
+            assert_eq!(window.find("open-btn").label(), Some("打开…"));
+            window.click("settings-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(matches!(app.modal, Some(Modal::Settings)));
+                assert_eq!(
+                    app.output_model.as_ref().unwrap().rows[0].text,
+                    "«合并冲突»"
+                );
+            });
+            app.update(cx, |app, cx| {
+                app.settings_font_input
+                    .update(cx, |state, cx| state.set_value("Consolas", window, cx));
+                app.settings_font_size_input
+                    .update(cx, |state, cx| state.set_value("17", window, cx));
+                app.settings_tab_size_input
+                    .update(cx, |state, cx| state.set_value("8", window, cx));
+                app.settings_color_inputs[3]
+                    .update(cx, |state, cx| state.set_value("#112233", window, cx));
+            });
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.settings.font_family(), Some("Consolas"));
+                assert_eq!(app.settings.font_size(), 17.0);
+                assert_eq!(app.settings.tab_size, 8);
+                assert_eq!(
+                    app.settings
+                        .custom_colors
+                        .get("diff_bg")
+                        .map(String::as_str),
+                    Some("#112233")
+                );
+            });
+            let colors = app.read_with(cx, |app, _| app.settings.custom_colors.clone());
+            let palette = paint::palette(cx, &colors);
+            assert_eq!(palette.b_bg, paint::parse_hex_color("#112233").unwrap());
+            app.read_with(cx, |app, _| {
+                let new_key = app.input_metrics.borrow().side_font_keys[0];
+                assert_ne!(new_key, old_font_key);
+            });
+            window.click("settings-theme-dark", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.settings.theme, ThemePref::Dark));
+            let dark_palette = paint::palette(cx, &colors);
+            assert_eq!(
+                dark_palette.b_bg,
+                paint::parse_hex_color("#112233").unwrap()
+            );
+            window.click("settings-lang-en", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("open-btn").label(), Some("Open…"));
+            assert_eq!(window.find("settings-close-btn").label(), Some("Close"));
+            assert_eq!(window.find("settings-tab-editor").label(), Some("Editor"));
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.settings.language, "en");
+                assert_eq!(app.tr("查找文本（Ctrl+F）"), "Find text (Ctrl+F)");
+                assert_eq!(
+                    app.output_model.as_ref().unwrap().rows[0].text,
+                    "«Merge conflict»"
+                );
+            });
+            window.click("settings-lang-zh", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("open-btn").label(), Some("打开…"));
+            window.click("settings-reset-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.settings.theme, ThemePref::System);
+                assert_eq!(app.settings.language, "zh-CN");
+                assert_eq!(app.settings.font_family(), None);
+                assert_eq!(app.settings.font_size(), 13.0);
+                assert_eq!(app.settings.tab_size, 4);
+                assert!(app.settings.custom_colors.is_empty());
+                assert!(matches!(app.modal, Some(Modal::Settings)));
+            });
+            assert_eq!(window.find("open-btn").label(), Some("打开…"));
+            window.click("settings-close-btn", cx);
+            app.read_with(cx, |app, _| assert!(app.modal.is_none()));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn settings_panel_tabs_shortcuts_and_recent_management(cx: &mut TestAppContext) {
+        let mut session = file_session(&[("base.txt", "a\n"), ("local.txt", "b\n")]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let settings = Settings {
+            recent_inputs: vec!["in-a.txt".to_owned(), "in-b.txt".to_owned()],
+            recent_outputs: vec!["out-a.txt".to_owned()],
+            ..Settings::default()
+        };
+        let (handle, app, _saved) = open_app(cx, session, settings);
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-,", cx);
+            assert!(
+                app.read_with(cx, |app, _| matches!(app.modal, Some(Modal::Settings))),
+                "Ctrl+, opens the settings panel"
+            );
+            window.click("settings-tab-editor", cx);
+            window.render_frame(cx);
+            window.click("settings-autocopy-btn", cx);
+            window.click("settings-backup-btn", cx);
+            window.click("settings-replace-tabs-btn", cx);
+            window.click("settings-auto-indent-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.settings.auto_copy_selection);
+                assert!(!app.settings.create_backup_files);
+                assert!(!app.settings.replace_tabs);
+                assert!(!app.settings.auto_indentation);
+            });
+            window.click("settings-tab-diff-merge", cx);
+            window.render_frame(cx);
+            window.click("settings-delay-inc", cx);
+            window.click("settings-ws3-btn", cx);
+            window.click("settings-ignore-case-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.settings.auto_advance_delay_ms, 550);
+                assert_eq!(app.settings.white_space_3file_default, 1);
+                assert!(app.settings.ignore_case);
+                assert!(matches!(app.modal, Some(Modal::Settings)));
+            });
+            window.click("settings-tab-shortcuts", cx);
+            window.render_frame(cx);
+            window.click("shortcut-key-save", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.capturing_shortcut.as_deref(), Some("save"));
+            });
+            window.press("ctrl-alt-s", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.capturing_shortcut, None);
+                assert_eq!(
+                    app.settings.shortcuts.get("save").map(String::as_str),
+                    Some("ctrl-alt-s")
+                );
+                assert!(app.toast.as_deref().unwrap_or("").contains("ctrl-alt-s"));
+            });
+            window.click("shortcut-key-open", cx);
+            window.press("escape", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.capturing_shortcut, None);
+                assert!(!app.settings.shortcuts.contains_key("open"));
+                assert!(matches!(app.modal, Some(Modal::Settings)));
+            });
+            window.click("shortcut-reset-save", cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.settings.shortcuts.contains_key("save"));
+            });
+            window.click("settings-tab-recent", cx);
+            window.render_frame(cx);
+            window.click("settings-clear-recent-inputs", cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.settings.recent_inputs.is_empty());
+                assert_eq!(app.settings.recent_outputs.len(), 1);
+            });
+            window.click("settings-clear-recent-all", cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.settings.recent_outputs.is_empty());
+            });
+            app.update(cx, |app, _| {
+                app.settings.layout_output_ratio = 0.5;
+                app.settings.split_orientation = SplitOrientation::Stacked;
+            });
+            window.click("settings-reset-layout-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.settings.layout_output_ratio, 0.28);
+                assert_eq!(app.settings.split_orientation, SplitOrientation::SideBySide);
+            });
+            window.click("settings-reset-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.settings.auto_copy_selection);
+                assert!(app.settings.create_backup_files);
+                assert!(app.settings.replace_tabs);
+                assert!(app.settings.auto_indentation);
+                assert_eq!(app.settings.auto_advance_delay_ms, 500);
+                assert_eq!(app.settings.white_space_3file_default, 0);
+                assert!(!app.settings.ignore_case);
+                assert!(app.settings.shortcuts.is_empty());
+                assert!(app.settings.path_override.is_some());
+            });
+            window.click("settings-close-btn", cx);
+            app.read_with(cx, |app, _| assert!(app.modal.is_none()));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn shortcut_override_rebinds_save_on_startup(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rdiff-s7-shortcut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.txt");
+        let mut session = file_session(&[
+            ("base.txt", "a\n"),
+            ("local.txt", "b\n"),
+            ("remote.txt", "a\n"),
+        ]);
+        session.merge = true;
+        session.output = Some(out.clone());
+        session.compute(&[]).unwrap();
+        let mut settings = Settings::default();
+        settings
+            .shortcuts
+            .insert("save".to_owned(), "ctrl-alt-k".to_owned());
+        let (handle, app, saved_ok) = open_app(cx, session, settings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-s", cx);
+            app.read_with(cx, |_, _| assert!(!saved_ok.get()));
+            assert!(!out.exists());
+            window.press("ctrl-alt-k", cx);
+            app.read_with(cx, |_, _| assert!(saved_ok.get()));
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "b\n");
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn output_editor_tab_size_replace_tabs_and_auto_indent(cx: &mut TestAppContext) {
+        let mut session = file_session(&[
+            ("base.txt", "a\n"),
+            ("local.txt", "    x\n"),
+            ("remote.txt", "a\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("f2", cx);
+            window.press("enter", cx);
+            window.input("y", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["    x", "    y"]
+                );
+            });
+            window.press("home", cx);
+            window.press("tab", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["    x", "        y"]
+                );
+            });
+            app.update(cx, |app, _| app.settings.replace_tabs = false);
+            window.press("home", cx);
+            window.press("tab", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["    x", "\t        y"]
+                );
+            });
+            app.update(cx, |app, _| {
+                app.settings.auto_indentation = false;
+                app.settings.tab_size = 4;
+            });
+            window.press("end", cx);
+            window.press("enter", cx);
+            window.input("z", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["    x", "\t        y", "z"]
+                );
+            });
+        })
+        .unwrap();
+    }
+
+    fn has_han(text: &str) -> bool {
+        text.chars()
+            .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+    }
+
+    fn han_literals(source: &str) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut chars = source.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch != '"' {
+                continue;
+            }
+            let mut literal = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => {
+                        if let Some(next) = chars.next() {
+                            literal.push(next);
+                        }
+                    }
+                    '"' => break,
+                    other => literal.push(other),
+                }
+            }
+            if has_han(&literal) {
+                out.insert(literal);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn locale_dictionary_covers_ui_literals_and_english_has_no_chinese() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let en_text = std::fs::read_to_string(root.join("locales/en.yml")).unwrap();
+        let zh_text = std::fs::read_to_string(root.join("locales/zh-CN.yml")).unwrap();
+        assert!(zh_text.contains("_version: 1"));
+        let mut en_keys = std::collections::BTreeSet::new();
+        for line in en_text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix('"') {
+                let (key, value) = rest
+                    .split_once("\": \"")
+                    .and_then(|(key, rest)| rest.strip_suffix('"').map(|value| (key, value)))
+                    .unwrap_or_else(|| panic!("bad en.yml line: {trimmed}"));
+                assert!(en_keys.insert(key.to_owned()), "duplicate en key: {key}");
+                assert!(
+                    !has_han(value),
+                    "English translation still contains Chinese: {key} => {value}"
+                );
+            }
+        }
+        let app_source = std::fs::read_to_string(root.join("src/ui/app.rs")).unwrap();
+        let app_ui = app_source.split("mod tests").next().unwrap();
+        let export_source = std::fs::read_to_string(root.join("src/export.rs")).unwrap();
+        let export_ui = export_source.split("mod tests").next().unwrap();
+        let mut literals = han_literals(app_ui);
+        literals.extend(han_literals(export_ui));
+        for key in &literals {
+            assert!(
+                en_keys.contains(key),
+                "missing English translation for UI literal: {key}"
+            );
+            let translated = translate("en", key);
+            assert_ne!(
+                &translated, key,
+                "English lookup fell back to Chinese: {key}"
+            );
+            assert!(!has_han(&translated), "English value has Chinese: {key}");
+        }
+        assert_eq!(translate("zh-CN", "保存"), "保存");
+        assert_eq!(translate("en", "保存"), "Save");
+        assert_eq!(
+            translate_args("en", "已保存到 %{path}", &[("path", "x.txt")]),
+            "Saved to x.txt"
+        );
     }
 }
