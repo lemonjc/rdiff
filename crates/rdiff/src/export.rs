@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::session::Session;
+use crate::syntax::{self, SyntaxKind, SyntaxSpan};
 use crate::view_model::{InputModel, OutputModel, highlight_ranges, row_line};
 
 pub fn escape_html(text: &str) -> String {
@@ -22,28 +23,117 @@ pub fn escape_html(text: &str) -> String {
     out
 }
 
-/// Escape `text` and wrap the given char ranges in `<span class="fine">`.
-fn highlight_html(text: &str, ranges: &[(usize, usize)]) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut masked = vec![false; chars.len()];
-    for &(start, end) in ranges {
-        for flag in masked.iter_mut().take(end.min(chars.len())).skip(start) {
-            *flag = true;
+fn syntax_class(kind: SyntaxKind) -> &'static str {
+    match kind {
+        SyntaxKind::Comment => "comment",
+        SyntaxKind::Keyword => "keyword",
+        SyntaxKind::String => "string",
+        SyntaxKind::Number => "number",
+        SyntaxKind::Type => "type",
+        SyntaxKind::Function => "function",
+        SyntaxKind::Constant => "constant",
+        SyntaxKind::Tag => "tag",
+        SyntaxKind::Attribute => "attribute",
+        SyntaxKind::Operator => "operator",
+        SyntaxKind::Invalid => "invalid",
+    }
+}
+
+fn merged_char_ranges(ranges: &[(usize, usize)], limit: usize) -> Vec<(usize, usize)> {
+    let mut sorted: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter_map(|&(start, end)| {
+            let start = start.min(limit);
+            let end = end.min(limit);
+            (end > start).then_some((start, end))
+        })
+        .collect();
+    sorted.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in sorted {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
         }
     }
+    merged
+}
+
+/// Escape `text` and wrap char ranges in syntax and/or fine-diff spans.
+fn styled_html(text: &str, fine_ranges: &[(usize, usize)], syntax_spans: &[SyntaxSpan]) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let char_count = chars.len();
+    if char_count == 0 {
+        return String::new();
+    }
+    let fine_ranges = merged_char_ranges(fine_ranges, char_count);
+    let syntax_spans: Vec<SyntaxSpan> = syntax_spans
+        .iter()
+        .filter_map(|span| {
+            let start = span.start.min(char_count);
+            let end = span.end.min(char_count);
+            (end > start).then_some(SyntaxSpan {
+                start,
+                end,
+                kind: span.kind,
+            })
+        })
+        .collect();
+    let mut boundaries = Vec::with_capacity(2 + fine_ranges.len() * 2 + syntax_spans.len() * 2);
+    boundaries.push(0);
+    boundaries.push(char_count);
+    for &(start, end) in &fine_ranges {
+        boundaries.push(start);
+        boundaries.push(end);
+    }
+    for span in &syntax_spans {
+        boundaries.push(span.start);
+        boundaries.push(span.end);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
     let mut out = String::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let flag = masked[i];
-        let start = i;
-        while i < chars.len() && masked[i] == flag {
-            i += 1;
+    let mut fine_idx = 0usize;
+    let mut syntax_idx = 0usize;
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if end <= start {
+            continue;
         }
-        let piece: String = chars[start..i].iter().collect();
-        if flag {
-            let _ = write!(out, "<span class=\"fine\">{}</span>", escape_html(&piece));
+        while fine_idx < fine_ranges.len() && fine_ranges[fine_idx].1 <= start {
+            fine_idx += 1;
+        }
+        let is_fine = fine_ranges
+            .get(fine_idx)
+            .is_some_and(|&(range_start, range_end)| range_start <= start && end <= range_end);
+        while syntax_idx < syntax_spans.len() && syntax_spans[syntax_idx].end <= start {
+            syntax_idx += 1;
+        }
+        let kind = syntax_spans
+            .get(syntax_idx)
+            .filter(|span| span.start <= start && end <= span.end)
+            .map(|span| span.kind);
+        let piece: String = chars[start..end].iter().collect();
+        let escaped = escape_html(&piece);
+        if is_fine || kind.is_some() {
+            if is_fine && let Some(kind) = kind {
+                let _ = write!(
+                    out,
+                    "<span class=\"syn {} fine\">{escaped}</span>",
+                    syntax_class(kind)
+                );
+            } else if let Some(kind) = kind {
+                let _ = write!(
+                    out,
+                    "<span class=\"syn {}\">{escaped}</span>",
+                    syntax_class(kind)
+                );
+            } else {
+                let _ = write!(out, "<span class=\"fine\">{escaped}</span>");
+            }
         } else {
-            out.push_str(&escape_html(&piece));
+            out.push_str(&escaped);
         }
     }
     out
@@ -81,6 +171,18 @@ pub fn render_html_for(session: &Session, locale: &str) -> String {
         session.merge_active(),
         session.doc.as_ref(),
     );
+    let input_syntax: Vec<Option<Vec<Vec<SyntaxSpan>>>> = (0..side_count)
+        .map(|side| {
+            let slot = session.inputs.get(side)?;
+            let language = session.input_language(side)?;
+            syntax::highlight_lines(&language, &slot.source.lines)
+        })
+        .collect();
+    let output_syntax: Option<Vec<Vec<SyntaxSpan>>> = output_model.as_ref().and_then(|model| {
+        let language = session.output_language()?;
+        let lines: Vec<String> = model.rows.iter().map(|row| row.text.clone()).collect();
+        syntax::highlight_lines(&language, &lines)
+    });
 
     let html_lang = if locale.starts_with("en") {
         "en"
@@ -111,6 +213,17 @@ th{background:#f6f8fa;text-align:left;font-family:system-ui,sans-serif}\
 .output-line{display:block}\
 .output-conflict{color:#b42318}\
 .output-edited{background:#fff8c5}\
+.syn.comment{color:#6a737d}\
+.syn.keyword{color:#a626a4}\
+.syn.string{color:#22863a}\
+.syn.number{color:#b76e00}\
+.syn.type{color:#1a56db}\
+.syn.function{color:#005cc5}\
+.syn.constant{color:#b76e00}\
+.syn.tag{color:#d73a49}\
+.syn.attribute{color:#9a6700}\
+.syn.operator{color:#0550ae}\
+.syn.invalid{color:#cf222e}\
 .marker{display:inline-block;width:2ch;font-weight:600}\
 </style></head><body>",
     );
@@ -175,11 +288,17 @@ th{background:#f6f8fa;text-align:left;font-family:system-ui,sans-serif}\
                     .and_then(|slot| slot.source.lines.get(line_idx))
             {
                 let ranges = highlight_ranges(row, side);
+                let syntax_spans: &[SyntaxSpan] = input_syntax
+                    .get(side)
+                    .and_then(|lines| lines.as_ref())
+                    .and_then(|lines| lines.get(line_idx))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 let _ = write!(
                     html,
                     "<span class=\"ln\">{}</span> {}",
                     line_idx + 1,
-                    highlight_html(line, &ranges)
+                    styled_html(line, &ranges, syntax_spans)
                 );
             } else {
                 html.push_str("<span class=\"missing\">∅</span>");
@@ -212,11 +331,20 @@ th{background:#f6f8fa;text-align:left;font-family:system-ui,sans-serif}\
                     } else {
                         "output-line"
                     };
+                    let syntax_spans: &[SyntaxSpan] = if view.placeholder || view.conflict {
+                        &[]
+                    } else {
+                        output_syntax
+                            .as_ref()
+                            .and_then(|lines| lines.get(out_row))
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[])
+                    };
                     let _ = write!(
                         html,
                         "<span class=\"{class}\"><span class=\"marker\">{}</span>{}</span>",
                         escape_html(marker),
-                        escape_html(&view.text)
+                        styled_html(&view.text, &[], syntax_spans)
                     );
                 }
             }
@@ -298,6 +426,67 @@ mod tests {
         };
         session.compute(&[]).unwrap();
         session
+    }
+
+    fn file_slot(name: &str, text: &str) -> InputSlot {
+        let path = PathBuf::from(name);
+        let mut source = SourceText::from_text(text);
+        source.path = Some(path.clone());
+        InputSlot {
+            source,
+            origin: InputOrigin::File(path),
+            encoding_manual: false,
+        }
+    }
+
+    #[test]
+    fn html_highlights_rust_and_combines_fine_diff_with_syntax() {
+        let mut session = Session {
+            inputs: vec![
+                file_slot("a.rs", "fn main() {\n    let s = \"<tag>&\";\n}\n"),
+                file_slot("b.rs", "fn mains() {\n    let s = \"<tag>&\";\n}\n"),
+            ],
+            merge: true,
+            output: Some(PathBuf::from("merged.rs")),
+            ..Session::empty()
+        };
+        session.compute(&[]).unwrap();
+        let html = render_html(&session);
+        assert!(html.contains(".syn.keyword{color:#a626a4}"));
+        assert!(html.contains("class=\"syn keyword\""));
+        assert!(html.contains("class=\"syn string\""));
+        assert!(html.contains("&lt;tag&gt;&amp;"));
+        assert!(!html.contains("<tag>"));
+        assert!(
+            html.contains("syn function fine"),
+            "expected syntax + fine-diff combined class"
+        );
+        assert!(html.contains("output-line"));
+    }
+
+    #[test]
+    fn styled_html_combines_and_escapes_when_fine_covers_part_of_keyword() {
+        let html = styled_html(
+            "fn",
+            &[(0, 2)],
+            &[SyntaxSpan {
+                start: 0,
+                end: 2,
+                kind: SyntaxKind::Keyword,
+            }],
+        );
+        assert_eq!(html, "<span class=\"syn keyword fine\">fn</span>");
+        let escaped = styled_html(
+            "a < b",
+            &[],
+            &[SyntaxSpan {
+                start: 0,
+                end: 5,
+                kind: SyntaxKind::Operator,
+            }],
+        );
+        assert!(escaped.contains("a &lt; b"));
+        assert!(!escaped.contains("a < b"));
     }
 
     #[test]

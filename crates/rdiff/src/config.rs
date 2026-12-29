@@ -10,6 +10,7 @@ pub const CONFIG_KEYS: &[(&str, &str)] = &[
     ("HighlightWhitespaceDelta", "高亮仅空白差异的行"),
     ("ShowLineNumbers", "显示行号槽"),
     ("WordWrap", "自动换行"),
+    ("SyntaxHighlight", "启用语法高亮"),
     ("IgnoreCase", "行匹配忽略大小写"),
     ("IgnoreNumbers", "行匹配忽略数字"),
     ("IgnoreComments", "行匹配忽略 C/C++ 注释"),
@@ -107,6 +108,7 @@ fn set_key(settings: &mut Settings, key: &str, value: &str) -> Result<(), String
         }
         "ShowLineNumbers" => boolean(settings, key, |s, v| s.show_line_numbers = v)?,
         "WordWrap" => boolean(settings, key, |s, v| s.word_wrap = v)?,
+        "SyntaxHighlight" => boolean(settings, key, |s, v| s.syntax_highlight = v)?,
         "IgnoreCase" => boolean(settings, key, |s, v| s.ignore_case = v)?,
         "IgnoreNumbers" => boolean(settings, key, |s, v| s.ignore_numbers = v)?,
         "IgnoreComments" => boolean(settings, key, |s, v| s.ignore_comments = v)?,
@@ -200,6 +202,7 @@ pub fn current_value(settings: &Settings, key: &str) -> Option<String> {
         "HighlightWhitespaceDelta" => settings.highlight_whitespace_delta.to_string(),
         "ShowLineNumbers" => settings.show_line_numbers.to_string(),
         "WordWrap" => settings.word_wrap.to_string(),
+        "SyntaxHighlight" => settings.syntax_highlight.to_string(),
         "IgnoreCase" => settings.ignore_case.to_string(),
         "IgnoreNumbers" => settings.ignore_numbers.to_string(),
         "IgnoreComments" => settings.ignore_comments.to_string(),
@@ -245,6 +248,7 @@ mod tests {
             "ShowWhitespace=yes",
             "ShowLineNumbers=false",
             "WordWrap=on",
+            "SyntaxHighlight=false",
             "IgnoreCase=1",
             "IgnoreNumbers=true",
             "IgnoreComments=yes",
@@ -271,6 +275,7 @@ mod tests {
         assert!(settings.show_whitespace_chars);
         assert!(!settings.show_line_numbers);
         assert!(settings.word_wrap);
+        assert!(!settings.syntax_highlight);
         assert!(settings.ignore_case);
         assert!(settings.ignore_numbers);
         assert!(settings.ignore_comments);

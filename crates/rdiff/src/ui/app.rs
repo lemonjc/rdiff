@@ -2,8 +2,11 @@
 //! merge output pane and merge/conflict actions.
 
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TitleBar,
@@ -18,9 +21,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Div,
-    Entity, ExternalPaths, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding,
+    Entity, ExternalPaths, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    Pixels, Render, ScrollEvent, SharedString, Styled as _, Subscription, Window, canvas, div, px,
+    Pixels, Render, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, canvas, div, px,
 };
 use rdiff_core::{AlignAnchor, GlobalScope, GroupKind, Side, TextEncoding, validate_anchors};
 
@@ -29,11 +33,12 @@ use crate::row_metrics::{InputWrapStore, OutputWrapStore};
 use crate::search::{OutputRowMatches, SearchHit, SearchTarget, SideRowMatches};
 use crate::session::{InputOrigin, InputSlot, LineEndingChoice, OutputEncodingChoice, Session};
 use crate::settings::{Settings, SplitOrientation, ThemePref};
+use crate::syntax::{self, SyntaxSpan};
 use crate::ui::paint::{self, Palette, ROW_HEIGHT};
 use crate::ui::style;
 use crate::view_model::{
-    InputModel, InputPos, InputTextSelection, OutputModel, OverviewMode, input_rows_text,
-    input_selection_text, row_line,
+    InputModel, InputPos, InputTextSelection, OutputModel, OutputRowView, OverviewMode,
+    input_rows_text, input_selection_text, row_line,
 };
 
 mod actions {
@@ -256,8 +261,16 @@ enum Picker {
     InputEncoding(usize),
     OutputEncoding,
     OutputLineEnding,
+    LanguageInput(usize),
+    LanguageOutput,
     DeltaMenu,
     MoreMenu,
+}
+
+#[derive(Clone, Copy)]
+enum LanguageTarget {
+    Input(usize),
+    Output,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,8 +364,126 @@ struct OpenState {
     output: Option<PathBuf>,
 }
 
+/// Inputs up to this size are highlighted synchronously; larger documents
+/// highlight on the background executor to keep scrolling/typing responsive.
+const SYNTAX_SYNC_MAX_BYTES: usize = 256 * 1024;
+const SYNTAX_OUTPUT_DEBOUNCE_MS: u64 = 120;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SyntaxKey {
+    language: Option<String>,
+    hash: u64,
+}
+
+#[derive(Default)]
+struct SyntaxCacheState {
+    key: Option<SyntaxKey>,
+    spans: Option<Arc<Vec<Vec<SyntaxSpan>>>>,
+    generation: u64,
+    pending: bool,
+}
+
+impl SyntaxCacheState {
+    /// Accept a finished background result only if its request generation is
+    /// still the newest one for this cache.
+    fn accept(&mut self, generation: u64, spans: Option<Arc<Vec<Vec<SyntaxSpan>>>>) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.spans = spans;
+        self.pending = false;
+        true
+    }
+}
+
+fn hash_syntax_lines(lines: &[String]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    lines.len().hash(&mut hasher);
+    for line in lines {
+        let bytes = line.as_bytes();
+        bytes.len().hash(&mut hasher);
+        bytes.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn syntax_lines_bytes(lines: &[String]) -> usize {
+    lines.iter().map(|line| line.len() + 1).sum()
+}
+
+fn syntax_key(language: Option<String>, lines: &[String]) -> SyntaxKey {
+    SyntaxKey {
+        language,
+        hash: hash_syntax_lines(lines),
+    }
+}
+
+fn hash_output_rows(rows: &[OutputRowView]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    rows.len().hash(&mut hasher);
+    for row in rows {
+        let bytes = row.text.as_bytes();
+        bytes.len().hash(&mut hasher);
+        bytes.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn encoding_label_id(prefix: &str, label: &str) -> String {
     format!("{prefix}{}", label.to_ascii_lowercase().replace(' ', "-"))
+}
+
+fn language_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in name.to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+fn language_option_button(
+    id: impl Into<gpui_kit::ElementId>,
+    label: String,
+    selected: bool,
+    fg: Hsla,
+    selected_fg: Hsla,
+) -> Button {
+    let text_color = if selected { selected_fg } else { fg };
+    let button = Button::new(id)
+        .small()
+        .h(px(28.))
+        .w_full()
+        .justify_start()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(text_color)
+                        .child(label),
+                )
+                .when(selected, |this| {
+                    this.child(style::icon(style::icons::CHECK, text_color, 13.))
+                }),
+        );
+    style::choice_button(button, selected)
 }
 
 pub struct RdiffApp {
@@ -377,6 +508,9 @@ pub struct RdiffApp {
     output_metrics: Rc<RefCell<OutputWrapStore>>,
     word_wrap: bool,
     show_line_numbers: bool,
+    syntax_highlight: bool,
+    input_syntax: [SyntaxCacheState; 3],
+    output_syntax: SyntaxCacheState,
     split_drag: Option<SplitDrag>,
     scroll_drag: Option<ScrollDrag>,
     overview_mode: OverviewMode,
@@ -416,6 +550,8 @@ pub struct RdiffApp {
     advance_generation: u64,
     regex_input: Entity<InputState>,
     encoding_input: Entity<InputState>,
+    language_filter_input: Entity<InputState>,
+    _language_filter_sub: Option<Subscription>,
     picker: Option<Picker>,
     output_focus: FocusHandle,
     editor: OutputEditor,
@@ -459,6 +595,7 @@ impl RdiffApp {
         let auto_advance = settings.auto_advance;
         let word_wrap = settings.word_wrap;
         let show_line_numbers = settings.show_line_numbers;
+        let syntax_highlight = settings.syntax_highlight;
         let lines = lines_from_session(&session);
         let model = Rc::new(InputModel::build(
             &session.rows,
@@ -497,6 +634,9 @@ impl RdiffApp {
             InputState::new(window, cx)
                 .placeholder(translate(&language, "编码标签，如 gbk / shift_jis"))
         });
+        let language_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(translate(&language, "搜索语言…")));
+        let language_filter_sub = cx.observe(&language_filter_input, |_, _, cx| cx.notify());
         let find_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(translate(&language, "查找文本（Ctrl+F）"))
         });
@@ -641,6 +781,9 @@ impl RdiffApp {
             output_metrics,
             word_wrap,
             show_line_numbers,
+            syntax_highlight,
+            input_syntax: std::array::from_fn(|_| SyntaxCacheState::default()),
+            output_syntax: SyntaxCacheState::default(),
             split_drag: None,
             scroll_drag: None,
             overview_mode: OverviewMode::Normal,
@@ -680,6 +823,8 @@ impl RdiffApp {
             advance_generation: 0,
             regex_input,
             encoding_input,
+            language_filter_input,
+            _language_filter_sub: Some(language_filter_sub),
             picker: None,
             output_focus,
             editor: OutputEditor::new(),
@@ -839,10 +984,12 @@ impl RdiffApp {
                 let len = self.session.inputs.len();
                 if target < len {
                     self.session.inputs[target] = *slot;
+                    self.session.language_overrides[target] = None;
                 } else if len < 3 {
                     self.session.inputs.push(*slot);
                 } else {
                     self.session.inputs[2] = *slot;
+                    self.session.language_overrides[2] = None;
                 }
                 self.after_inputs_changed(window, cx, remember, toast);
             }
@@ -941,6 +1088,147 @@ impl RdiffApp {
         }
     }
 
+    fn input_auto_language(&self, side: usize) -> Option<String> {
+        self.session.input_language(side)
+    }
+
+    fn output_auto_language(&self) -> Option<String> {
+        self.session.output_language()
+    }
+
+    fn input_syntax_lines(&self, side: usize) -> Option<Arc<Vec<Vec<SyntaxSpan>>>> {
+        if !self.syntax_highlight {
+            return None;
+        }
+        self.input_syntax
+            .get(side)
+            .and_then(|cache| cache.spans.clone())
+    }
+
+    fn output_syntax_lines(&self) -> Option<Arc<Vec<Vec<SyntaxSpan>>>> {
+        if !self.syntax_highlight {
+            return None;
+        }
+        self.output_syntax.spans.clone()
+    }
+
+    /// Rebuild cached syntax spans for all input panes and the merge output.
+    /// Parsing happens once per (language, text) change; painting only reads
+    /// the cached spans.
+    fn refresh_syntax(&mut self, cx: &mut Context<Self>) {
+        if !self.syntax_highlight {
+            return;
+        }
+        for side in 0..3 {
+            self.refresh_input_syntax(side, cx);
+        }
+        self.refresh_output_syntax(cx);
+    }
+
+    fn refresh_input_syntax(&mut self, side: usize, cx: &mut Context<Self>) {
+        let Some(slot) = self.session.inputs.get(side) else {
+            self.input_syntax[side] = SyntaxCacheState::default();
+            return;
+        };
+        let language = self.input_auto_language(side);
+        let key = syntax_key(language.clone(), &slot.source.lines);
+        let cache = &mut self.input_syntax[side];
+        if cache.key.as_ref() == Some(&key)
+            && (language.is_none() || cache.spans.is_some() || cache.pending)
+        {
+            return;
+        }
+        cache.generation = cache.generation.wrapping_add(1);
+        let generation = cache.generation;
+        cache.key = Some(key);
+        cache.pending = false;
+        let Some(language) = language else {
+            cache.spans = None;
+            return;
+        };
+        if syntax_lines_bytes(&slot.source.lines) <= SYNTAX_SYNC_MAX_BYTES {
+            cache.spans = syntax::highlight_lines(&language, &slot.source.lines).map(Arc::new);
+            return;
+        }
+        let lines = slot.source.lines.clone();
+        cache.pending = true;
+        let task =
+            cx.background_spawn(
+                async move { syntax::highlight_lines(&language, &lines).map(Arc::new) },
+            );
+        cx.spawn(async move |weak, cx| {
+            let spans = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.input_syntax[side].accept(generation, spans) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_output_syntax(&mut self, cx: &mut Context<Self>) {
+        let Some(model) = self.output_model.clone() else {
+            self.output_syntax = SyntaxCacheState::default();
+            return;
+        };
+        let language = self.output_auto_language();
+        let key = SyntaxKey {
+            language: language.clone(),
+            hash: hash_output_rows(&model.rows),
+        };
+        let cache = &mut self.output_syntax;
+        if cache.key.as_ref() == Some(&key)
+            && (language.is_none() || cache.spans.is_some() || cache.pending)
+        {
+            return;
+        }
+        cache.generation = cache.generation.wrapping_add(1);
+        let generation = cache.generation;
+        cache.key = Some(key);
+        cache.pending = false;
+        let Some(language) = language else {
+            cache.spans = None;
+            return;
+        };
+        let lines: Vec<String> = model.rows.iter().map(|row| row.text.clone()).collect();
+        if syntax_lines_bytes(&lines) <= SYNTAX_SYNC_MAX_BYTES {
+            cache.spans = syntax::highlight_lines(&language, &lines).map(Arc::new);
+            return;
+        }
+        cache.pending = true;
+        let executor = cx.background_executor().clone();
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(SYNTAX_OUTPUT_DEBOUNCE_MS));
+        cx.spawn(async move |weak, cx| {
+            timer.await;
+            let still_current = weak
+                .update(cx, |this, _| this.output_syntax.generation == generation)
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let spans = executor
+                .spawn(async move { syntax::highlight_lines(&language, &lines).map(Arc::new) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.output_syntax.accept(generation, spans) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_syntax_highlight(&mut self, cx: &mut Context<Self>) {
+        self.syntax_highlight = !self.syntax_highlight;
+        self.settings.syntax_highlight = self.syntax_highlight;
+        self.settings.save();
+        self.refresh_syntax(cx);
+        cx.notify();
+    }
+
     fn refresh_lines(&mut self) {
         self.lines = lines_from_session(&self.session);
         let mut store = self.input_metrics.borrow_mut();
@@ -998,7 +1286,7 @@ impl RdiffApp {
         (content - bounds.size.width.as_f32()).max(0.0)
     }
 
-    fn sync_models(&mut self, _cx: &mut Context<Self>) {
+    fn sync_models(&mut self, cx: &mut Context<Self>) {
         self.model = Rc::new(InputModel::build(
             &self.session.rows,
             self.session.three_way(),
@@ -1079,6 +1367,7 @@ impl RdiffApp {
         if self.find_open && !self.find_pattern.is_empty() {
             self.refresh_find_hits();
         }
+        self.refresh_syntax(cx);
     }
 
     /// Reset selection to the first unresolved conflict (merge mode) or the
@@ -1295,10 +1584,13 @@ impl RdiffApp {
         self.session.inputs.remove(side);
         for idx in side..2 {
             self.session.aliases[idx] = self.session.aliases[idx + 1].take();
+            self.session.language_overrides[idx] = self.session.language_overrides[idx + 1].take();
         }
         self.session.aliases[2] = None;
+        self.session.language_overrides[2] = None;
         if self.session.inputs.is_empty() {
             self.session.output = None;
+            self.session.output_language_override = None;
             self.session.merge = false;
         }
         self.after_inputs_changed(
@@ -1386,10 +1678,12 @@ impl RdiffApp {
                     let len = self.session.inputs.len();
                     if side < len {
                         self.session.inputs[side] = slot;
+                        self.session.language_overrides[side] = None;
                     } else if len < 3 {
                         self.session.inputs.push(slot);
                     } else {
                         self.session.inputs[2] = slot;
+                        self.session.language_overrides[2] = None;
                     }
                     self.after_inputs_changed(window, cx, Some(paths), None);
                 }
@@ -3061,6 +3355,10 @@ impl RdiffApp {
                 translate(new, "编码标签，如 gbk / shift_jis"),
             ),
             (
+                self.language_filter_input.clone(),
+                translate(new, "搜索语言…"),
+            ),
+            (
                 self.find_input.clone(),
                 translate(new, "查找文本（Ctrl+F）"),
             ),
@@ -3145,6 +3443,8 @@ impl RdiffApp {
         self.auto_advance = settings.auto_advance;
         self.word_wrap = settings.word_wrap;
         self.show_line_numbers = settings.show_line_numbers;
+        self.syntax_highlight = settings.syntax_highlight;
+        self.refresh_syntax(cx);
         self.capturing_shortcut = None;
         {
             let mut store = self.input_metrics.borrow_mut();
@@ -3983,6 +4283,212 @@ impl RdiffApp {
                 cx.notify();
             });
         })
+    }
+
+    /// Language picker popover: auto detection, plain text, or a searchable
+    /// list of languages for one input pane / the merge output.
+    fn render_language_picker(&self, target: LanguageTarget, cx: &mut Context<Self>) -> Popover {
+        let picker_value = match target {
+            LanguageTarget::Input(side) => Picker::LanguageInput(side),
+            LanguageTarget::Output => Picker::LanguageOutput,
+        };
+        let is_open = self.picker == Some(picker_value);
+        let override_choice = match target {
+            LanguageTarget::Input(side) => self
+                .session
+                .language_overrides
+                .get(side)
+                .and_then(|choice| choice.clone()),
+            LanguageTarget::Output => self.session.output_language_override.clone(),
+        };
+        let detected = match target {
+            LanguageTarget::Input(side) => self.session.input_detected_language(side),
+            LanguageTarget::Output => self.session.output_detected_language(),
+        };
+        let tooltip = match override_choice.as_deref() {
+            Some(choice) if choice.eq_ignore_ascii_case(syntax::PLAIN_LANGUAGE) => {
+                self.tr("语法: 纯文本")
+            }
+            Some(choice) => self.trf("语法: %{name}", &[("name", choice)]),
+            None => match detected.as_deref() {
+                Some(name) => self.trf("语法: 自动 (%{name})", &[("name", name)]),
+                None => self.tr("语法: 自动 (纯文本)"),
+            },
+        };
+        let (trigger_id, popover_id, id_prefix) = match target {
+            LanguageTarget::Input(side) => (
+                format!("pane-language-{side}"),
+                format!("language-picker-{side}"),
+                format!("pane-language-{side}"),
+            ),
+            LanguageTarget::Output => (
+                "output-language-btn".to_owned(),
+                "language-picker-output".to_owned(),
+                "output-language".to_owned(),
+            ),
+        };
+        let trigger = style::icon_button(trigger_id, style::icons::LANGUAGES, tooltip);
+        let entity = cx.entity();
+        let open_entity = entity.clone();
+        let filter_entity = self.language_filter_input.clone();
+        let open_filter_entity = filter_entity.clone();
+        let query = filter_entity.read(cx).value().to_string();
+        let auto_label = match detected.as_deref() {
+            Some(name) => self.trf("自动检测（%{name}）", &[("name", name)]),
+            None => self.tr("自动检测"),
+        };
+        let plain_label = self.tr("纯文本");
+        let empty_label = self.tr("未找到匹配的语言");
+        let auto_id = format!("{id_prefix}-auto");
+        let plain_id = format!("{id_prefix}-plain");
+        let list_id = format!("{id_prefix}-list");
+        let fg = cx.theme().foreground;
+        let selected_fg = cx.theme().primary_foreground;
+        let muted = cx.theme().muted_foreground;
+
+        Popover::new(popover_id)
+            .open(is_open)
+            .on_open_change(move |&now_open, window, cx: &mut App| {
+                open_entity.update(cx, |app, cx| {
+                    if now_open {
+                        app.cancel_pending_advance();
+                        app.picker = Some(picker_value);
+                        app.toast = None;
+                        let input = open_filter_entity.clone();
+                        input.update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.notify();
+                    } else if app.picker == Some(picker_value) {
+                        app.picker = None;
+                        app.focus.focus(window, cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .trigger(trigger)
+            .content(move |_state, _window, cx| {
+                let mut menu = v_flex().w(px(250.)).gap_1().child(
+                    Input::new(&filter_entity).w_full().prefix(style::icon(
+                        style::icons::SEARCH,
+                        muted,
+                        14.,
+                    )),
+                );
+                let is_auto = override_choice.is_none();
+                let is_plain = override_choice
+                    .as_deref()
+                    .is_some_and(|choice| choice.eq_ignore_ascii_case(syntax::PLAIN_LANGUAGE));
+                let auto_entity = entity.clone();
+                menu = menu.child(
+                    language_option_button(
+                        auto_id.clone(),
+                        auto_label.clone(),
+                        is_auto,
+                        fg,
+                        selected_fg,
+                    )
+                    .on_click(move |_, window, cx| {
+                        auto_entity.update(cx, |app, cx| {
+                            match target {
+                                LanguageTarget::Input(side) => {
+                                    app.session.set_input_language_override(side, None)
+                                }
+                                LanguageTarget::Output => {
+                                    app.session.set_output_language_override(None)
+                                }
+                            }
+                            app.picker = None;
+                            app.focus.focus(window, cx);
+                            app.refresh_syntax(cx);
+                            cx.notify();
+                        });
+                    }),
+                );
+                let plain_entity = entity.clone();
+                menu = menu.child(
+                    language_option_button(
+                        plain_id.clone(),
+                        plain_label.clone(),
+                        is_plain,
+                        fg,
+                        selected_fg,
+                    )
+                    .on_click(move |_, window, cx| {
+                        plain_entity.update(cx, |app, cx| {
+                            let choice = Some(syntax::PLAIN_LANGUAGE.to_owned());
+                            match target {
+                                LanguageTarget::Input(side) => {
+                                    app.session.set_input_language_override(side, choice)
+                                }
+                                LanguageTarget::Output => {
+                                    app.session.set_output_language_override(choice)
+                                }
+                            }
+                            app.picker = None;
+                            app.focus.focus(window, cx);
+                            app.refresh_syntax(cx);
+                            cx.notify();
+                        });
+                    }),
+                );
+                menu = menu.child(div().h(px(1.)).w_full().bg(cx.theme().border));
+                let mut list = v_flex().gap_1();
+                let mut matches = 0usize;
+                for info in syntax::supported_languages()
+                    .iter()
+                    .filter(|info| syntax::language_matches(info, &query))
+                {
+                    matches += 1;
+                    let selected = override_choice
+                        .as_deref()
+                        .is_some_and(|choice| choice.eq_ignore_ascii_case(&info.name));
+                    let item_entity = entity.clone();
+                    let language = info.name.clone();
+                    let item_id = format!("{id_prefix}-option-{}", language_slug(&language));
+                    list = list.child(
+                        language_option_button(
+                            item_id,
+                            language.clone(),
+                            selected,
+                            fg,
+                            selected_fg,
+                        )
+                        .on_click(move |_, window, cx| {
+                            let language = language.clone();
+                            item_entity.update(cx, |app, cx| {
+                                match target {
+                                    LanguageTarget::Input(side) => app
+                                        .session
+                                        .set_input_language_override(side, Some(language)),
+                                    LanguageTarget::Output => {
+                                        app.session.set_output_language_override(Some(language))
+                                    }
+                                }
+                                app.picker = None;
+                                app.focus.focus(window, cx);
+                                app.refresh_syntax(cx);
+                                cx.notify();
+                            });
+                        }),
+                    );
+                }
+                if matches == 0 {
+                    list = list.child(
+                        div()
+                            .px_2()
+                            .py_3()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(empty_label.clone()),
+                    );
+                }
+                menu.child(
+                    div()
+                        .id(list_id.clone())
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .child(list),
+                )
+            })
     }
 
     /// Dropdown to override the encoding of one input slot (auto detection,
@@ -5227,6 +5733,11 @@ impl RdiffApp {
         } else {
             (self.tr("等待输入…"), "—".to_owned())
         };
+        let language_picker = if present {
+            Some(self.render_language_picker(LanguageTarget::Input(side), cx))
+        } else {
+            None
+        };
         let encoding_picker = if present {
             Some(self.render_input_encoding_picker(side, cx))
         } else {
@@ -5270,6 +5781,7 @@ impl RdiffApp {
                     .text_color(cx.theme().foreground)
                     .child(name),
             )
+            .when_some(language_picker, |this, picker| this.child(picker))
             .when_some(encoding_picker, |this, picker| this.child(picker))
             .when(present, |this| {
                 this.child(style::pill(meta, muted, style::tint(muted, 0.08)))
@@ -5324,6 +5836,7 @@ impl RdiffApp {
             wrap: self.word_wrap,
             wrap_store: self.input_metrics.clone(),
             find_matches: self.find_side_matches[side.min(2)].clone(),
+            syntax_lines: self.input_syntax_lines(side),
             font_family: mono.clone(),
             font_size: self.settings.font_size(),
             palette: *palette,
@@ -5504,6 +6017,7 @@ impl RdiffApp {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| self.tr("未命名（保存时选择路径）"));
+        let language_picker = self.render_language_picker(LanguageTarget::Output, cx);
         let encoding_picker = self.render_output_encoding_picker(cx);
         let line_ending_picker = self.render_output_line_ending_picker(cx);
         let line_ending_chip = if self.session.output_settings.line_ending_conflict {
@@ -5568,6 +6082,7 @@ impl RdiffApp {
             cx.theme().success
         };
         header = header
+            .child(language_picker)
             .child(encoding_picker)
             .child(line_ending_picker)
             .child(style::pill(
@@ -5610,6 +6125,7 @@ impl RdiffApp {
             wrap: self.word_wrap,
             wrap_store: self.output_metrics.clone(),
             find_matches: self.find_output_matches.clone(),
+            syntax_lines: self.output_syntax_lines(),
             editor_focused,
             selection,
             cursor,
@@ -6715,6 +7231,12 @@ impl RdiffApp {
                 self.settings.auto_copy_selection,
                 5,
             ),
+            (
+                self.tr("语法高亮"),
+                "opt-syntax-highlight-btn",
+                self.syntax_highlight,
+                6,
+            ),
         ];
         for (label, id, checked, which) in toggle_rows {
             let switch_entity = entity.clone();
@@ -6740,7 +7262,7 @@ impl RdiffApp {
                                         this.settings.save();
                                         cx.notify();
                                     }
-                                    _ => {
+                                    5 => {
                                         this.settings.auto_copy_selection =
                                             !this.settings.auto_copy_selection;
                                         this.last_auto_copy_output = None;
@@ -6748,6 +7270,7 @@ impl RdiffApp {
                                         this.settings.save();
                                         cx.notify();
                                     }
+                                    _ => this.toggle_syntax_highlight(cx),
                                 });
                                 let _ = window;
                             }),
@@ -7425,6 +7948,15 @@ impl RdiffApp {
             self.settings.show_line_numbers,
             move |_, _, cx| {
                 e.update(cx, |this, cx| this.toggle_line_numbers(cx));
+            },
+        ));
+        let e = entity.clone();
+        panel = panel.child(style::setting_switch_row(
+            translate(language, "语法高亮"),
+            "settings-syntax-highlight-btn",
+            self.syntax_highlight,
+            move |_, _, cx| {
+                e.update(cx, |this, cx| this.toggle_syntax_highlight(cx));
             },
         ));
         let e = entity.clone();
@@ -11252,8 +11784,10 @@ mod tests {
             "deltas-to-conflicts-btn",
             "auto-advance-btn",
             "apply-regex-btn",
+            "pane-language-0",
             "pane-encoding-btn-0",
             "pane-replace-0",
+            "output-language-btn",
             "print-btn",
             "stats-btn",
         ];
@@ -11297,6 +11831,215 @@ mod tests {
             window.click("settings-close-btn", cx);
             window.render_frame(cx);
             assert!(app.read_with(cx, |app, _| app.modal.is_none()));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn language_picker_switches_input_and_output_grammars_and_filters(cx: &mut TestAppContext) {
+        let mut session =
+            file_session(&[("a.txt", "fn main() {\n}\n"), ("b.txt", "fn main() {\n}\n")]);
+        session.merge = true;
+        session.output = Some(PathBuf::from("merged.txt"));
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.session.input_language(0), None);
+                assert!(app.input_syntax_lines(0).is_none());
+            });
+            assert!(
+                window
+                    .find("pane-language-0")
+                    .label()
+                    .unwrap_or_default()
+                    .contains("纯文本")
+            );
+            window.click("pane-language-0", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.picker, Some(Picker::LanguageInput(0)));
+            });
+            assert!(window.try_find("pane-language-0-auto").is_some());
+            assert!(window.try_find("pane-language-0-plain").is_some());
+
+            app.update(cx, |app, cx| {
+                app.language_filter_input.update(cx, |state, cx| {
+                    state.set_value("rust", window, cx);
+                });
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("pane-language-0-option-rust").is_some());
+            assert!(window.try_find("pane-language-0-option-python").is_none());
+            window.click("pane-language-0-option-rust", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.picker, None);
+                assert_eq!(app.session.input_language(0).as_deref(), Some("Rust"));
+                assert!(app.input_syntax_lines(0).is_some());
+                assert_eq!(app.session.output_language().as_deref(), Some("Rust"));
+                assert!(app.output_syntax_lines().is_some());
+            });
+            assert!(
+                window
+                    .find("pane-language-0")
+                    .label()
+                    .unwrap_or_default()
+                    .contains("Rust")
+            );
+
+            window.click("output-language-btn", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("output-language-plain").is_some());
+            window.click("output-language-plain", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.session.output_language(), None);
+                assert!(app.output_syntax_lines().is_none());
+            });
+            window.click("output-language-btn", cx);
+            window.render_frame(cx);
+            window.click("output-language-auto", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.session.output_language().as_deref(), Some("Rust"));
+                assert!(app.output_syntax_lines().is_some());
+            });
+
+            window.click("pane-language-0", cx);
+            window.render_frame(cx);
+            window.click("pane-language-0-plain", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.session.input_language(0), None);
+                assert!(app.input_syntax_lines(0).is_none());
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn syntax_highlight_toggle_persists_and_controls_cached_spans(cx: &mut TestAppContext) {
+        let mut session =
+            file_session(&[("a.rs", "fn main() {\n}\n"), ("b.rs", "fn main() {\n}\n")]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.settings.syntax_highlight);
+                assert!(app.input_syntax_lines(0).is_some());
+                assert!(app.output_syntax_lines().is_some());
+            });
+            let cached = app.read_with(cx, |app, _| app.input_syntax_lines(0).unwrap());
+            app.update(cx, |app, cx| app.sync_models(cx));
+            let reused = app.read_with(cx, |app, _| app.input_syntax_lines(0).unwrap());
+            assert!(Arc::ptr_eq(&cached, &reused));
+            window.click("options-btn", cx);
+            window.render_frame(cx);
+            window.click("opt-syntax-highlight-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.syntax_highlight);
+                assert!(!app.settings.syntax_highlight);
+                assert!(app.input_syntax_lines(0).is_none());
+                assert!(app.output_syntax_lines().is_none());
+                assert!(matches!(app.modal, Some(Modal::Options)));
+            });
+            let path = app.read_with(cx, |app, _| {
+                assert!(matches!(app.modal, Some(Modal::Options)));
+                app.settings.path_override.clone().unwrap()
+            });
+            let saved = Settings::load_from_path(&path).unwrap();
+            assert!(!saved.syntax_highlight);
+
+            window.click("opt-syntax-highlight-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.syntax_highlight);
+                assert!(app.settings.syntax_highlight);
+                assert!(app.input_syntax_lines(0).is_some());
+            });
+            window.click("options-close-btn", cx);
+            window.render_frame(cx);
+
+            window.click("settings-btn", cx);
+            window.render_frame(cx);
+            window.click("settings-tab-editor", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("settings-syntax-highlight-btn").is_some());
+            window.click("settings-syntax-highlight-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.syntax_highlight);
+                assert!(!app.settings.syntax_highlight);
+            });
+            window.click("settings-close-btn", cx);
+            window.render_frame(cx);
+            assert!(app.read_with(cx, |app, _| app.modal.is_none()));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn syntax_cache_rejects_stale_generations() {
+        let mut cache = SyntaxCacheState {
+            generation: 2,
+            ..SyntaxCacheState::default()
+        };
+        let spans = Arc::new(vec![vec![SyntaxSpan {
+            start: 0,
+            end: 2,
+            kind: crate::syntax::SyntaxKind::Keyword,
+        }]]);
+        assert!(!cache.accept(1, Some(spans.clone())));
+        assert!(cache.spans.is_none());
+        assert!(cache.accept(2, Some(spans.clone())));
+        assert!(cache.spans.is_some());
+        assert!(!cache.pending);
+    }
+
+    #[gpui_kit::test]
+    fn output_edit_refreshes_syntax_spans(cx: &mut TestAppContext) {
+        let mut session = file_session(&[
+            ("base.rs", "fn alpha() {}\n"),
+            ("local.rs", "fn beta() {}\n"),
+            ("remote.rs", "fn alpha() {}\n"),
+        ]);
+        session.merge = true;
+        session.output = Some(PathBuf::from("out.rs"));
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let before = app.read_with(cx, |app, _| {
+                assert_eq!(app.session.output_language().as_deref(), Some("Rust"));
+                assert_eq!(
+                    app.output_model.as_ref().unwrap().rows[0].text,
+                    "fn beta() {}"
+                );
+                let spans = app.output_syntax.spans.as_ref().expect("output syntax");
+                assert!(
+                    spans[0]
+                        .iter()
+                        .any(|span| span.kind == crate::syntax::SyntaxKind::Keyword)
+                );
+                app.output_syntax.spans.clone().unwrap()
+            });
+            window.press("f2", cx);
+            window.input(" // note", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                let spans = app.output_syntax.spans.as_ref().expect("refreshed syntax");
+                assert!(
+                    spans[0]
+                        .iter()
+                        .any(|span| span.kind == crate::syntax::SyntaxKind::Comment)
+                );
+                assert!(!Arc::ptr_eq(&before, spans));
+            });
         })
         .unwrap();
     }

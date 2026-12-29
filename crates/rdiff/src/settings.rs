@@ -49,6 +49,8 @@ pub struct Settings {
     /// Soft-wrap long lines in the input panes and output editor.
     pub word_wrap: bool,
     pub show_line_numbers: bool,
+    /// Syntax highlighting for input panes and merge output.
+    pub syntax_highlight: bool,
     /// Input pane arrangement: side by side (columns) or stacked (rows).
     pub split_orientation: SplitOrientation,
     /// Per-input-pane hidden flags (A/B/C); hidden panes stay in the merge.
@@ -110,6 +112,7 @@ impl Default for Settings {
             white_space_3file_default: 0,
             word_wrap: false,
             show_line_numbers: true,
+            syntax_highlight: true,
             split_orientation: SplitOrientation::SideBySide,
             pane_hidden: Vec::new(),
             layout_output_ratio: 0.28,

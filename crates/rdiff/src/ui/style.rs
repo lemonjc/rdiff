@@ -69,6 +69,7 @@ pub mod icons {
     pub const AUTO_ADVANCE: IconName = IconName::Play;
     pub const EDIT: IconName = IconName::SquarePen;
     pub const COPY: IconName = IconName::Copy;
+    pub const LANGUAGES: IconName = IconName::Languages;
 }
 
 pub fn tint(mut color: Hsla, alpha: f32) -> Hsla {

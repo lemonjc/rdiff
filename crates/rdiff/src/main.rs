@@ -15,6 +15,7 @@ mod session;
 mod settings;
 mod shortcuts;
 mod stats;
+mod syntax;
 mod ui;
 mod view_model;
 

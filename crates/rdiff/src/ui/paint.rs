@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
@@ -19,6 +20,7 @@ use rdiff_core::{GroupKind, Side};
 use crate::editor::{EditorPos, clamp_col};
 use crate::row_metrics::{InputWrapStore, OutputWrapStore};
 use crate::search::{OutputRowMatches, SideRowMatches};
+use crate::syntax::{SyntaxKind, SyntaxSpan};
 use crate::view_model::{InputModel, InputTextSelection, OutputModel, highlight_ranges, row_line};
 
 pub use crate::row_metrics::ROW_HEIGHT;
@@ -59,6 +61,78 @@ pub struct Palette {
     pub editor_selection: Hsla,
     pub caret: Hsla,
     pub find_bg: Hsla,
+    pub syntax: SyntaxPalette,
+}
+
+/// Theme-matched colors for semantic syntax tokens (light and dark palettes
+/// are independent from user-supplied diff background overrides).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SyntaxPalette {
+    pub comment: Hsla,
+    pub keyword: Hsla,
+    pub string: Hsla,
+    pub number: Hsla,
+    pub type_name: Hsla,
+    pub function: Hsla,
+    pub constant: Hsla,
+    pub tag: Hsla,
+    pub attribute: Hsla,
+    pub operator: Hsla,
+    pub invalid: Hsla,
+}
+
+fn syntax_color(hex: u32) -> Hsla {
+    gpui_kit::rgb(hex).into()
+}
+
+impl SyntaxPalette {
+    pub fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                comment: syntax_color(0x7f8c98),
+                keyword: syntax_color(0xc792ea),
+                string: syntax_color(0xa5d6a7),
+                number: syntax_color(0xf78c6c),
+                type_name: syntax_color(0x82aaff),
+                function: syntax_color(0x7fdbca),
+                constant: syntax_color(0xffcb6b),
+                tag: syntax_color(0xf07178),
+                attribute: syntax_color(0xffcb6b),
+                operator: syntax_color(0x89ddff),
+                invalid: syntax_color(0xff5370),
+            }
+        } else {
+            Self {
+                comment: syntax_color(0x6a737d),
+                keyword: syntax_color(0xa626a4),
+                string: syntax_color(0x22863a),
+                number: syntax_color(0xb76e00),
+                type_name: syntax_color(0x1a56db),
+                function: syntax_color(0x005cc5),
+                constant: syntax_color(0xb76e00),
+                tag: syntax_color(0xd73a49),
+                attribute: syntax_color(0x9a6700),
+                operator: syntax_color(0x0550ae),
+                invalid: syntax_color(0xcf222e),
+            }
+        }
+    }
+
+    pub fn color(&self, kind: SyntaxKind) -> Hsla {
+        match kind {
+            SyntaxKind::Comment => self.comment,
+            SyntaxKind::Keyword => self.keyword,
+            SyntaxKind::String => self.string,
+            SyntaxKind::Number => self.number,
+            SyntaxKind::Type => self.type_name,
+            SyntaxKind::Function => self.function,
+            SyntaxKind::Constant => self.constant,
+            SyntaxKind::Tag => self.tag,
+            SyntaxKind::Attribute => self.attribute,
+            SyntaxKind::Operator => self.operator,
+            SyntaxKind::Invalid => self.invalid,
+        }
+    }
 }
 
 fn tint(mut color: Hsla, alpha: f32) -> Hsla {
@@ -179,6 +253,7 @@ pub fn palette(cx: &App, custom: &BTreeMap<String, String>) -> Palette {
         editor_selection: tint(theme.primary, 0.35),
         caret: theme.foreground,
         find_bg: tint(theme.warning, 0.55),
+        syntax: SyntaxPalette::for_mode(theme.mode.is_dark()),
     };
     apply_color_overrides(&mut palette, custom);
     palette
@@ -234,57 +309,142 @@ pub fn whitespace_display(text: &str) -> String {
         .collect()
 }
 
-fn build_runs(
-    display: &str,
-    ranges: &[(usize, usize)],
-    font: &Font,
-    fg: Hsla,
-    highlight: Hsla,
-) -> Vec<TextRun> {
+fn merged_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut sorted: Vec<(usize, usize)> = ranges
+        .iter()
+        .copied()
+        .filter(|(start, end)| end > start)
+        .collect();
+    sorted.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::new();
-    for &(start, end) in ranges {
-        if end <= start {
-            continue;
-        }
+    for (start, end) in sorted {
         match merged.last_mut() {
             Some(last) if start <= last.1 => last.1 = last.1.max(end),
             _ => merged.push((start, end)),
         }
     }
-    if merged.is_empty() {
-        return vec![run(display.len(), font, fg, None)];
+    merged
+}
+
+/// Clip document-level syntax spans to a wrapped display segment.
+pub fn slice_syntax_spans(
+    spans: &[SyntaxSpan],
+    base_char: usize,
+    seg_chars: usize,
+) -> Vec<SyntaxSpan> {
+    if spans.is_empty() || seg_chars == 0 {
+        return Vec::new();
     }
+    let seg_end = base_char + seg_chars;
+    spans
+        .iter()
+        .filter_map(|span| {
+            if span.end <= base_char || span.start >= seg_end || span.end <= span.start {
+                return None;
+            }
+            Some(SyntaxSpan {
+                start: span.start.saturating_sub(base_char).min(seg_chars),
+                end: span.end.saturating_sub(base_char).min(seg_chars),
+                kind: span.kind,
+            })
+        })
+        .filter(|span| span.end > span.start)
+        .collect()
+}
+
+/// Build shaped runs from three layers: syntax foreground colors, fine-diff
+/// background ranges, and the base foreground. All inputs are character ranges
+/// while `TextRun.len` is a UTF-8 byte length.
+fn build_styled_runs(
+    display: &str,
+    syntax_spans: &[SyntaxSpan],
+    fine_ranges: &[(usize, usize)],
+    font: &Font,
+    base_fg: Hsla,
+    syntax: &SyntaxPalette,
+    fine_bg: Hsla,
+) -> Vec<TextRun> {
     let mut offsets: Vec<usize> = display.char_indices().map(|(idx, _)| idx).collect();
     offsets.push(display.len());
     let char_count = offsets.len() - 1;
-    let mut runs = Vec::new();
-    let mut cursor = 0usize;
-    for (start, end) in merged {
-        let start = start.min(char_count);
-        let end = end.min(char_count);
-        if start > cursor {
-            let len = offsets[start] - offsets[cursor];
-            if len > 0 {
-                runs.push(run(len, font, fg, None));
-            }
-            cursor = start;
-        }
-        if end > cursor {
-            let len = offsets[end] - offsets[cursor];
-            if len > 0 {
-                runs.push(run(len, font, fg, Some(highlight)));
-            }
-            cursor = end;
-        }
+    if char_count == 0 {
+        return vec![run(display.len(), font, base_fg, None)];
     }
-    if cursor < char_count {
-        let len = offsets[char_count] - offsets[cursor];
-        if len > 0 {
-            runs.push(run(len, font, fg, None));
+
+    let syntax_spans: Vec<SyntaxSpan> = syntax_spans
+        .iter()
+        .filter(|span| span.end > span.start)
+        .filter_map(|span| {
+            let start = span.start.min(char_count);
+            let end = span.end.min(char_count);
+            (end > start).then_some(SyntaxSpan {
+                start,
+                end,
+                kind: span.kind,
+            })
+        })
+        .collect();
+    let fine_ranges: Vec<(usize, usize)> = merged_ranges(fine_ranges)
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let start = start.min(char_count);
+            let end = end.min(char_count);
+            (end > start).then_some((start, end))
+        })
+        .collect();
+
+    let mut boundaries = Vec::with_capacity(2 + syntax_spans.len() * 2 + fine_ranges.len() * 2);
+    boundaries.push(0);
+    boundaries.push(char_count);
+    for span in &syntax_spans {
+        boundaries.push(span.start);
+        boundaries.push(span.end);
+    }
+    for &(start, end) in &fine_ranges {
+        boundaries.push(start);
+        boundaries.push(end);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut syntax_idx = 0usize;
+    let mut fine_idx = 0usize;
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if end <= start {
+            continue;
+        }
+        while syntax_idx < syntax_spans.len() && syntax_spans[syntax_idx].end <= start {
+            syntax_idx += 1;
+        }
+        let fg = syntax_spans
+            .get(syntax_idx)
+            .filter(|span| span.start <= start && end <= span.end)
+            .map(|span| syntax.color(span.kind))
+            .unwrap_or(base_fg);
+        while fine_idx < fine_ranges.len() && fine_ranges[fine_idx].1 <= start {
+            fine_idx += 1;
+        }
+        let bg = fine_ranges
+            .get(fine_idx)
+            .filter(|&&(range_start, range_end)| range_start <= start && end <= range_end)
+            .map(|_| fine_bg);
+        let len = offsets[end] - offsets[start];
+        if len == 0 {
+            continue;
+        }
+        if let Some(last) = runs.last_mut()
+            && last.color == fg
+            && last.background_color == bg
+        {
+            last.len += len;
+        } else {
+            runs.push(run(len, font, fg, bg));
         }
     }
     if runs.is_empty() {
-        runs.push(run(display.len(), font, fg, None));
+        runs.push(run(display.len(), font, base_fg, None));
     }
     runs
 }
@@ -606,6 +766,7 @@ pub struct InputPaint {
     pub wrap: bool,
     pub wrap_store: Rc<RefCell<InputWrapStore>>,
     pub find_matches: Rc<SideRowMatches>,
+    pub syntax_lines: Option<Arc<Vec<Vec<SyntaxSpan>>>>,
     pub font_family: SharedString,
     pub font_size: f32,
     pub palette: Palette,
@@ -841,6 +1002,12 @@ fn paint_input(
                 continue;
             }
             let ranges = highlight_ranges(&pane.model.rows[row], pane.side);
+            let row_syntax: &[SyntaxSpan] = pane
+                .syntax_lines
+                .as_deref()
+                .and_then(|lines| lines.get(line_idx))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let find_ranges: &[(usize, usize)] =
                 pane.find_matches.get(row).map(Vec::as_slice).unwrap_or(&[]);
             if let Some(wrapper) = wrapper.as_mut() {
@@ -901,11 +1068,14 @@ fn paint_input(
                             color: pane.palette.find_bg,
                         },
                     );
-                    let runs = build_runs(
+                    let seg_syntax = slice_syntax_spans(row_syntax, base_chars, seg_chars);
+                    let runs = build_styled_runs(
                         &display,
+                        &seg_syntax,
                         &seg_ranges,
                         &font,
                         pane.palette.fg,
+                        &pane.palette.syntax,
                         pane.palette.fine_bg,
                     );
                     let shaped = window.text_system().shape_line(
@@ -963,11 +1133,13 @@ fn paint_input(
                 } else {
                     line.clone()
                 };
-                let runs = build_runs(
+                let runs = build_styled_runs(
                     &display,
+                    row_syntax,
                     &ranges,
                     &font,
                     pane.palette.fg,
+                    &pane.palette.syntax,
                     pane.palette.fine_bg,
                 );
                 let shaped = window.text_system().shape_line(
@@ -1091,6 +1263,7 @@ pub struct OutputPaint {
     pub wrap: bool,
     pub wrap_store: Rc<RefCell<OutputWrapStore>>,
     pub find_matches: Rc<OutputRowMatches>,
+    pub syntax_lines: Option<Arc<Vec<Vec<SyntaxSpan>>>>,
     pub editor_focused: bool,
     pub selection: Option<(EditorPos, EditorPos)>,
     pub cursor: EditorPos,
@@ -1494,6 +1667,16 @@ fn paint_output(
                 .get(row_idx)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            let row_syntax: &[SyntaxSpan] = if row.placeholder || row.conflict {
+                &[]
+            } else {
+                output
+                    .syntax_lines
+                    .as_deref()
+                    .and_then(|lines| lines.get(row_idx))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            };
             for (seg_idx, seg) in segments.iter().enumerate() {
                 let seg_text = &row.text[seg.clone()];
                 if seg_text.is_empty() {
@@ -1530,11 +1713,21 @@ fn paint_output(
                 } else {
                     palette.fg
                 };
-                let text_run = run(display.len(), &font, color, None);
+                let seg_chars = seg_text.chars().count();
+                let seg_syntax = slice_syntax_spans(row_syntax, seg_base_char, seg_chars);
+                let runs = build_styled_runs(
+                    &display,
+                    &seg_syntax,
+                    &[],
+                    &font,
+                    color,
+                    &palette.syntax,
+                    palette.fine_bg,
+                );
                 let shaped = window.text_system().shape_line(
                     SharedString::from(display),
                     px(output.font_size),
-                    &[text_run],
+                    &runs,
                     None,
                 );
                 let _ = shaped.paint(
@@ -1641,7 +1834,116 @@ mod tests {
             editor_selection: c,
             caret: c,
             find_bg: c,
+            syntax: SyntaxPalette::for_mode(true),
         }
+    }
+
+    #[test]
+    fn styled_runs_compose_syntax_fine_diff_and_unicode_bytes() {
+        let palette = solid_palette();
+        let font = mono_font(&SharedString::from("monospace"));
+        let base_fg = parse_hex_color("#111111").unwrap();
+        let fine_bg = parse_hex_color("#222222").unwrap();
+        let text = "let 变量 = \"值\";";
+        let syntax = vec![
+            SyntaxSpan {
+                start: 0,
+                end: 3,
+                kind: SyntaxKind::Keyword,
+            },
+            SyntaxSpan {
+                start: 4,
+                end: 6,
+                kind: SyntaxKind::Type,
+            },
+            SyntaxSpan {
+                start: 9,
+                end: 12,
+                kind: SyntaxKind::String,
+            },
+        ];
+        let runs = build_styled_runs(
+            text,
+            &syntax,
+            &[(1, 5)],
+            &font,
+            base_fg,
+            &palette.syntax,
+            fine_bg,
+        );
+        assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), text.len());
+        assert!(runs.iter().any(|run| {
+            run.color == palette.syntax.keyword
+                && run.background_color == Some(fine_bg)
+                && run.len == 2
+        }));
+        assert!(runs.iter().any(|run| {
+            run.color == palette.syntax.type_name
+                && run.background_color == Some(fine_bg)
+                && run.len == "变".len()
+        }));
+        assert!(runs.iter().any(|run| {
+            run.color == palette.syntax.type_name && run.background_color.is_none()
+        }));
+        assert!(runs.iter().any(|run| {
+            run.color == base_fg && run.background_color == Some(fine_bg) && run.len == " ".len()
+        }));
+        assert!(
+            runs.iter().any(|run| {
+                run.color == palette.syntax.string && run.background_color.is_none()
+            })
+        );
+    }
+
+    #[test]
+    fn styled_runs_follow_whitespace_display_and_wrapped_slices() {
+        let palette = solid_palette();
+        let font = mono_font(&SharedString::from("monospace"));
+        let spans = vec![
+            SyntaxSpan {
+                start: 2,
+                end: 5,
+                kind: SyntaxKind::Keyword,
+            },
+            SyntaxSpan {
+                start: 6,
+                end: 9,
+                kind: SyntaxKind::String,
+            },
+        ];
+        let sliced = slice_syntax_spans(&spans, 3, 4);
+        assert_eq!(
+            sliced,
+            vec![
+                SyntaxSpan {
+                    start: 0,
+                    end: 2,
+                    kind: SyntaxKind::Keyword
+                },
+                SyntaxSpan {
+                    start: 3,
+                    end: 4,
+                    kind: SyntaxKind::String
+                }
+            ]
+        );
+        let display = whitespace_display("a\tb c");
+        assert_eq!(display.chars().count(), "a\tb c".chars().count());
+        let runs = build_styled_runs(
+            &display,
+            &[SyntaxSpan {
+                start: 2,
+                end: 3,
+                kind: SyntaxKind::Keyword,
+            }],
+            &[],
+            &font,
+            palette.fg,
+            &palette.syntax,
+            palette.fine_bg,
+        );
+        assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), display.len());
+        assert!(runs.iter().any(|run| run.color == palette.syntax.keyword));
     }
 
     #[test]

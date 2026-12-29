@@ -158,6 +158,11 @@ pub struct Session {
     pub output_line_ending_choice: LineEndingChoice,
     pub is_binary: bool,
     pub binary_copy_source: Option<usize>,
+    /// Per-input language override: `None` = auto detect, `Some("plain")` =
+    /// force plain text, otherwise a canonical syntax name. Session-only.
+    pub language_overrides: [Option<String>; 3],
+    /// Output language override; same encoding as `language_overrides`.
+    pub output_language_override: Option<String>,
 }
 
 impl Default for Session {
@@ -191,7 +196,73 @@ impl Session {
             output_line_ending_choice: LineEndingChoice::Auto,
             is_binary: false,
             binary_copy_source: None,
+            language_overrides: [None, None, None],
+            output_language_override: None,
         }
+    }
+
+    fn normalize_language_override(choice: Option<String>) -> Option<String> {
+        let choice = choice?;
+        if choice.eq_ignore_ascii_case(crate::syntax::PLAIN_LANGUAGE) {
+            return Some(crate::syntax::PLAIN_LANGUAGE.to_owned());
+        }
+        crate::syntax::canonical_language_name(&choice)
+    }
+
+    pub fn set_input_language_override(&mut self, side: usize, choice: Option<String>) {
+        if side < self.language_overrides.len() {
+            self.language_overrides[side] = Self::normalize_language_override(choice);
+        }
+    }
+
+    pub fn set_output_language_override(&mut self, choice: Option<String>) {
+        self.output_language_override = Self::normalize_language_override(choice);
+    }
+
+    /// Language detected automatically for an input (ignores manual override).
+    pub fn input_detected_language(&self, side: usize) -> Option<String> {
+        let slot = self.inputs.get(side)?;
+        if slot.source.is_binary {
+            return None;
+        }
+        let first_line = slot.source.lines.first().map(String::as_str);
+        crate::syntax::detect_language(slot.file_path(), first_line)
+    }
+
+    /// Effective language for an input pane (manual override aware).
+    pub fn input_language(&self, side: usize) -> Option<String> {
+        let slot = self.inputs.get(side)?;
+        if slot.source.is_binary {
+            return None;
+        }
+        let first_line = slot.source.lines.first().map(String::as_str);
+        crate::syntax::resolve_language(
+            self.language_overrides
+                .get(side)
+                .and_then(|choice| choice.as_deref()),
+            slot.file_path(),
+            first_line,
+        )
+    }
+
+    /// Language the output pane would use on automatic detection: output
+    /// filename first, then the first non-plain input language.
+    pub fn output_detected_language(&self) -> Option<String> {
+        if let Some(language) = crate::syntax::detect_language(self.output.as_deref(), None) {
+            return Some(language);
+        }
+        (0..self.inputs.len().min(3)).find_map(|side| self.input_language(side))
+    }
+
+    /// Effective language for the merge output pane (override aware).
+    pub fn output_language(&self) -> Option<String> {
+        if let Some(choice) = self.output_language_override.as_deref() {
+            if choice.eq_ignore_ascii_case(crate::syntax::PLAIN_LANGUAGE) {
+                return None;
+            }
+            return crate::syntax::canonical_language_name(choice);
+        }
+        self.output_detected_language()
     }
 
     /// Recompute alignment (and merge document in merge mode) from the
@@ -618,6 +689,45 @@ mod tests {
         assert!(!slot.encoding_manual);
         assert_eq!(slot.source.encoding, TextEncoding::Utf8);
         assert_eq!(slot.source.lines[0], "café");
+    }
+
+    #[test]
+    fn language_overrides_select_input_and_output_grammars() {
+        let mut session = Session {
+            inputs: vec![
+                file_slot("a.txt", "fn main() {}\n"),
+                file_slot("b.py", "def f():\n    return 1\n"),
+            ],
+            output: Some(PathBuf::from("merged.txt")),
+            merge: true,
+            ..Session::empty()
+        };
+        session.compute(&[]).unwrap();
+        assert_eq!(session.input_detected_language(0), None);
+        assert_eq!(session.input_language(0), None);
+        assert_eq!(session.input_language(1).as_deref(), Some("Python"));
+        // Output auto falls back to the first non-plain input language.
+        assert_eq!(session.output_language().as_deref(), Some("Python"));
+
+        session.set_input_language_override(0, Some("Rust".to_owned()));
+        assert_eq!(session.input_language(0).as_deref(), Some("Rust"));
+        assert_eq!(session.input_detected_language(0), None);
+        assert_eq!(session.output_language().as_deref(), Some("Rust"));
+
+        session.output = Some(PathBuf::from("out.rs"));
+        assert_eq!(session.output_language().as_deref(), Some("Rust"));
+        session.set_output_language_override(Some("plain".to_owned()));
+        assert_eq!(session.output_language(), None);
+        session.set_output_language_override(Some("Python".to_owned()));
+        assert_eq!(session.output_language().as_deref(), Some("Python"));
+        session.set_output_language_override(None);
+        assert_eq!(session.output_language().as_deref(), Some("Rust"));
+
+        session.set_input_language_override(0, Some("plain".to_owned()));
+        assert_eq!(session.input_language(0), None);
+        session.set_input_language_override(0, None);
+        assert_eq!(session.input_language(0), None);
+        assert_eq!(session.input_language(1).as_deref(), Some("Python"));
     }
 
     #[test]
