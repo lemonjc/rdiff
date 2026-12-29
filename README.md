@@ -3,8 +3,10 @@
 **Rust + GPUI 的原生文件 diff / 三路 merge 工具**，核心行为与交互参考 KDiff3，CLI 兼容 `git difftool` / `git mergetool`。
 
 - 单窗口、无标签页的现代化界面：顶部命令栏 + 对齐输入窗格（2 栏 diff / 3 栏 Base·Local·Remote）+ 右侧概览条 + 下方通栏合并输出编辑器。
-- 行级对齐 + 行内字符级高亮、缺失行占位、空白显示/忽略、概览跳转。
-- 三路自动合并与冲突分类（KDiff3 的 14 种结果类别）：逐组采用 A/B/C（可多选按顺序拼接）、全局选择、自动解决、全部设为冲突、自动前进。
+- 行级对齐 + 行内字符级高亮、缺失行占位、空白显示/忽略、输入摘要列、空白差异高亮、概览跳转。
+- 三路自动合并与冲突分类（KDiff3 的 14 种结果类别）：逐组采用 A/B/C（可多选按顺序拼接）、全局选择、自动解决、全部设为冲突、可延迟的自动前进。
+- 选项弹层：忽略大小写 / 数字 / C/C++ 注释（重算对齐）、显示空白字符、高亮空白差异；空白冲突可按设置默认采用 A/B/C（`--qall` 关闭）。
+- 重算安全保护：手动选择/编辑后，任何会重置结果的操作先弹确认（继续/取消）。
 - 手动对齐行（修正自动对齐歧义）与正则自动合并（整行匹配冲突组）。
 - 输出编辑器支持按行编辑、多行拆分、修改标记、保存/另存；未解决冲突时禁止保存。
 - 编码/行尾检测与保持（UTF-8/BOM、UTF-16、chardetng 回退、LF/CRLF/CR），二进制文件检测。
@@ -72,8 +74,8 @@ git mergetool --tool=rdiff
 
 ## 界面与快捷键
 
-- 顶部：标题栏（模式、输出路径、未保存标记）→ 命令栏（保存/另存、上一个/下一个差异、显示空白、手动对齐、主题）→ 合并操作栏（冲突计数、当前组采用 A/B/C、全局选择、自动解决、全部设为冲突、自动前进、正则自动合并）。
-- 输入窗格：角色色点（A 中性 / B 蓝 / C 绿）、文件名与编码/行尾；行号槽、对齐行、缺失行占位、字符级高亮。
+- 顶部：标题栏（模式、输出路径、未保存标记）→ 命令栏（保存/另存、上一个/下一个差异、选项…、显示空白字符、手动对齐、主题）→ 合并操作栏（冲突计数、当前组采用 A/B/C、全局选择、自动解决、全部设为冲突、自动前进、正则自动合并）。
+- 输入窗格：角色色点（A 中性 / B 蓝 / C 绿）、文件名与编码/行尾；左侧摘要列（差异/冲突/空白差异标记）、行号槽、对齐行、缺失行占位、字符级高亮。
 - 右侧概览条：蓝色刻度 = 差异行，红色刻度 = 未解决冲突；带视口指示，点击跳转。
 - 下方合并输出：左侧源色条 + 标记列（A/B/C 来源、`m` 手动编辑、`?` 冲突占位），点击行选中对应合并组。
 - 底部状态栏：当前行、冲突计数、输出编码与行尾。
@@ -104,17 +106,31 @@ git mergetool --tool=rdiff
 {
   "theme": "system",
   "show_whitespace": false,
+  "show_whitespace_chars": false,
+  "highlight_whitespace_delta": false,
+  "ignore_case": false,
+  "ignore_numbers": false,
+  "ignore_comments": false,
   "auto_advance": false,
+  "auto_advance_delay_ms": 500,
+  "white_space_2file_default": 0,
+  "white_space_3file_default": 0,
   "regex_auto_merge": "",
   "regex_on_merge_start": false
 }
 ```
+
+- `show_whitespace_chars` 控制空格/Tab 可见字符；`highlight_whitespace_delta` 控制仅空白差异行的底色/摘要标记（旧的 `show_whitespace` 键读取时自动迁移）。
+- `ignore_case` / `ignore_numbers` / `ignore_comments` 参与行匹配键；`ignore_comments` 按 C/C++ 词法剥离 `//` 与 `/* */`（跳过字符串与字符字面量）。
+- `auto_advance_delay_ms` 范围 0–2000（0 = 立即跳转）；延迟期间任何导航/选择/编辑会取消跳转。
+- `white_space_2file_default` / `white_space_3file_default`：0 关闭、1=A、2=B、3=C；合并开始时对未解决空白冲突应用（`--qall` 关闭）。
 
 ## 限制（v1 未包含）
 
 - 目录比较/合并、历史/日志自动合并、预处理命令（sed 等）、打印、KIO/远程访问、资源管理器集成、跨栏 word wrap（当前水平滚动）。
 - 二进制文件仅支持相同字节直接复制（`--auto`）或提示差异，不提供二进制 diff/合并。
 - 界面文字为中文；`--L1/--L2/--L3` 别名照常显示。
+- `ignore_comments` 为词法级注释剥离（不解析原始字符串字面量/预处理续行等极端 C 语法）。
 - Linux/macOS 未实测。
 
 ## 许可

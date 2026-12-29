@@ -62,6 +62,10 @@ pub struct InputModel {
     pub merge: bool,
     /// Per row: whether the row differs across the inputs.
     pub changed: Vec<bool>,
+    /// Per row: whether the row belongs to an unresolved conflict group.
+    pub conflict: Vec<bool>,
+    /// Per row: the row differs only in whitespace / ignored aspects.
+    pub whitespace_only: Vec<bool>,
     /// Per row: merge group index (merge mode only; `usize::MAX` otherwise).
     pub row_group: Vec<usize>,
     pub groups: Vec<GroupMeta>,
@@ -69,14 +73,23 @@ pub struct InputModel {
 
 impl InputModel {
     pub fn build(rows: &[AlignRow], three_way: bool, merge: bool, doc: Option<&MergeDoc>) -> Self {
-        let changed = rows.iter().map(|row| row_changed(row, three_way)).collect();
+        let changed: Vec<bool> = rows.iter().map(|row| row_changed(row, three_way)).collect();
+        let whitespace_only: Vec<bool> = rows
+            .iter()
+            .map(|row| row_whitespace_only(row, three_way))
+            .collect();
+        let mut conflict = vec![false; rows.len()];
         let mut row_group = vec![usize::MAX; rows.len()];
         let mut groups = Vec::new();
         if merge && let Some(doc) = doc {
             for (gi, group) in doc.groups.iter().enumerate() {
+                let unresolved = group.kind == GroupKind::Conflict && group.chosen.is_empty();
                 for row in group.rows.clone() {
                     if row < row_group.len() {
                         row_group[row] = gi;
+                        if unresolved {
+                            conflict[row] = true;
+                        }
                     }
                 }
                 groups.push(GroupMeta {
@@ -91,6 +104,8 @@ impl InputModel {
             rows: rows.to_vec(),
             merge,
             changed,
+            conflict,
+            whitespace_only,
             row_group,
             groups,
         }
@@ -120,6 +135,20 @@ impl InputModel {
             }
         }
         marks
+    }
+}
+
+fn row_whitespace_only(row: &AlignRow, three_way: bool) -> bool {
+    if three_way {
+        if row.a.is_none() || row.b.is_none() || row.c.is_none() {
+            return false;
+        }
+        (row.fine_ab.is_some() || row.fine_bc.is_some() || row.fine_ac.is_some())
+            && row.eq_ab
+            && row.eq_ac
+            && row.eq_bc
+    } else {
+        row.a.is_some() && row.b.is_some() && row.fine_ab.is_some() && row.eq_ab
     }
 }
 
@@ -251,10 +280,26 @@ mod tests {
         );
         let model = InputModel::build(&doc.rows, true, true, Some(&doc));
         assert_eq!(model.changed, vec![false, true, false]);
+        assert_eq!(model.conflict, vec![false, true, false]);
+        assert_eq!(model.whitespace_only, vec![false, false, false]);
         assert!(model.is_unresolved_conflict_row(1));
         assert_eq!(model.group_of_row(1), Some(1));
         assert_eq!(model.groups.len(), 3);
         assert_eq!(model.overview_marks(), vec![(1, 2)]);
+    }
+
+    #[test]
+    fn whitespace_only_rows_are_flagged() {
+        let doc = doc3(
+            &["x = 1;", "tail"],
+            &["x  =  1;", "tail"],
+            &["x = 1;", "tail"],
+        );
+        let model = InputModel::build(&doc.rows, true, true, Some(&doc));
+        assert_eq!(model.changed, vec![true, false]);
+        assert_eq!(model.whitespace_only, vec![true, false]);
+        // B-only whitespace change is an auto delta, not an unresolved conflict.
+        assert_eq!(model.conflict, vec![false, false]);
     }
 
     #[test]

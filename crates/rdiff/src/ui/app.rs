@@ -63,10 +63,39 @@ struct EditState {
     input: Entity<TextareaState>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
+enum PendingAction {
+    ManualAdd(AlignAnchor),
+    ManualClear,
+    GlobalChoose(Side, GlobalScope),
+    Regex(String),
+    ResetAuto,
+    DeltasToConflicts,
+    ApplyDiffOptions {
+        settings: Box<Settings>,
+    },
+    Reload,
+    ToggleMerge,
+    SetInput {
+        side: Option<usize>,
+        slot: Box<InputSlot>,
+        remember: Option<Vec<PathBuf>>,
+        toast: Option<String>,
+    },
+    ClearInput(usize),
+    DropPaths(Vec<PathBuf>),
+    AdoptSession {
+        session: Box<Session>,
+        paths: Vec<PathBuf>,
+    },
+}
+
+#[derive(Clone, Debug)]
 enum Modal {
+    Options,
     GlobalMenu,
     CloseConfirm,
+    ConfirmModified(PendingAction),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -98,8 +127,10 @@ pub struct RdiffApp {
     selection: Option<(usize, usize)>,
     selection_anchor: Option<usize>,
     manual_anchors: Vec<AlignAnchor>,
-    show_whitespace: bool,
+    show_whitespace_chars: bool,
+    highlight_whitespace_delta: bool,
     auto_advance: bool,
+    advance_generation: u64,
     regex_input: Entity<InputState>,
     edit: Option<EditState>,
     edit_subscription: Option<Subscription>,
@@ -142,7 +173,8 @@ impl RdiffApp {
             KeyBinding::new("escape", Cancel, None),
         ]);
 
-        let show_whitespace = settings.show_whitespace;
+        let show_whitespace_chars = settings.show_whitespace_chars;
+        let highlight_whitespace_delta = settings.highlight_whitespace_delta;
         let auto_advance = settings.auto_advance;
         let lines = lines_from_session(&session);
         let model = Rc::new(InputModel::build(
@@ -190,8 +222,10 @@ impl RdiffApp {
             selection: None,
             selection_anchor: None,
             manual_anchors: Vec::new(),
-            show_whitespace,
+            show_whitespace_chars,
+            highlight_whitespace_delta,
             auto_advance,
+            advance_generation: 0,
             regex_input,
             edit: None,
             edit_subscription: None,
@@ -221,6 +255,126 @@ impl RdiffApp {
 
     fn modal_open(&self) -> bool {
         self.modal.is_some() || self.open_modal.is_some()
+    }
+
+    fn cancel_pending_advance(&mut self) {
+        self.advance_generation = self.advance_generation.wrapping_add(1);
+    }
+
+    fn would_lose_changes(&self) -> bool {
+        self.is_merge()
+            && self
+                .session
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.has_manual_changes())
+    }
+
+    /// Run an action directly, or ask for confirmation first when it would
+    /// discard manual merge choices/edits.
+    fn request(&mut self, action: PendingAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_advance();
+        if self.would_lose_changes() {
+            self.modal = Some(Modal::ConfirmModified(action));
+            cx.notify();
+        } else {
+            self.execute(action, window, cx);
+        }
+    }
+
+    fn execute(&mut self, action: PendingAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            PendingAction::ManualAdd(anchor) => {
+                self.manual_anchors.push(anchor);
+                self.selection = None;
+                self.selection_anchor = None;
+                let count = self.manual_anchors.len();
+                self.recompute_alignment(cx);
+                self.toast = Some(format!("已添加手动对齐（共 {count} 个）并重新计算"));
+            }
+            PendingAction::ManualClear => {
+                self.manual_anchors.clear();
+                self.recompute_alignment(cx);
+                self.toast = Some("已清除手动对齐并重新计算".to_owned());
+            }
+            PendingAction::GlobalChoose(side, scope) => {
+                if let Some(doc) = self.session.doc.as_mut() {
+                    doc.choose_global(side, scope);
+                }
+                self.mark_unsaved();
+                self.modal = None;
+                self.sync_models(cx);
+            }
+            PendingAction::Regex(pattern) => {
+                let result = match self.session.doc.as_mut() {
+                    Some(doc) => doc.apply_regex_auto_merge(&pattern),
+                    None => return,
+                };
+                match result {
+                    Ok(count) => {
+                        self.settings.regex_auto_merge = pattern;
+                        self.settings.save();
+                        self.mark_unsaved();
+                        self.sync_models(cx);
+                        self.toast = Some(format!("正则自动合并：已解决 {count} 个冲突组"));
+                    }
+                    Err(err) => self.toast = Some(format!("正则无效：{err}")),
+                }
+            }
+            PendingAction::ResetAuto => {
+                if let Some(doc) = self.session.doc.as_mut() {
+                    doc.reset_auto();
+                }
+                self.mark_unsaved();
+                self.sync_models(cx);
+                self.toast = Some("已自动解决所有简单冲突".to_owned());
+            }
+            PendingAction::DeltasToConflicts => {
+                if let Some(doc) = self.session.doc.as_mut() {
+                    doc.set_deltas_to_conflicts();
+                }
+                self.mark_unsaved();
+                self.sync_models(cx);
+                self.toast = Some("所有差异已设为冲突".to_owned());
+            }
+            PendingAction::ApplyDiffOptions { settings } => {
+                self.settings = *settings;
+                self.settings.save();
+                self.session.options = self.settings.diff_options();
+                self.recompute_alignment(cx);
+                self.toast = Some("差异选项已应用并重新计算".to_owned());
+            }
+            PendingAction::Reload => self.reload_inputs_now(window, cx),
+            PendingAction::ToggleMerge => self.toggle_merge_now(window, cx),
+            PendingAction::SetInput {
+                side,
+                slot,
+                remember,
+                toast,
+            } => {
+                let target = side.unwrap_or(self.active_pane);
+                let len = self.session.inputs.len();
+                if target < len {
+                    self.session.inputs[target] = *slot;
+                } else if len < 3 {
+                    self.session.inputs.push(*slot);
+                } else {
+                    self.session.inputs[2] = *slot;
+                }
+                self.after_inputs_changed(window, cx, remember, toast);
+            }
+            PendingAction::ClearInput(side) => self.clear_input_now(side, window, cx),
+            PendingAction::DropPaths(paths) => self.apply_dropped_paths(&paths, window, cx),
+            PendingAction::AdoptSession { session, paths } => {
+                self.settings.remember_inputs(&paths);
+                if let Some(output) = &session.output {
+                    self.settings.remember_output(output);
+                }
+                self.settings.save();
+                self.adopt_session(*session, window, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn mark_unsaved(&mut self) {
@@ -319,6 +473,7 @@ impl RdiffApp {
         if self.edit.is_some() {
             return;
         }
+        self.cancel_pending_advance();
         let mut slots: [Option<PathBuf>; 3] = [None, None, None];
         for (idx, slot) in self.session.inputs.iter().take(3).enumerate() {
             if let Some(path) = slot.file_path() {
@@ -391,12 +546,14 @@ impl RdiffApp {
             return;
         }
         self.open_modal = None;
-        self.settings.remember_inputs(&paths);
-        if let Some(output) = &session.output {
-            self.settings.remember_output(output);
-        }
-        self.settings.save();
-        self.adopt_session(session, window, cx);
+        self.request(
+            PendingAction::AdoptSession {
+                session: Box::new(session),
+                paths,
+            },
+            window,
+            cx,
+        );
     }
 
     fn adopt_session(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
@@ -461,21 +618,29 @@ impl RdiffApp {
                 cx.notify();
             }
             Ok(slot) => {
-                let len = self.session.inputs.len();
-                if side < len {
-                    self.session.inputs[side] = slot;
-                } else if len < 3 {
-                    self.session.inputs.push(slot);
-                } else {
-                    self.session.inputs[2] = slot;
-                }
-                self.after_inputs_changed(window, cx, Some(vec![path]), None);
+                self.request(
+                    PendingAction::SetInput {
+                        side: Some(side),
+                        slot: Box::new(slot),
+                        remember: Some(vec![path]),
+                        toast: None,
+                    },
+                    window,
+                    cx,
+                );
             }
         }
     }
 
     fn clear_input(&mut self, side: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.edit.is_some() || self.modal_open() || side >= self.session.inputs.len() {
+            return;
+        }
+        self.request(PendingAction::ClearInput(side), window, cx);
+    }
+
+    fn clear_input_now(&mut self, side: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if side >= self.session.inputs.len() {
             return;
         }
         self.session.inputs.remove(side);
@@ -515,14 +680,16 @@ impl RdiffApp {
             self.session.merge = false;
         }
         let slot = InputSlot::from_memory(&text, "剪贴板文本");
-        if target < len {
-            self.session.inputs[target] = slot;
-        } else if len < 3 {
-            self.session.inputs.push(slot);
-        } else {
-            self.session.inputs[2] = slot;
-        }
-        self.after_inputs_changed(window, cx, None, Some("已粘贴剪贴板文本为输入".to_owned()));
+        self.request(
+            PendingAction::SetInput {
+                side: Some(target),
+                slot: Box::new(slot),
+                remember: None,
+                toast: Some("已粘贴剪贴板文本为输入".to_owned()),
+            },
+            window,
+            cx,
+        );
     }
 
     fn handle_drop(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
@@ -533,6 +700,19 @@ impl RdiffApp {
     }
 
     fn open_dropped_paths(
+        &mut self,
+        raw_paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if raw_paths.is_empty() {
+            return;
+        }
+        let paths: Vec<PathBuf> = raw_paths.iter().take(3).cloned().collect();
+        self.request(PendingAction::DropPaths(paths), window, cx);
+    }
+
+    fn apply_dropped_paths(
         &mut self,
         raw_paths: &[PathBuf],
         window: &mut Window,
@@ -595,7 +775,7 @@ impl RdiffApp {
         self.adopt_session(session, window, cx);
     }
 
-    fn reload_inputs(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn reload_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.edit.is_some() || self.modal_open() {
             return;
         }
@@ -604,6 +784,10 @@ impl RdiffApp {
             cx.notify();
             return;
         }
+        self.request(PendingAction::Reload, window, cx);
+    }
+
+    fn reload_inputs_now(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let (reloaded, skipped, errors) = self.session.reload_inputs();
         let mut parts = Vec::new();
         if reloaded > 0 {
@@ -636,6 +820,10 @@ impl RdiffApp {
             cx.notify();
             return;
         }
+        self.request(PendingAction::ToggleMerge, window, cx);
+    }
+
+    fn toggle_merge_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.session.merge = !self.session.merge;
         let message = if self.session.merge {
             "已切换到合并视图"
@@ -756,6 +944,7 @@ impl RdiffApp {
         if self.model.rows.is_empty() {
             return;
         }
+        self.cancel_pending_advance();
         self.toast = None;
         let row = row.min(self.model.rows.len() - 1);
         if shift {
@@ -796,6 +985,7 @@ impl RdiffApp {
         let Some((row, out_row)) = info else {
             return;
         };
+        self.cancel_pending_advance();
         self.toast = None;
         self.current_group = Some(group);
         self.current_row = row.min(self.model.rows.len().saturating_sub(1));
@@ -866,6 +1056,7 @@ impl RdiffApp {
     // ---- navigation ----
 
     fn nav_delta(&mut self, direction: i32, cx: &mut Context<Self>) {
+        self.cancel_pending_advance();
         self.toast = None;
         let len = self.model.rows.len();
         if len == 0 {
@@ -891,6 +1082,7 @@ impl RdiffApp {
     }
 
     fn nav_group(&mut self, direction: i32, unsolved_only: bool, cx: &mut Context<Self>) {
+        self.cancel_pending_advance();
         self.toast = None;
         let target = {
             let Some(model) = &self.output_model else {
@@ -953,12 +1145,31 @@ impl RdiffApp {
         }
     }
 
+    fn schedule_advance(&mut self, from: usize, delay_ms: u64, cx: &mut Context<Self>) {
+        self.advance_generation = self.advance_generation.wrapping_add(1);
+        let generation = self.advance_generation;
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(delay_ms));
+        cx.spawn(async move |weak, cx| {
+            timer.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.advance_generation == generation {
+                    this.advance_to_next_unsolved(from, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     // ---- merge choices ----
 
     fn choose_current(&mut self, side: Side, cx: &mut Context<Self>) {
         if self.edit.is_some() || self.modal_open() {
             return;
         }
+        self.cancel_pending_advance();
         self.toast = None;
         let Some(group) = self.current_group else {
             return;
@@ -980,70 +1191,72 @@ impl RdiffApp {
                 self.mark_unsaved();
                 self.sync_models(cx);
                 if resolved && self.auto_advance {
-                    self.advance_to_next_unsolved(group, cx);
+                    let delay = self.settings.auto_advance_delay();
+                    if delay == 0 {
+                        self.advance_to_next_unsolved(group, cx);
+                    } else {
+                        self.schedule_advance(group, delay, cx);
+                    }
                 }
             }
         }
         cx.notify();
     }
 
-    fn apply_global(&mut self, side: Side, scope: GlobalScope, cx: &mut Context<Self>) {
-        if let Some(doc) = self.session.doc.as_mut() {
-            doc.choose_global(side, scope);
-        }
-        self.mark_unsaved();
+    fn apply_global(
+        &mut self,
+        side: Side,
+        scope: GlobalScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.modal = None;
-        self.sync_models(cx);
-        cx.notify();
+        self.request(PendingAction::GlobalChoose(side, scope), window, cx);
     }
 
-    fn reset_auto(&mut self, cx: &mut Context<Self>) {
-        if let Some(doc) = self.session.doc.as_mut() {
-            doc.reset_auto();
-        }
-        self.mark_unsaved();
-        self.sync_models(cx);
-        self.toast = Some("已自动解决所有简单冲突".to_owned());
-        cx.notify();
+    fn reset_auto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request(PendingAction::ResetAuto, window, cx);
     }
 
-    fn deltas_to_conflicts(&mut self, cx: &mut Context<Self>) {
-        if let Some(doc) = self.session.doc.as_mut() {
-            doc.set_deltas_to_conflicts();
-        }
-        self.mark_unsaved();
-        self.sync_models(cx);
-        self.toast = Some("所有差异已设为冲突".to_owned());
-        cx.notify();
+    fn deltas_to_conflicts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request(PendingAction::DeltasToConflicts, window, cx);
     }
 
-    fn apply_regex(&mut self, cx: &mut Context<Self>) {
+    fn apply_regex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pattern = self.regex_input.read(cx).value().to_string();
         if pattern.trim().is_empty() {
             self.toast = Some("请输入正则表达式".to_owned());
             cx.notify();
             return;
         }
-        let result = match self.session.doc.as_mut() {
-            Some(doc) => doc.apply_regex_auto_merge(&pattern),
-            None => return,
-        };
-        match result {
-            Ok(count) => {
-                self.settings.regex_auto_merge = pattern;
-                self.settings.save();
-                self.mark_unsaved();
-                self.sync_models(cx);
-                self.toast = Some(format!("正则自动合并：已解决 {count} 个冲突组"));
-            }
-            Err(err) => self.toast = Some(format!("正则无效：{err}")),
+        if let Err(err) = rdiff_core::validate_regex(&pattern) {
+            self.toast = Some(format!("正则无效：{err}"));
+            cx.notify();
+            return;
         }
-        cx.notify();
+        self.request(PendingAction::Regex(pattern), window, cx);
+    }
+
+    fn toggle_diff_option(&mut self, which: u8, window: &mut Window, cx: &mut Context<Self>) {
+        let mut next = self.settings.clone();
+        match which {
+            0 => next.ignore_case = !next.ignore_case,
+            1 => next.ignore_numbers = !next.ignore_numbers,
+            _ => next.ignore_comments = !next.ignore_comments,
+        }
+        self.modal = None;
+        self.request(
+            PendingAction::ApplyDiffOptions {
+                settings: Box::new(next),
+            },
+            window,
+            cx,
+        );
     }
 
     // ---- manual alignment ----
 
-    fn add_manual_anchor(&mut self, cx: &mut Context<Self>) {
+    fn add_manual_anchor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((start, end)) = self.selection else {
             self.toast = Some("请先在输入窗格选择行范围（Shift+点击扩展）".to_owned());
             cx.notify();
@@ -1089,7 +1302,7 @@ impl RdiffApp {
             },
         };
         let mut anchors = self.manual_anchors.clone();
-        anchors.push(anchor);
+        anchors.push(anchor.clone());
         let len_a = self.session.inputs[0].source.lines.len();
         let len_b = self.session.inputs[1].source.lines.len();
         let len_c = three_way.then(|| self.session.inputs[2].source.lines.len());
@@ -1098,23 +1311,15 @@ impl RdiffApp {
             cx.notify();
             return;
         }
-        self.manual_anchors = anchors;
-        self.selection = None;
-        self.selection_anchor = None;
-        let count = self.manual_anchors.len();
-        self.recompute_alignment(cx);
-        self.toast = Some(format!("已添加手动对齐（共 {count} 个）并重新计算"));
-        cx.notify();
+        let _ = anchors;
+        self.request(PendingAction::ManualAdd(anchor), window, cx);
     }
 
-    fn clear_manual_anchors(&mut self, cx: &mut Context<Self>) {
+    fn clear_manual_anchors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.manual_anchors.is_empty() {
             return;
         }
-        self.manual_anchors.clear();
-        self.recompute_alignment(cx);
-        self.toast = Some("已清除手动对齐并重新计算".to_owned());
-        cx.notify();
+        self.request(PendingAction::ManualClear, window, cx);
     }
 
     fn recompute_alignment(&mut self, cx: &mut Context<Self>) {
@@ -1137,6 +1342,7 @@ impl RdiffApp {
         if self.edit.is_some() || self.modal_open() {
             return;
         }
+        self.cancel_pending_advance();
         let info = {
             let Some(model) = &self.output_model else {
                 return;
@@ -1211,6 +1417,7 @@ impl RdiffApp {
     }
 
     fn on_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_advance();
         if self.edit.is_some() {
             self.cancel_edit(window, cx);
         } else if self.open_modal.is_some() {
@@ -1316,8 +1523,15 @@ impl RdiffApp {
     }
 
     fn toggle_whitespace(&mut self, cx: &mut Context<Self>) {
-        self.show_whitespace = !self.show_whitespace;
-        self.settings.show_whitespace = self.show_whitespace;
+        self.show_whitespace_chars = !self.show_whitespace_chars;
+        self.settings.show_whitespace_chars = self.show_whitespace_chars;
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn toggle_highlight_ws(&mut self, cx: &mut Context<Self>) {
+        self.highlight_whitespace_delta = !self.highlight_whitespace_delta;
+        self.settings.highlight_whitespace_delta = self.highlight_whitespace_delta;
         self.settings.save();
         cx.notify();
     }
@@ -1506,10 +1720,19 @@ impl RdiffApp {
             )
             .child(div().flex_1())
             .child(
+                Button::new("options-btn")
+                    .small()
+                    .label("选项…")
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.modal = Some(Modal::Options);
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("whitespace-btn")
                     .small()
                     .label("显示空白")
-                    .toggled(self.show_whitespace)
+                    .toggled(self.show_whitespace_chars)
                     .on_click(cx.listener(|this, _, _window, cx| this.toggle_whitespace(cx))),
             )
             .child(
@@ -1517,7 +1740,9 @@ impl RdiffApp {
                     .small()
                     .label("添加手动对齐")
                     .disabled(!has_selection)
-                    .on_click(cx.listener(|this, _, _window, cx| this.add_manual_anchor(cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.add_manual_anchor(window, cx)),
+                    ),
             )
             .when(anchor_count > 0, |this| {
                 this.child(
@@ -1525,7 +1750,9 @@ impl RdiffApp {
                         .small()
                         .label(format!("清除手动对齐 ({anchor_count})"))
                         .on_click(
-                            cx.listener(|this, _, _window, cx| this.clear_manual_anchors(cx)),
+                            cx.listener(|this, _, window, cx| {
+                                this.clear_manual_anchors(window, cx)
+                            }),
                         ),
                 )
             })
@@ -1614,13 +1841,15 @@ impl RdiffApp {
                 Button::new("auto-solve-btn")
                     .small()
                     .label("自动解决")
-                    .on_click(cx.listener(|this, _, _window, cx| this.reset_auto(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.reset_auto(window, cx))),
             )
             .child(
                 Button::new("deltas-to-conflicts-btn")
                     .small()
                     .label("全部设为冲突")
-                    .on_click(cx.listener(|this, _, _window, cx| this.deltas_to_conflicts(cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.deltas_to_conflicts(window, cx)),
+                    ),
             )
             .child(
                 Button::new("auto-advance-btn")
@@ -1635,7 +1864,7 @@ impl RdiffApp {
                 Button::new("apply-regex-btn")
                     .small()
                     .label("应用正则")
-                    .on_click(cx.listener(|this, _, _window, cx| this.apply_regex(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.apply_regex(window, cx))),
             );
         bar.into_any_element()
     }
@@ -1728,7 +1957,8 @@ impl RdiffApp {
             h_offset: self.h_offset,
             current_row: Some(self.current_row),
             selection: self.selection,
-            show_whitespace: self.show_whitespace,
+            show_whitespace: self.show_whitespace_chars,
+            highlight_whitespace_delta: self.highlight_whitespace_delta,
             font_family: mono.clone(),
             palette: *palette,
             bounds_cell: self.input_bounds.clone(),
@@ -1913,7 +2143,7 @@ impl RdiffApp {
             h_offset: self.output_h_offset,
             current_group: self.current_group,
             current_output_row: self.current_output_row,
-            show_whitespace: self.show_whitespace,
+            show_whitespace: self.show_whitespace_chars,
             font_family: mono.clone(),
             palette: *palette,
             bounds_cell: self.output_bounds.clone(),
@@ -2164,8 +2394,8 @@ impl RdiffApp {
                     Button::new(format!("global-{}-{}-btn", scope_key(scope), side.label()))
                         .small()
                         .label(side.label())
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.apply_global(side, scope, cx)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_global(side, scope, window, cx)
                         })),
                 );
             }
@@ -2472,10 +2702,174 @@ impl RdiffApp {
             .into_any_element()
     }
 
+    fn render_options_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = v_flex()
+            .w(px(460.))
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(div().text_sm().font_medium().child("差异与显示选项"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("忽略选项改变行匹配并重新计算对齐/合并；显示选项仅影响绘制。"),
+            );
+        for (label, id, which, toggled) in [
+            (
+                "忽略大小写",
+                "opt-ignore-case-btn",
+                0u8,
+                self.settings.ignore_case,
+            ),
+            (
+                "忽略数字",
+                "opt-ignore-numbers-btn",
+                1u8,
+                self.settings.ignore_numbers,
+            ),
+            (
+                "忽略 C/C++ 注释",
+                "opt-ignore-comments-btn",
+                2u8,
+                self.settings.ignore_comments,
+            ),
+        ] {
+            panel = panel.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().text_xs().child(label))
+                    .child(
+                        Button::new(id)
+                            .small()
+                            .label(if toggled { "开" } else { "关" })
+                            .toggled(toggled)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_diff_option(which, window, cx)
+                            })),
+                    ),
+            );
+        }
+        panel = panel
+            .child(div().border_t_1().border_color(cx.theme().border))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .child("显示空白字符（空格 · / Tab →）"),
+                    )
+                    .child(
+                        Button::new("opt-show-ws-chars-btn")
+                            .small()
+                            .label(if self.show_whitespace_chars {
+                                "开"
+                            } else {
+                                "关"
+                            })
+                            .toggled(self.show_whitespace_chars)
+                            .on_click(
+                                cx.listener(|this, _, _window, cx| this.toggle_whitespace(cx)),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .child("高亮空白差异（摘要列/行底色）"),
+                    )
+                    .child(
+                        Button::new("opt-highlight-ws-btn")
+                            .small()
+                            .label(if self.highlight_whitespace_delta {
+                                "开"
+                            } else {
+                                "关"
+                            })
+                            .toggled(self.highlight_whitespace_delta)
+                            .on_click(
+                                cx.listener(|this, _, _window, cx| this.toggle_highlight_ws(cx)),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("options-close-btn")
+                        .small()
+                        .label("关闭")
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.modal = None;
+                            cx.notify();
+                        })),
+                ),
+            );
+        panel.into_any_element()
+    }
+
+    fn render_confirm_modified(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .w(px(440.))
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(div().text_sm().font_medium().child("输出已修改"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("当前合并结果包含手动选择或编辑，继续将重置这些修改。是否继续？"),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("confirm-cancel-btn")
+                            .small()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.modal = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("confirm-continue-btn")
+                            .small()
+                            .primary()
+                            .label("继续")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let Some(Modal::ConfirmModified(action)) = this.modal.take() else {
+                                    return;
+                                };
+                                this.execute(action, window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_modal(&mut self, modal: Modal, cx: &mut Context<Self>) -> AnyElement {
         let panel = match modal {
+            Modal::Options => self.render_options_modal(cx),
             Modal::GlobalMenu => self.render_global_menu(cx),
             Modal::CloseConfirm => self.render_close_confirm(cx),
+            Modal::ConfirmModified(_) => self.render_confirm_modified(cx),
         };
         modal_overlay(cx).child(panel).into_any_element()
     }
@@ -2523,12 +2917,10 @@ impl RdiffApp {
             )
             .on_action(cx.listener(|this, _: &EditLine, window, cx| this.begin_edit(window, cx)))
             .on_action(cx.listener(|this, _: &CopyLine, _window, cx| this.copy_current_line(cx)))
-            .on_action(cx.listener(|this, _: &AutoSolve, _window, cx| this.reset_auto(cx)))
-            .on_action(
-                cx.listener(|this, _: &DeltasToConflicts, _window, cx| {
-                    this.deltas_to_conflicts(cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &AutoSolve, window, cx| this.reset_auto(window, cx)))
+            .on_action(cx.listener(|this, _: &DeltasToConflicts, window, cx| {
+                this.deltas_to_conflicts(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleWhitespace, _window, cx| this.toggle_whitespace(cx)),
             )
@@ -2574,7 +2966,7 @@ impl RdiffApp {
                     ),
             );
         }
-        if let Some(modal) = self.modal {
+        if let Some(modal) = self.modal.clone() {
             root = root.child(self.render_modal(modal, cx));
         }
         if self.open_modal.is_some() {
@@ -2650,7 +3042,17 @@ mod tests {
         session: Session,
         settings: Settings,
     ) -> (WindowHandle<Root>, Entity<RdiffApp>, Rc<Cell<bool>>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_TEST: AtomicUsize = AtomicUsize::new(0);
         cx.update(gpui_kit::init);
+        let mut settings = settings;
+        if settings.path_override.is_none() {
+            let dir =
+                std::env::temp_dir().join(format!("rdiff-ui-settings-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let id = NEXT_TEST.fetch_add(1, Ordering::SeqCst);
+            settings.path_override = Some(dir.join(format!("settings-{id}.json")));
+        }
         let saved_ok = Rc::new(Cell::new(!session.merge_active()));
         let saved_for_view = saved_ok.clone();
         let mut entity: Option<Entity<RdiffApp>> = None;
@@ -2899,5 +3301,168 @@ mod tests {
         })
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn options_modal_ignore_case_recomputes_and_saves(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rdiff-ui-opt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_path = dir.join("a.txt");
+        let b_path = dir.join("b.txt");
+        std::fs::write(&a_path, "Value\n").unwrap();
+        std::fs::write(&b_path, "value\n").unwrap();
+        let mut settings = Settings::default();
+        let config_path = dir.join("settings.json");
+        settings.path_override = Some(config_path.clone());
+        let mut session = Session {
+            inputs: vec![
+                InputSlot::from_file(&a_path).unwrap(),
+                InputSlot::from_file(&b_path).unwrap(),
+            ],
+            ..Session::empty()
+        };
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, settings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.session.rows[0].eq_ab);
+                assert_eq!(app.model.changed, vec![true]);
+            });
+            window.click("options-btn", cx);
+            assert!(window.try_find("opt-ignore-case-btn").is_some());
+            window.click("opt-ignore-case-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.settings.ignore_case);
+                assert!(app.session.options.ignore_case);
+                assert!(app.session.rows[0].eq_ab);
+                assert!(app.modal.is_none());
+            });
+            // Display toggle keeps the modal open and only changes display settings.
+            window.click("options-btn", cx);
+            window.click("opt-highlight-ws-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.highlight_whitespace_delta);
+                assert!(app.modal.is_some());
+            });
+            assert!(window.try_find("opt-highlight-ws-btn").is_some());
+        })
+        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(saved["ignore_case"], serde_json::Value::Bool(true));
+        assert_eq!(
+            saved["show_whitespace_chars"],
+            serde_json::Value::Bool(false)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn manual_changes_require_confirmation_before_global_choose(cx: &mut TestAppContext) {
+        let mut session = file_session(&[
+            ("base.txt", "base\n"),
+            ("local.txt", "local\n"),
+            ("remote.txt", "remote\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("choose-C-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.output_model.as_ref().unwrap().unsolved, 0);
+                assert!(app.session.doc.as_ref().unwrap().has_manual_changes());
+            });
+            window.click("global-menu-btn", cx);
+            window.click("global-unsolved-A-btn", cx);
+            // Manual choice present -> confirmation instead of immediate re-merge.
+            assert!(window.try_find("confirm-continue-btn").is_some());
+            window.click("confirm-cancel-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["remote"]
+                );
+                assert!(app.modal.is_none());
+            });
+            window.click("global-menu-btn", cx);
+            window.click("global-unsolved-A-btn", cx);
+            window.click("confirm-continue-btn", cx);
+            app.read_with(cx, |app, _| {
+                let doc = app.session.doc.as_ref().unwrap();
+                assert_eq!(doc.output_lines().unwrap(), vec!["base"]);
+                assert!(app.modal.is_none());
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn delayed_auto_advance_jumps_after_delay_and_cancels_on_input(cx: &mut TestAppContext) {
+        use gpui_kit::AnyWindowHandle;
+        use std::time::Duration;
+
+        let conflict_files = [
+            ("base.txt", "base1\nsame\nbase2\n"),
+            ("local.txt", "local1\nsame\nlocal2\n"),
+            ("remote.txt", "remote1\nsame\nremote2\n"),
+        ];
+        let auto_settings = || Settings {
+            auto_advance: true,
+            auto_advance_delay_ms: 300,
+            ..Settings::default()
+        };
+
+        // Delay elapses -> jump to the next unsolved conflict.
+        let mut session = file_session(&conflict_files);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, auto_settings());
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("alt-3", cx);
+        })
+        .unwrap();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.output_model.as_ref().unwrap().unsolved, 1);
+            assert_eq!(app.current_group, Some(0), "jump waits for the delay");
+        });
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        app.read_with(cx, |app, _| {
+            let next = app.current_group.expect("moved to next conflict");
+            assert_ne!(next, 0);
+            assert!(app.output_model.as_ref().unwrap().groups[next].is_unresolved_conflict());
+        });
+
+        // User navigation before the delay elapses cancels the pending jump.
+        let mut session = file_session(&conflict_files);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, auto_settings());
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("alt-3", cx);
+            window.press("f8", cx);
+        })
+        .unwrap();
+        let selected = app.read_with(cx, |app, _| app.current_group);
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.current_group, selected,
+                "user navigation cancels pending jump"
+            );
+        });
     }
 }

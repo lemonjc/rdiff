@@ -10,6 +10,10 @@ fn rdiff_bin() -> &'static str {
 fn run(args: &[&str]) -> Output {
     Command::new(rdiff_bin())
         .args(args)
+        .env(
+            "RDIFF_CONFIG_PATH",
+            std::env::temp_dir().join(format!("rdiff-cli-settings-{}.json", std::process::id())),
+        )
         .output()
         .expect("run rdiff binary")
 }

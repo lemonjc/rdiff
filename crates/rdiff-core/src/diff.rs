@@ -2,7 +2,7 @@
 
 use similar::{Algorithm, DiffOp, capture_diff_slices};
 
-use crate::text::{DiffOptions, normalize_key};
+use crate::text::{DiffOptions, line_keys};
 
 /// One entry of a pairwise diff list: `equal` matching lines followed by
 /// `remove` lines only in the left file and `add` lines only in the right file.
@@ -21,16 +21,10 @@ pub enum PairOp {
     RightOnly(usize),
 }
 
-/// Compute a pairwise line diff list using Myers' algorithm on normalized
-/// line keys.
-pub fn diff_lines<T: AsRef<str>, U: AsRef<str>>(
-    a: &[T],
-    b: &[U],
-    opts: &DiffOptions,
-) -> Vec<DiffStep> {
-    let keys_a: Vec<_> = a.iter().map(|l| normalize_key(l.as_ref(), opts)).collect();
-    let keys_b: Vec<_> = b.iter().map(|l| normalize_key(l.as_ref(), opts)).collect();
-    let ops = capture_diff_slices(Algorithm::Myers, &keys_a, &keys_b);
+/// Compute a pairwise line diff list using Myers' algorithm on
+/// precomputed comparison keys.
+pub fn diff_keys(a: &[String], b: &[String]) -> Vec<DiffStep> {
+    let ops = capture_diff_slices(Algorithm::Myers, a, b);
 
     let mut steps: Vec<DiffStep> = Vec::new();
     let mut pending_equal = 0usize;
@@ -82,6 +76,18 @@ pub fn diff_lines<T: AsRef<str>, U: AsRef<str>>(
         });
     }
     steps
+}
+
+/// Compute a pairwise line diff list using Myers' algorithm on normalized
+/// line keys (stateful comment stripping per file).
+pub fn diff_lines<T: AsRef<str>, U: AsRef<str>>(
+    a: &[T],
+    b: &[U],
+    opts: &DiffOptions,
+) -> Vec<DiffStep> {
+    let keys_a = line_keys(a, opts);
+    let keys_b = line_keys(b, opts);
+    diff_keys(&keys_a, &keys_b)
 }
 
 /// Convert a diff list into pairwise alignment elements. Differing lines in

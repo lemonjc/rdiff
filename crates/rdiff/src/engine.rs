@@ -21,6 +21,7 @@ pub fn open_session(cli: &Cli, settings: &Settings) -> Result<Session, String> {
         output: cli.output.clone(),
         merge: cli.merge_mode(),
         aliases: cli.aliases(),
+        options: settings.diff_options(),
         ..Session::empty()
     };
     session.compute(&[])?;
@@ -33,6 +34,11 @@ pub fn open_session(cli: &Cli, settings: &Settings) -> Result<Session, String> {
 /// Apply merge-start automation: whitespace conflict defaults (S2) followed
 /// by regex auto-merge on start.
 pub fn apply_auto_merges(session: &mut Session, settings: &Settings) -> Result<(), String> {
+    if let Some(side) = settings.whitespace_default(session.inputs.len() == 3)
+        && let Some(doc) = session.doc.as_mut()
+    {
+        doc.choose_global(side, rdiff_core::GlobalScope::UnsolvedWhitespaceConflicts);
+    }
     let regex = settings.regex_auto_merge.trim();
     if settings.regex_on_merge_start
         && !regex.is_empty()
@@ -282,6 +288,85 @@ mod tests {
         ]);
         let session = open_session(&cli_qall, &settings).unwrap();
         assert_eq!(session.doc.as_ref().unwrap().unsolved_conflicts(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whitespace_defaults_apply_on_start_and_qall_disables() {
+        let dir = temp_dir("ws-default");
+        let base = write_file(&dir, "base.txt", "x = 1;\n");
+        let local = write_file(&dir, "local.txt", "x  =  1;\n");
+        let remote = write_file(&dir, "remote.txt", "x   =   1;\n");
+        let out = dir.join("out.txt");
+        let settings = Settings {
+            white_space_3file_default: 3,
+            ..Settings::default()
+        };
+        let cli = run_cli(&[
+            "--auto",
+            "-o",
+            out.to_str().unwrap(),
+            base.to_str().unwrap(),
+            local.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ]);
+        let session = open_session(&cli, &settings).unwrap();
+        assert_eq!(session.doc.as_ref().unwrap().unsolved_conflicts(), 0);
+        assert_eq!(try_auto_save(&session, &cli).unwrap(), Some(0));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "x   =   1;\n");
+
+        let cli_qall = run_cli(&[
+            "--qall",
+            "--auto",
+            "-o",
+            out.to_str().unwrap(),
+            base.to_str().unwrap(),
+            local.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ]);
+        let session = open_session(&cli_qall, &settings).unwrap();
+        assert_eq!(session.doc.as_ref().unwrap().unsolved_conflicts(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whitespace_default_two_file_maps_to_a_or_b() {
+        let dir = temp_dir("ws-default-2");
+        let base = write_file(&dir, "base.txt", "a b\n");
+        let local = write_file(&dir, "local.txt", "a  b\n");
+        let out = dir.join("out.txt");
+        let settings = Settings {
+            white_space_2file_default: 1,
+            ..Settings::default()
+        };
+        let cli = run_cli(&[
+            "--auto",
+            "-o",
+            out.to_str().unwrap(),
+            base.to_str().unwrap(),
+            local.to_str().unwrap(),
+        ]);
+        let session = open_session(&cli, &settings).unwrap();
+        assert_eq!(session.doc.as_ref().unwrap().unsolved_conflicts(), 0);
+        assert_eq!(try_auto_save(&session, &cli).unwrap(), Some(0));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "a b\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignore_case_setting_affects_alignment_keys() {
+        let dir = temp_dir("ignore-case");
+        let a = write_file(&dir, "a.txt", "Value\n");
+        let b = write_file(&dir, "b.txt", "value\n");
+        let settings = Settings {
+            ignore_case: true,
+            ..Settings::default()
+        };
+        let cli = run_cli(&[a.to_str().unwrap(), b.to_str().unwrap()]);
+        let session = open_session(&cli, &settings).unwrap();
+        assert!(session.rows[0].eq_ab);
+        let plain = open_session(&cli, &Settings::default()).unwrap();
+        assert!(!plain.rows[0].eq_ab);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

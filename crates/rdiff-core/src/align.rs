@@ -1,17 +1,8 @@
-//! Two-way and three-way line alignment.
-//!
-//! For two files the alignment is the pairwise diff alignment. For three
-//! files, C is merged into the A/B alignment along A's line axis: A and B are
-//! paired by the A-B diff, A and C by the A-C diff, and insertions that exist
-//! only in B and only in C (in the same gap between A lines) are aligned
-//! against each other with the B-C diff. Manual alignment anchors split the
-//! files into segments and zip the selected ranges row by row.
-
 use std::ops::Range;
 
-use crate::diff::{PairOp, diff_lines, pairwise_align};
+use crate::diff::{PairOp, diff_keys, pairwise_align};
 use crate::fine::{FineDiff, fine_diff};
-use crate::text::{DiffOptions, is_whitespace_only, lines_equal};
+use crate::text::{DiffOptions, is_whitespace_only, line_keys};
 
 /// One row of the aligned view.
 #[derive(Clone, Debug, Default)]
@@ -19,7 +10,8 @@ pub struct AlignRow {
     pub a: Option<usize>,
     pub b: Option<usize>,
     pub c: Option<usize>,
-    /// Whitespace-insensitive (per `DiffOptions`) equality flags.
+    /// Equality flags under `DiffOptions` (whitespace / numbers / case /
+    /// comments as configured).
     pub eq_ab: bool,
     pub eq_ac: bool,
     pub eq_bc: bool,
@@ -43,9 +35,26 @@ pub struct AlignAnchor {
 
 /// Align two files.
 pub fn align_two(a: &[String], b: &[String], opts: &DiffOptions) -> Vec<AlignRow> {
-    let mut rows = build_two_rows(a, b, opts);
+    let keys_a = line_keys(a, opts);
+    let keys_b = line_keys(b, opts);
+    let steps = diff_keys(&keys_a, &keys_b);
+    let mut rows: Vec<AlignRow> = pairwise_align(&steps)
+        .into_iter()
+        .map(|op| {
+            let mut row = AlignRow::default();
+            match op {
+                PairOp::Both(i, j) => {
+                    row.a = Some(i);
+                    row.b = Some(j);
+                }
+                PairOp::LeftOnly(i) => row.a = Some(i),
+                PairOp::RightOnly(j) => row.b = Some(j),
+            }
+            row
+        })
+        .collect();
     for row in &mut rows {
-        finalize_row(row, a, b, None, opts);
+        finalize_row(row, a, b, None, &keys_a, &keys_b, None);
     }
     rows
 }
@@ -65,13 +74,21 @@ pub fn align_rows(
 ) -> Result<Vec<AlignRow>, String> {
     validate_anchors(anchors, a.len(), b.len(), c.map(<[String]>::len))?;
 
+    let keys_a = line_keys(a, opts);
+    let keys_b = line_keys(b, opts);
+    let keys_c = c.map(|lines| line_keys(lines, opts));
+
     let mut rows: Vec<AlignRow> = Vec::new();
     let (mut a0, mut b0, mut c0) = (0usize, 0usize, 0usize);
     for anchor in anchors {
         let sa = anchor.a.start;
         let sb = anchor.b.start;
         let sc = anchor.c.as_ref().map(|r| r.start).unwrap_or(0);
-        let seg = build_segment(&a[a0..sa], &b[b0..sb], c.map(|lines| &lines[c0..sc]), opts);
+        let seg = build_segment(
+            &keys_a[a0..sa],
+            &keys_b[b0..sb],
+            keys_c.as_ref().map(|keys| &keys[c0..sc]),
+        );
         push_shifted(&mut rows, seg, a0, b0, c0);
 
         let len_a = anchor.a.len();
@@ -97,46 +114,26 @@ pub fn align_rows(
         c0 = anchor.c.as_ref().map(|r| r.end).unwrap_or(c0);
     }
 
-    let tail = build_segment(&a[a0..], &b[b0..], c.map(|lines| &lines[c0..]), opts);
+    let tail = build_segment(
+        &keys_a[a0..],
+        &keys_b[b0..],
+        keys_c.as_ref().map(|keys| &keys[c0..]),
+    );
     push_shifted(&mut rows, tail, a0, b0, c0);
 
     for row in &mut rows {
-        finalize_row(row, a, b, c, opts);
+        finalize_row(row, a, b, c, &keys_a, &keys_b, keys_c.as_deref());
     }
     Ok(rows)
 }
 
 type RawRow = (Option<usize>, Option<usize>, Option<usize>);
 
-fn build_two_rows(a: &[String], b: &[String], opts: &DiffOptions) -> Vec<AlignRow> {
-    let steps = diff_lines(a, b, opts);
-    pairwise_align(&steps)
-        .into_iter()
-        .map(|op| {
-            let mut row = AlignRow::default();
-            match op {
-                PairOp::Both(i, j) => {
-                    row.a = Some(i);
-                    row.b = Some(j);
-                }
-                PairOp::LeftOnly(i) => row.a = Some(i),
-                PairOp::RightOnly(j) => row.b = Some(j),
-            }
-            row
-        })
-        .collect()
-}
-
-fn build_segment(
-    a: &[String],
-    b: &[String],
-    c: Option<&[String]>,
-    opts: &DiffOptions,
-) -> Vec<RawRow> {
-    if let Some(c) = c {
-        core_three(a, b, c, opts)
+fn build_segment(keys_a: &[String], keys_b: &[String], keys_c: Option<&[String]>) -> Vec<RawRow> {
+    if let Some(keys_c) = keys_c {
+        core_three(keys_a, keys_b, keys_c)
     } else {
-        let steps = diff_lines(a, b, opts);
+        let steps = diff_keys(keys_a, keys_b);
         pairwise_align(&steps)
             .into_iter()
             .map(|op| match op {
@@ -148,11 +145,9 @@ fn build_segment(
     }
 }
 
-fn core_three(a: &[String], b: &[String], c: &[String], opts: &DiffOptions) -> Vec<RawRow> {
-    let ab_steps = diff_lines(a, b, opts);
-    let ac_steps = diff_lines(a, c, opts);
-    let ab = pairwise_align(&ab_steps);
-    let ac = pairwise_align(&ac_steps);
+fn core_three(keys_a: &[String], keys_b: &[String], keys_c: &[String]) -> Vec<RawRow> {
+    let ab = pairwise_align(&diff_keys(keys_a, keys_b));
+    let ac = pairwise_align(&diff_keys(keys_a, keys_c));
 
     let mut out: Vec<RawRow> = Vec::new();
     let (mut ib, mut ic) = (0usize, 0usize);
@@ -175,7 +170,7 @@ fn core_three(a: &[String], b: &[String], c: &[String], opts: &DiffOptions) -> V
                 break;
             }
         }
-        push_gap_rows(&mut out, &b_gap, &c_gap, b, c, opts);
+        push_gap_rows(&mut out, &b_gap, &c_gap, keys_b, keys_c);
 
         if ib >= ab.len() || ic >= ac.len() {
             break;
@@ -203,16 +198,15 @@ fn push_gap_rows(
     out: &mut Vec<RawRow>,
     b_gap: &[usize],
     c_gap: &[usize],
-    b: &[String],
-    c: &[String],
-    opts: &DiffOptions,
+    keys_b: &[String],
+    keys_c: &[String],
 ) {
     if b_gap.is_empty() && c_gap.is_empty() {
         return;
     }
-    let b_lines: Vec<&str> = b_gap.iter().map(|&i| b[i].as_str()).collect();
-    let c_lines: Vec<&str> = c_gap.iter().map(|&j| c[j].as_str()).collect();
-    let steps = diff_lines(&b_lines, &c_lines, opts);
+    let b_lines: Vec<String> = b_gap.iter().map(|&i| keys_b[i].clone()).collect();
+    let c_lines: Vec<String> = c_gap.iter().map(|&j| keys_c[j].clone()).collect();
+    let steps = diff_keys(&b_lines, &c_lines);
     for op in pairwise_align(&steps) {
         match op {
             PairOp::Both(i, j) => out.push((None, Some(b_gap[i]), Some(c_gap[j]))),
@@ -244,18 +238,20 @@ fn finalize_row(
     a: &[String],
     b: &[String],
     c: Option<&[String]>,
-    opts: &DiffOptions,
+    keys_a: &[String],
+    keys_b: &[String],
+    keys_c: Option<&[String]>,
 ) {
     row.eq_ab = match (row.a, row.b) {
-        (Some(i), Some(j)) => lines_equal(&a[i], &b[j], opts),
+        (Some(i), Some(j)) => keys_a[i] == keys_b[j],
         _ => false,
     };
-    row.eq_ac = match (row.a, row.c, c) {
-        (Some(i), Some(k), Some(c)) => lines_equal(&a[i], &c[k], opts),
+    row.eq_ac = match (row.a, row.c, keys_c) {
+        (Some(i), Some(k), Some(keys_c)) => keys_a[i] == keys_c[k],
         _ => false,
     };
-    row.eq_bc = match (row.b, row.c, c) {
-        (Some(j), Some(k), Some(c)) => lines_equal(&b[j], &c[k], opts),
+    row.eq_bc = match (row.b, row.c, keys_c) {
+        (Some(j), Some(k), Some(keys_c)) => keys_b[j] == keys_c[k],
         _ => false,
     };
     row.white_a = row.a.map(|i| is_whitespace_only(&a[i])).unwrap_or(false);

@@ -163,6 +163,11 @@ fn classify_two(row: &AlignRow) -> RowDecision {
     }
 }
 
+/// Validate a full-line regular expression pattern (KDiff3-style exact match).
+pub fn validate_regex(pattern: &str) -> Result<(), regex::Error> {
+    Regex::new(&format!("^(?:{pattern})$")).map(|_| ())
+}
+
 /// Which groups a global "choose side" applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlobalScope {
@@ -196,7 +201,7 @@ pub struct MergeLine {
 }
 
 /// A run of consecutive alignment rows of the same merge kind.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MergeGroup {
     pub rows: Range<usize>,
     pub kind: GroupKind,
@@ -436,6 +441,14 @@ impl MergeDoc {
         self.groups
             .iter()
             .any(|g| g.lines.iter().any(|line| line.edited))
+    }
+
+    /// Whether groups differ from the automatic merge result (user choices,
+    /// edits, resolved/unresolved changes). Used to confirm before re-merging.
+    pub fn has_manual_changes(&self) -> bool {
+        let mut auto = self.clone();
+        auto.rebuild_auto();
+        self.groups != auto.groups
     }
 
     /// Toggle one source in a group (KDiff3's choose semantics). Toggling the
@@ -1009,5 +1022,106 @@ mod tests {
         assert!(doc.rows.iter().any(|r| r.a == Some(1) && r.b == Some(1)));
         assert!(!doc.rows.iter().any(|r| r.a == Some(1) && r.b == Some(2)));
         assert_eq!(output(&doc), lines(&["start", "y", "z", "end"]));
+    }
+}
+
+#[cfg(test)]
+mod s2_tests {
+    use super::*;
+    use crate::align::align_three;
+
+    fn lines(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn merge3_opts(a: &[&str], b: &[&str], c: &[&str], opts: &DiffOptions) -> MergeDoc {
+        let (a, b, c) = (lines(a), lines(b), lines(c));
+        let rows = align_three(&a, &b, &c, opts);
+        MergeDoc::new(a, b, Some(c), rows)
+    }
+
+    #[test]
+    fn manual_changes_detected_and_reset() {
+        let opts = DiffOptions::default();
+        let mut doc = merge3_opts(&["base"], &["local"], &["remote"], &opts);
+        assert!(!doc.has_manual_changes());
+        doc.choose(0, Side::B);
+        assert!(doc.has_manual_changes());
+        doc.reset_auto();
+        assert!(!doc.has_manual_changes());
+
+        let mut doc = merge3_opts(&["base"], &["local"], &["base"], &opts);
+        assert!(!doc.has_manual_changes());
+        assert!(doc.edit_line(0, 0, "edited"));
+        assert!(doc.has_manual_changes());
+        doc.reset_auto();
+        assert!(!doc.has_manual_changes());
+
+        // Choosing the already auto-selected side keeps the auto result.
+        let mut doc = merge3_opts(
+            &["same", "base", "tail"],
+            &["same", "local", "tail"],
+            &["same", "base", "tail"],
+            &opts,
+        );
+        let delta_group = doc
+            .groups
+            .iter()
+            .position(|g| g.kind == GroupKind::Delta)
+            .unwrap();
+        doc.set_chosen(delta_group, &[Side::B]);
+        assert!(!doc.has_manual_changes());
+
+        let mut doc = merge3_opts(&["x"], &["x"], &["x"], &opts);
+        doc.set_deltas_to_conflicts();
+        assert!(!doc.has_manual_changes(), "no deltas to convert");
+    }
+
+    #[test]
+    fn comment_only_conflicts_are_whitespace_classified() {
+        let opts = DiffOptions {
+            ignore_comments: true,
+            ..DiffOptions::default()
+        };
+        let mut doc = merge3_opts(
+            &["int x; // base"],
+            &["int x; // local"],
+            &["int x; // remote"],
+            &opts,
+        );
+        assert_eq!(doc.unsolved_conflicts(), 1);
+        assert_eq!(doc.whitespace_conflicts(), 1);
+        doc.choose_global(Side::C, GlobalScope::UnsolvedWhitespaceConflicts);
+        assert_eq!(doc.unsolved_conflicts(), 0);
+        assert_eq!(doc.output_lines().unwrap(), vec!["int x; // remote"]);
+    }
+
+    #[test]
+    fn number_and_case_only_differences_are_whitespace_classified() {
+        let opts = DiffOptions {
+            ignore_numbers: true,
+            ignore_case: true,
+            ..DiffOptions::default()
+        };
+        let doc = merge3_opts(&["Value = 1;"], &["value = 2;"], &["VALUE = 3;"], &opts);
+        assert_eq!(doc.unsolved_conflicts(), 1);
+        assert_eq!(doc.whitespace_conflicts(), 1);
+    }
+
+    #[test]
+    fn comment_ignored_delta_auto_selects_changed_side() {
+        let opts = DiffOptions {
+            ignore_comments: true,
+            ..DiffOptions::default()
+        };
+        let doc = merge3_opts(
+            &["int x; // base"],
+            &["int x; // local"],
+            &["int x; // base"],
+            &opts,
+        );
+        assert_eq!(doc.unsolved_conflicts(), 0);
+        assert!(doc.groups.iter().any(|g| g.kind == GroupKind::Delta));
+        assert_eq!(doc.output_lines().unwrap(), vec!["int x; // local"]);
     }
 }

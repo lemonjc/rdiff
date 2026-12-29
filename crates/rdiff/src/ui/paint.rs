@@ -16,6 +16,7 @@ use crate::view_model::{InputModel, OutputModel, highlight_ranges, row_line};
 
 pub const ROW_HEIGHT: f32 = 22.0;
 pub const FONT_SIZE: f32 = 13.0;
+pub const SUMMARY_WIDTH: f32 = 18.0;
 pub const GUTTER_WIDTH: f32 = 46.0;
 pub const TEXT_PAD: f32 = 8.0;
 pub const OVERVIEW_WIDTH: f32 = 22.0;
@@ -44,6 +45,8 @@ pub struct Palette {
     pub filler_bg: Hsla,
     pub output_bg: Hsla,
     pub edited_bg: Hsla,
+    pub ws_marker: Hsla,
+    pub ws_delta_bg: Hsla,
 }
 
 fn tint(mut color: Hsla, alpha: f32) -> Hsla {
@@ -79,6 +82,8 @@ pub fn palette(cx: &App) -> Palette {
         filler_bg: tint(theme.muted_foreground, 0.07),
         output_bg: theme.background,
         edited_bg: tint(theme.warning, 0.12),
+        ws_marker: tint(theme.warning, 0.95),
+        ws_delta_bg: tint(theme.warning, 0.15),
     }
 }
 
@@ -196,6 +201,7 @@ pub struct InputPaint {
     pub current_row: Option<usize>,
     pub selection: Option<(usize, usize)>,
     pub show_whitespace: bool,
+    pub highlight_whitespace_delta: bool,
     pub font_family: SharedString,
     pub palette: Palette,
     pub bounds_cell: Rc<RefCell<[Option<Bounds<Pixels>>; 3]>>,
@@ -218,7 +224,8 @@ fn paint_input(pane: &InputPaint, bounds: Bounds<Pixels>, window: &mut Window, c
     pane.visible_cell.set(visible);
 
     let font = mono_font(&pane.font_family);
-    let text_x = bounds.origin.x + px(GUTTER_WIDTH) + px(TEXT_PAD) - px(pane.h_offset);
+    let text_x =
+        bounds.origin.x + px(SUMMARY_WIDTH) + px(GUTTER_WIDTH) + px(TEXT_PAD) - px(pane.h_offset);
     let total_rows = pane.model.rows.len();
     let end_row = (pane.first_row + visible).min(total_rows);
 
@@ -244,10 +251,14 @@ fn paint_input(pane: &InputPaint, bounds: Bounds<Pixels>, window: &mut Window, c
                 .selection
                 .is_some_and(|(start, end)| row >= start && row < end);
             let mut bg = pane.palette.bg;
-            if pane.model.merge && pane.model.is_unresolved_conflict_row(row) {
+            if pane.model.conflict[row] {
                 bg = pane.palette.conflict_bg;
             } else if pane.model.changed[row] {
-                bg = pane.palette.side_bg(pane.side);
+                if pane.highlight_whitespace_delta && pane.model.whitespace_only[row] {
+                    bg = pane.palette.ws_delta_bg;
+                } else {
+                    bg = pane.palette.side_bg(pane.side);
+                }
             }
             if in_selection {
                 bg = pane.palette.selection_bg;
@@ -276,6 +287,75 @@ fn paint_input(pane: &InputPaint, bounds: Bounds<Pixels>, window: &mut Window, c
                 continue;
             };
 
+            // Summary column mark (changes / conflicts / whitespace-only).
+            let summary_x = bounds.origin.x + px(4.);
+            let summary_w = px(SUMMARY_WIDTH - 8.);
+            if pane.model.conflict[row] {
+                let mark = Bounds {
+                    origin: Point {
+                        x: summary_x,
+                        y: y + px(3.),
+                    },
+                    size: size(summary_w, row_h - px(6.)),
+                };
+                window.paint_quad(quad(
+                    mark,
+                    px(1.),
+                    pane.palette.danger,
+                    px(0.),
+                    transparent_black(),
+                    BorderStyle::default(),
+                ));
+            } else if pane.highlight_whitespace_delta && pane.model.whitespace_only[row] {
+                let top = y + px(4.);
+                let first = Bounds {
+                    origin: Point {
+                        x: summary_x,
+                        y: top,
+                    },
+                    size: size(summary_w, px(5.)),
+                };
+                window.paint_quad(quad(
+                    first,
+                    px(0.),
+                    pane.palette.ws_marker,
+                    px(0.),
+                    transparent_black(),
+                    BorderStyle::default(),
+                ));
+                let second = Bounds {
+                    origin: Point {
+                        x: summary_x + px(4.),
+                        y: top + px(9.),
+                    },
+                    size: size(summary_w - px(4.), px(5.)),
+                };
+                window.paint_quad(quad(
+                    second,
+                    px(0.),
+                    pane.palette.ws_marker,
+                    px(0.),
+                    transparent_black(),
+                    BorderStyle::default(),
+                ));
+            } else if pane.model.changed[row] {
+                let mark = Bounds {
+                    origin: Point {
+                        x: summary_x,
+                        y: y + px(4.),
+                    },
+                    size: size(px(3.), row_h - px(8.)),
+                };
+                window.paint_quad(quad(
+                    mark,
+                    px(1.),
+                    pane.palette.side_color(pane.side),
+                    px(0.),
+                    transparent_black(),
+                    BorderStyle::default(),
+                ));
+            }
+
             // Gutter line number (1-based).
             let number = SharedString::from(format!("{:>5}", line_idx + 1));
             let number_run = run(number.len(), &font, pane.palette.gutter_fg, None);
@@ -285,7 +365,7 @@ fn paint_input(pane: &InputPaint, bounds: Bounds<Pixels>, window: &mut Window, c
                     .shape_line(number, px(FONT_SIZE), &[number_run], None);
             let _ = shaped.paint(
                 Point {
-                    x: bounds.origin.x + px(2.),
+                    x: bounds.origin.x + px(SUMMARY_WIDTH) + px(2.),
                     y,
                 },
                 row_h,

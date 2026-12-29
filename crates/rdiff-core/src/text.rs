@@ -309,6 +309,9 @@ pub struct DiffOptions {
     pub ignore_case: bool,
     /// Ignore digits when matching lines.
     pub ignore_numbers: bool,
+    /// Strip C/C++ comments before line matching (`//`, `/* ... */`,
+    /// string/char literals respected).
+    pub ignore_comments: bool,
 }
 
 impl Default for DiffOptions {
@@ -317,6 +320,7 @@ impl Default for DiffOptions {
             ignore_whitespace: true,
             ignore_case: false,
             ignore_numbers: false,
+            ignore_comments: false,
         }
     }
 }
@@ -327,6 +331,7 @@ impl DiffOptions {
             ignore_whitespace: false,
             ignore_case: false,
             ignore_numbers: false,
+            ignore_comments: false,
         }
     }
 }
@@ -377,6 +382,86 @@ pub fn lines_equal(a: &str, b: &str, opts: &DiffOptions) -> bool {
         return true;
     }
     normalize_key(a, opts) == normalize_key(b, opts)
+}
+
+/// Strip C/C++ comments from one line for line matching, replacing comment
+/// characters with spaces. `in_block_comment` carries `/* ... */` state
+/// across lines. String and character literals are copied verbatim so comment
+/// markers inside them are preserved.
+pub fn strip_c_comments(line: &str, in_block_comment: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let n = chars.len();
+    while i < n {
+        if *in_block_comment {
+            if i + 1 < n && chars[i] == '*' && chars[i + 1] == '/' {
+                out.push(' ');
+                out.push(' ');
+                i += 2;
+                *in_block_comment = false;
+            } else {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        let c = chars[i];
+        if c == '/' && i + 1 < n && chars[i + 1] == '/' {
+            for _ in i..n {
+                out.push(' ');
+            }
+            break;
+        }
+        if c == '/' && i + 1 < n && chars[i + 1] == '*' {
+            out.push(' ');
+            out.push(' ');
+            i += 2;
+            *in_block_comment = true;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            let quote = c;
+            out.push(c);
+            i += 1;
+            while i < n {
+                let ch = chars[i];
+                out.push(ch);
+                i += 1;
+                if ch == '\\' && i < n {
+                    out.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                if ch == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Produce comparison keys for a whole file of lines: stateful C/C++ comment
+/// stripping (when `ignore_comments` is set) followed by per-line
+/// normalization (whitespace / numbers / case options).
+pub fn line_keys<T: AsRef<str>>(lines: &[T], opts: &DiffOptions) -> Vec<String> {
+    let mut in_block = false;
+    lines
+        .iter()
+        .map(|line| {
+            let raw = line.as_ref();
+            if opts.ignore_comments {
+                let stripped = strip_c_comments(raw, &mut in_block);
+                normalize_key(&stripped, opts).into_owned()
+            } else {
+                normalize_key(raw, opts).into_owned()
+            }
+        })
+        .collect()
 }
 
 /// Output encoding and line-ending settings for a merge result.
@@ -539,5 +624,70 @@ mod tests {
         assert_eq!(serialize_lines(&lines, LineEnding::Lf, true), "a\nb\n");
         assert_eq!(serialize_lines(&lines, LineEnding::CrLf, false), "a\r\nb");
         assert_eq!(serialize_lines(&[], LineEnding::Lf, true), "");
+    }
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::*;
+
+    fn opts() -> DiffOptions {
+        DiffOptions {
+            ignore_comments: true,
+            ..DiffOptions::default()
+        }
+    }
+
+    #[test]
+    fn line_comments_are_stripped_but_markers_in_strings_survive() {
+        let mut block = false;
+        assert_eq!(
+            strip_c_comments("let x = 1; // one", &mut block),
+            "let x = 1;       "
+        );
+        assert_eq!(
+            strip_c_comments("let url = \"http://x\"; // c", &mut block),
+            "let url = \"http://x\";     "
+        );
+        assert_eq!(
+            strip_c_comments("char c = '/'; // c", &mut block),
+            "char c = '/';     "
+        );
+    }
+
+    #[test]
+    fn block_comments_span_lines_and_no_longer_affect_matching() {
+        let a = vec!["code();", "/* start", "middle", "end */", "tail();"];
+        let b = vec!["code();", "/* start", "DIFFERENT", "end */", "tail();"];
+        let keys_a = line_keys(&a, &opts());
+        let keys_b = line_keys(&b, &opts());
+        assert_eq!(keys_a, vec!["code();", "", "", "", "tail();"]);
+        assert_eq!(keys_a, keys_b);
+    }
+
+    #[test]
+    fn inline_block_comments_are_ignored_only_when_enabled() {
+        let a = vec!["let v = 1; /* note */"];
+        let b = vec!["let v = 1;"];
+        let on = DiffOptions {
+            ignore_comments: true,
+            ..DiffOptions::default()
+        };
+        let off = DiffOptions::default();
+        assert_eq!(line_keys(&a, &on), line_keys(&b, &on));
+        assert_ne!(line_keys(&a, &off), line_keys(&b, &off));
+    }
+
+    #[test]
+    fn ignore_case_and_numbers_combine() {
+        let o = DiffOptions {
+            ignore_case: true,
+            ignore_numbers: true,
+            ignore_comments: true,
+            ..DiffOptions::default()
+        };
+        let a = vec!["Value = 10; // x"];
+        let b = vec!["value=;"];
+        assert_eq!(line_keys(&a, &o), line_keys(&b, &o));
     }
 }
