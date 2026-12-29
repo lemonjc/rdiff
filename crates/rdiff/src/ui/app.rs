@@ -9,7 +9,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{Input, InputState},
     popover::Popover,
     status_bar::StatusBar,
     v_flex,
@@ -18,11 +18,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, ExternalPaths,
     FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, Render, ScrollEvent, SharedString, Styled as _,
-    Subscription, Window, div, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollEvent,
+    SharedString, Styled as _, Window, div, px,
 };
 use rdiff_core::{AlignAnchor, GlobalScope, GroupKind, Side, TextEncoding, validate_anchors};
 
+use crate::editor::{EditorError, EditorPos, OutputEditor};
 use crate::session::{InputSlot, LineEndingChoice, OutputEncodingChoice, Session};
 use crate::settings::{Settings, ThemePref};
 use crate::ui::paint::{self, Palette, ROW_HEIGHT};
@@ -52,17 +53,19 @@ mod actions {
             DeltasToConflicts,
             ToggleWhitespace,
             ToggleTheme,
-            Cancel
+            Cancel,
+            OutputSelectAll,
+            OutputCopy,
+            OutputCut,
+            OutputPaste,
+            OutputUndo,
+            OutputRedo,
+            OutputLineBelow,
+            OutputDeleteLine
         ]
     );
 }
 use actions::*;
-
-struct EditState {
-    group: usize,
-    line: usize,
-    input: Entity<TextareaState>,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Picker {
@@ -151,8 +154,8 @@ pub struct RdiffApp {
     regex_input: Entity<InputState>,
     encoding_input: Entity<InputState>,
     picker: Option<Picker>,
-    edit: Option<EditState>,
-    edit_subscription: Option<Subscription>,
+    output_focus: FocusHandle,
+    editor: OutputEditor,
     modal: Option<Modal>,
     open_modal: Option<OpenState>,
     toast: Option<String>,
@@ -168,6 +171,7 @@ impl RdiffApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
+        let output_focus = cx.focus_handle();
         focus.focus(window, cx);
         crate::ui::apply_theme(settings.theme, window, cx);
         window.set_window_title("rdiff");
@@ -190,6 +194,15 @@ impl RdiffApp {
             KeyBinding::new("ctrl-shift-c", CopyLine, None),
             KeyBinding::new("ctrl-m", AutoSolve, None),
             KeyBinding::new("escape", Cancel, None),
+            KeyBinding::new("ctrl-a", OutputSelectAll, Some("OutputEditor")),
+            KeyBinding::new("ctrl-c", OutputCopy, Some("OutputEditor")),
+            KeyBinding::new("ctrl-x", OutputCut, Some("OutputEditor")),
+            KeyBinding::new("ctrl-v", OutputPaste, Some("OutputEditor")),
+            KeyBinding::new("ctrl-z", OutputUndo, Some("OutputEditor")),
+            KeyBinding::new("ctrl-shift-z", OutputRedo, Some("OutputEditor")),
+            KeyBinding::new("ctrl-y", OutputRedo, Some("OutputEditor")),
+            KeyBinding::new("ctrl-enter", OutputLineBelow, Some("OutputEditor")),
+            KeyBinding::new("ctrl-d", OutputDeleteLine, Some("OutputEditor")),
         ]);
 
         let show_whitespace_chars = settings.show_whitespace_chars;
@@ -250,8 +263,8 @@ impl RdiffApp {
             regex_input,
             encoding_input,
             picker: None,
-            edit: None,
-            edit_subscription: None,
+            output_focus,
+            editor: OutputEditor::new(),
             modal: None,
             open_modal: None,
             toast: None,
@@ -260,6 +273,7 @@ impl RdiffApp {
         app.saved_ok.set(!app.session.merge_active());
         app.sync_models(cx);
         app.pick_initial_selection();
+        app.editor.reset(app.session.doc.as_ref());
 
         let entity = cx.entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -327,6 +341,7 @@ impl RdiffApp {
                 self.mark_unsaved();
                 self.modal = None;
                 self.sync_models(cx);
+                self.reset_editor_for_doc();
             }
             PendingAction::Regex(pattern) => {
                 let result = match self.session.doc.as_mut() {
@@ -339,6 +354,7 @@ impl RdiffApp {
                         self.settings.save();
                         self.mark_unsaved();
                         self.sync_models(cx);
+                        self.reset_editor_for_doc();
                         self.toast = Some(format!("正则自动合并：已解决 {count} 个冲突组"));
                     }
                     Err(err) => self.toast = Some(format!("正则无效：{err}")),
@@ -350,6 +366,7 @@ impl RdiffApp {
                 }
                 self.mark_unsaved();
                 self.sync_models(cx);
+                self.reset_editor_for_doc();
                 self.toast = Some("已自动解决所有简单冲突".to_owned());
             }
             PendingAction::DeltasToConflicts => {
@@ -358,6 +375,7 @@ impl RdiffApp {
                 }
                 self.mark_unsaved();
                 self.sync_models(cx);
+                self.reset_editor_for_doc();
                 self.toast = Some("所有差异已设为冲突".to_owned());
             }
             PendingAction::ApplyDiffOptions { settings } => {
@@ -509,7 +527,7 @@ impl RdiffApp {
     // ---- session / input lifecycle ----
 
     fn open_open_modal(&mut self, cx: &mut Context<Self>) {
-        if self.edit.is_some() {
+        if self.modal_open() {
             return;
         }
         self.cancel_pending_advance();
@@ -600,8 +618,6 @@ impl RdiffApp {
         self.manual_anchors.clear();
         self.selection = None;
         self.selection_anchor = None;
-        self.edit = None;
-        self.edit_subscription = None;
         self.modal = None;
         self.open_modal = None;
         self.picker = None;
@@ -609,6 +625,7 @@ impl RdiffApp {
         self.refresh_lines();
         self.sync_models(cx);
         self.pick_initial_selection();
+        self.reset_editor_for_doc();
         window.set_window_title("rdiff");
         cx.notify();
     }
@@ -623,8 +640,6 @@ impl RdiffApp {
         self.manual_anchors.clear();
         self.selection = None;
         self.selection_anchor = None;
-        self.edit = None;
-        self.edit_subscription = None;
         self.picker = None;
         if let Err(err) = self.session.compute(&[]) {
             self.toast = Some(err);
@@ -639,6 +654,7 @@ impl RdiffApp {
         self.refresh_lines();
         self.sync_models(cx);
         self.pick_initial_selection();
+        self.reset_editor_for_doc();
         if let Some(message) = toast {
             self.toast = Some(message);
         }
@@ -647,7 +663,7 @@ impl RdiffApp {
     }
 
     fn replace_input_file(&mut self, side: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edit.is_some() || self.modal_open() {
+        if self.modal_open() {
             return;
         }
         let Some(path) = rfd::FileDialog::new().pick_file() else {
@@ -674,7 +690,7 @@ impl RdiffApp {
     }
 
     fn clear_input(&mut self, side: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edit.is_some() || self.modal_open() || side >= self.session.inputs.len() {
+        if self.modal_open() || side >= self.session.inputs.len() {
             return;
         }
         self.request(PendingAction::ClearInput(side), window, cx);
@@ -707,7 +723,7 @@ impl RdiffApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.edit.is_some() {
+        if self.modal_open() {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
@@ -734,7 +750,7 @@ impl RdiffApp {
     }
 
     fn handle_drop(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edit.is_some() || self.modal_open() {
+        if self.modal_open() {
             return;
         }
         self.open_dropped_paths(paths.paths(), window, cx);
@@ -817,7 +833,7 @@ impl RdiffApp {
     }
 
     fn reload_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edit.is_some() || self.modal_open() {
+        if self.modal_open() {
             return;
         }
         if self.session.inputs.is_empty() {
@@ -853,7 +869,7 @@ impl RdiffApp {
     }
 
     fn toggle_merge_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edit.is_some() || self.modal_open() {
+        if self.modal_open() {
             return;
         }
         if self.session.inputs.len() < 2 || self.session.is_binary {
@@ -872,6 +888,9 @@ impl RdiffApp {
             "已切换到 diff 视图"
         }
         .to_owned();
+        if !self.session.merge {
+            self.focus.focus(window, cx);
+        }
         self.after_inputs_changed(window, cx, None, Some(message));
     }
 
@@ -1013,6 +1032,7 @@ impl RdiffApp {
                 let first = model.group_first_row(group);
                 self.current_output_row = Some(first);
             }
+            self.sync_editor_to_current_output_row();
             self.scroll_output_to_group(group);
         }
         let _ = cx;
@@ -1031,13 +1051,45 @@ impl RdiffApp {
         self.current_group = Some(group);
         self.current_row = row.min(self.model.rows.len().saturating_sub(1));
         self.current_output_row = Some(out_row);
+        self.sync_editor_to_current_output_row();
         self.scroll_to_row(self.current_row);
         self.scroll_output_to_group(group);
         let _ = cx;
     }
 
-    fn on_input_click(&mut self, side: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    /// Align the editor cursor with the selected output row (used by input
+    /// navigation/click) without discarding undo history.
+    fn sync_editor_to_current_output_row(&mut self) {
+        let Some(row) = self.current_output_row else {
+            return;
+        };
+        let Some(doc) = self.session.doc.as_ref() else {
+            return;
+        };
+        let rows = crate::editor::flat_rows(doc);
+        if rows.is_empty() {
+            return;
+        }
+        let target = row.min(rows.len() - 1);
+        self.editor.set_cursor(
+            doc,
+            EditorPos {
+                row: target,
+                col: 0,
+            },
+            false,
+        );
+    }
+
+    fn on_input_click(
+        &mut self,
+        side: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active_pane = side.min(2);
+        self.focus.focus(window, cx);
         let Some(bounds) = self.input_bounds.borrow()[side] else {
             return;
         };
@@ -1054,32 +1106,111 @@ impl RdiffApp {
         cx.notify();
     }
 
-    fn on_output_click(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        let Some(bounds) = *self.output_bounds.borrow() else {
+    fn output_pos_for_point(
+        &self,
+        position: gpui_kit::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<EditorPos> {
+        let bounds = (*self.output_bounds.borrow())?;
+        let model = self.output_model.clone()?;
+        if model.rows.is_empty() {
+            return None;
+        }
+        let offset = (position.y - bounds.origin.y) / px(ROW_HEIGHT);
+        let row = if offset < 0.0 {
+            self.output_first_row
+        } else {
+            (self.output_first_row + offset.floor() as usize).min(model.rows.len() - 1)
+        };
+        let rel_x = position.x - (bounds.origin.x + px(30.) - px(self.output_h_offset));
+        let rows = self
+            .session
+            .doc
+            .as_ref()
+            .map(crate::editor::flat_rows)
+            .unwrap_or_default();
+        let text = self
+            .session
+            .doc
+            .as_ref()
+            .and_then(|doc| crate::editor::row_text(doc, &rows, row))
+            .unwrap_or_default();
+        let family = cx.theme().mono_font_family.clone();
+        let col = paint::col_for_x(&family, &text, rel_x, window);
+        Some(EditorPos { row, col })
+    }
+
+    fn on_output_click(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self.output_pos_for_point(event.position, window, cx) else {
             return;
         };
-        let row = {
-            let Some(model) = &self.output_model else {
-                return;
-            };
-            if model.rows.is_empty() {
-                return;
+        self.cancel_pending_advance();
+        self.toast = None;
+        let extend = event.modifiers.shift;
+        if let Some(doc) = self.session.doc.as_ref() {
+            self.editor.set_cursor(doc, pos, extend);
+        }
+        self.editor.dragging = true;
+        self.output_focus.focus(window, cx);
+        self.sync_cursor_to_output_row();
+        if let Some(model) = self.output_model.clone()
+            && let Some(row) = model.rows.get(pos.row)
+        {
+            self.current_output_row = Some(pos.row);
+            self.current_group = Some(row.group);
+            if let Some(group) = model.groups.get(row.group) {
+                let input_row = group
+                    .rows
+                    .start
+                    .min(self.model.rows.len().saturating_sub(1));
+                self.current_row = input_row;
+                self.scroll_to_row(input_row);
             }
-            let offset = (event.position.y - bounds.origin.y) / px(ROW_HEIGHT);
-            if offset < 0.0 {
-                return;
-            }
-            let row = (self.output_first_row + offset.floor() as usize).min(model.rows.len() - 1);
-            (row, model.rows[row].group)
-        };
-        let (row, group) = row;
-        self.select_group(group, cx);
-        self.current_output_row = Some(row);
-        self.scroll_output_to_row(row);
+        }
+        self.scroll_output_to_row(pos.row);
         cx.notify();
     }
 
-    fn on_overview_click(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn on_output_drag(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editor.dragging || event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(pos) = self.output_pos_for_point(event.position, window, cx) else {
+            return;
+        };
+        if let Some(doc) = self.session.doc.as_ref() {
+            self.editor.set_cursor(doc, pos, true);
+        }
+        self.sync_cursor_to_output_row();
+        self.scroll_output_to_row(pos.row);
+        cx.notify();
+    }
+
+    fn on_output_drag_end(&mut self, cx: &mut Context<Self>) {
+        if self.editor.dragging {
+            self.editor.dragging = false;
+            cx.notify();
+        }
+    }
+
+    fn on_overview_click(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
         let Some(bounds) = *self.overview_bounds.borrow() else {
             return;
         };
@@ -1207,7 +1338,7 @@ impl RdiffApp {
     // ---- merge choices ----
 
     fn choose_current(&mut self, side: Side, cx: &mut Context<Self>) {
-        if self.edit.is_some() || self.modal_open() {
+        if self.modal_open() {
             return;
         }
         self.cancel_pending_advance();
@@ -1231,6 +1362,7 @@ impl RdiffApp {
             Some(resolved) => {
                 self.mark_unsaved();
                 self.sync_models(cx);
+                self.reset_editor_for_doc();
                 if resolved && self.auto_advance {
                     let delay = self.settings.auto_advance_delay();
                     if delay == 0 {
@@ -1374,87 +1506,286 @@ impl RdiffApp {
         }
         self.sync_models(cx);
         self.pick_initial_selection();
+        self.reset_editor_for_doc();
         cx.notify();
     }
 
     // ---- output editing ----
 
-    fn begin_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edit.is_some() || self.modal_open() {
+    fn reset_editor_for_doc(&mut self) {
+        self.editor.reset(self.session.doc.as_ref());
+    }
+
+    fn focus_output_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_merge() || self.modal_open() {
             return;
         }
         self.cancel_pending_advance();
-        let info = {
-            let Some(model) = &self.output_model else {
-                return;
-            };
-            let Some(row_idx) = self.current_output_row else {
-                self.toast = Some("请先在输出窗格选择一行".to_owned());
-                cx.notify();
-                return;
-            };
-            let Some(row) = model.rows.get(row_idx) else {
-                return;
-            };
-            let Some(line) = row.line else {
-                self.toast = Some("占位行不能直接编辑，请先采用 A/B/C".to_owned());
-                cx.notify();
-                return;
-            };
-            (row.group, line, row.text.clone())
-        };
-        let (group, line, text) = info;
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .default_value(text)
-                .auto_grow(3, 10)
-        });
-        input.update(cx, |state, cx| state.focus(window, cx));
-        let subscription = cx.subscribe_in(
-            &input,
-            window,
-            move |this, _, event: &InputEvent, window, cx| {
-                if matches!(
-                    event,
-                    InputEvent::PressEnter {
-                        secondary: true,
-                        ..
-                    }
-                ) {
-                    this.commit_edit(window, cx);
-                }
-            },
-        );
-        self.edit = Some(EditState { group, line, input });
-        self.edit_subscription = Some(subscription);
-        self.modal = None;
+        self.output_focus.focus(window, cx);
+        if let Some(doc) = self.session.doc.as_ref() {
+            let rows = crate::editor::flat_rows(doc);
+            if !rows.is_empty() {
+                let target = self
+                    .current_group
+                    .and_then(|group| {
+                        rows.iter()
+                            .enumerate()
+                            .find(|(_, row)| row.group == group && !row.conflict)
+                            .map(|(idx, _)| idx)
+                    })
+                    .or(self.current_output_row)
+                    .unwrap_or(0)
+                    .min(rows.len() - 1);
+                let len = crate::editor::row_text(doc, &rows, target)
+                    .map(|text| text.len())
+                    .unwrap_or(0);
+                self.editor.set_cursor(
+                    doc,
+                    EditorPos {
+                        row: target,
+                        col: len,
+                    },
+                    false,
+                );
+            }
+        }
+        self.sync_cursor_to_output_row();
+        self.scroll_output_to_row(self.editor.cursor.row);
         cx.notify();
     }
 
-    fn commit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = self.edit.take() else {
+    fn sync_cursor_to_output_row(&mut self) {
+        let Some(model) = self.output_model.clone() else {
             return;
         };
-        self.edit_subscription = None;
-        let value = edit.input.read(cx).value().to_string();
-        let edited = match self.session.doc.as_mut() {
-            Some(doc) => doc.edit_line(edit.group, edit.line, &value),
-            None => false,
-        };
-        if edited {
-            self.mark_unsaved();
-            self.sync_models(cx);
+        if let Some(row) = model.rows.get(self.editor.cursor.row) {
+            self.current_output_row = Some(self.editor.cursor.row);
+            self.current_group = Some(row.group);
+            if let Some(group) = model.groups.get(row.group) {
+                self.current_row = group
+                    .rows
+                    .start
+                    .min(self.model.rows.len().saturating_sub(1));
+            }
         }
-        self.focus.focus(window, cx);
+    }
+
+    fn after_editor_change(&mut self, cx: &mut Context<Self>) {
+        self.mark_unsaved();
+        self.sync_models(cx);
+        if let Some(doc) = self.session.doc.as_ref() {
+            self.editor.clamp(doc);
+        }
+        self.sync_cursor_to_output_row();
+        self.scroll_output_to_row(self.editor.cursor.row);
         cx.notify();
     }
 
-    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit = None;
-        self.edit_subscription = None;
-        self.modal = None;
-        self.focus.focus(window, cx);
+    fn apply_editor_result(&mut self, result: Result<bool, EditorError>, cx: &mut Context<Self>) {
+        match result {
+            Ok(true) => self.after_editor_change(cx),
+            Ok(false) => {
+                self.sync_cursor_to_output_row();
+                self.scroll_output_to_row(self.editor.cursor.row);
+                cx.notify();
+            }
+            Err(EditorError::ReadOnly) => {
+                self.toast = Some("冲突占位行只读，请先采用 A/B/C".to_owned());
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_output_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.modal_open() || !self.is_merge() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.alt || key == "escape" {
+            return;
+        }
+        let extend = modifiers.shift;
+        let key_char = event.keystroke.key_char.clone();
+        let Some(doc) = self.session.doc.as_mut() else {
+            return;
+        };
+        let result = match key {
+            "enter" => self.editor.insert_newline(doc),
+            "backspace" => self.editor.backspace(doc),
+            "delete" => self.editor.delete(doc),
+            "left" => {
+                self.editor.move_left(doc, extend);
+                Ok(false)
+            }
+            "right" => {
+                self.editor.move_right(doc, extend);
+                Ok(false)
+            }
+            "up" => {
+                self.editor.move_vertical(doc, false, extend);
+                Ok(false)
+            }
+            "down" => {
+                self.editor.move_vertical(doc, true, extend);
+                Ok(false)
+            }
+            "home" => {
+                self.editor.move_home(doc, extend);
+                Ok(false)
+            }
+            "end" => {
+                self.editor.move_end(doc, extend);
+                Ok(false)
+            }
+            "tab" => self.editor.insert_text(doc, "\t"),
+            _ => {
+                if let Some(ch) = key_char.as_deref() {
+                    if ch.chars().any(|c| !c.is_control()) {
+                        self.editor.insert_text(doc, ch)
+                    } else {
+                        Ok(false)
+                    }
+                } else if key.chars().count() == 1
+                    && !key.chars().next().is_some_and(char::is_control)
+                {
+                    let text = if modifiers.shift {
+                        key.to_ascii_uppercase()
+                    } else {
+                        key.to_owned()
+                    };
+                    self.editor.insert_text(doc, &text)
+                } else {
+                    Ok(false)
+                }
+            }
+        };
+        self.apply_editor_result(result, cx);
+    }
+
+    fn output_select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || !self.is_merge() {
+            return;
+        }
+        self.output_focus.focus(window, cx);
+        if let Some(doc) = self.session.doc.as_ref() {
+            self.editor.select_all(doc);
+        }
         cx.notify();
+    }
+
+    fn output_copy(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() || !self.is_merge() {
+            return;
+        }
+        let Some(doc) = self.session.doc.as_ref() else {
+            return;
+        };
+        let text = self
+            .editor
+            .selected_text(doc)
+            .or_else(|| self.editor.current_row_text(doc));
+        if let Some(text) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.toast = Some("已复制输出文本".to_owned());
+            cx.notify();
+        }
+    }
+
+    fn output_cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || !self.is_merge() {
+            return;
+        }
+        let text = self
+            .session
+            .doc
+            .as_ref()
+            .and_then(|doc| self.editor.selected_text(doc));
+        let Some(text) = text else {
+            self.toast = Some("请先选择要剪切的文本".to_owned());
+            cx.notify();
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.output_focus.focus(window, cx);
+        let result = match self.session.doc.as_mut() {
+            Some(doc) => self.editor.delete_selection(doc),
+            None => return,
+        };
+        self.apply_editor_result(result, cx);
+    }
+
+    fn output_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || !self.is_merge() {
+            return;
+        }
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.toast = Some("剪贴板没有可粘贴的文本".to_owned());
+            cx.notify();
+            return;
+        };
+        self.output_focus.focus(window, cx);
+        let result = match self.session.doc.as_mut() {
+            Some(doc) => self.editor.insert_text(doc, &text),
+            None => return,
+        };
+        self.apply_editor_result(result, cx);
+    }
+
+    fn output_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || !self.is_merge() {
+            return;
+        }
+        self.output_focus.focus(window, cx);
+        let changed = match self.session.doc.as_mut() {
+            Some(doc) => self.editor.undo(doc),
+            None => false,
+        };
+        if changed {
+            self.after_editor_change(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn output_redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || !self.is_merge() {
+            return;
+        }
+        self.output_focus.focus(window, cx);
+        let changed = match self.session.doc.as_mut() {
+            Some(doc) => self.editor.redo(doc),
+            None => false,
+        };
+        if changed {
+            self.after_editor_change(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn output_insert_line_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || !self.is_merge() {
+            return;
+        }
+        self.output_focus.focus(window, cx);
+        let result = match self.session.doc.as_mut() {
+            Some(doc) => self.editor.insert_line_below(doc),
+            None => return,
+        };
+        self.apply_editor_result(result, cx);
+    }
+
+    fn output_delete_current_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || !self.is_merge() {
+            return;
+        }
+        self.output_focus.focus(window, cx);
+        let result = match self.session.doc.as_mut() {
+            Some(doc) => self.editor.delete_current_line(doc),
+            None => return,
+        };
+        self.apply_editor_result(result, cx);
     }
 
     fn on_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1464,13 +1795,15 @@ impl RdiffApp {
             cx.notify();
             return;
         }
-        if self.edit.is_some() {
-            self.cancel_edit(window, cx);
-        } else if self.open_modal.is_some() {
+        if self.open_modal.is_some() {
             self.open_modal = None;
             cx.notify();
         } else if self.modal.is_some() {
             self.modal = None;
+            cx.notify();
+        } else if self.output_focus.is_focused(window) {
+            self.editor.collapse_selection();
+            self.focus.focus(window, cx);
             cx.notify();
         }
     }
@@ -2430,8 +2763,8 @@ impl RdiffApp {
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                            this.on_input_click(side, event, cx)
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.on_input_click(side, event, window, cx)
                         }),
                     ),
             )
@@ -2507,8 +2840,8 @@ impl RdiffApp {
             .child(paint::render_overview(paint_data))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                    this.on_overview_click(event, cx)
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.on_overview_click(event, window, cx)
                 }),
             )
             .on_scroll(
@@ -2523,21 +2856,24 @@ impl RdiffApp {
         &mut self,
         palette: &Palette,
         mono: &SharedString,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(model) = self.output_model.clone() else {
             return div().into_any_element();
         };
+        let editor_focused = self.output_focus.is_focused(window);
+        let selection = self
+            .editor
+            .has_selection()
+            .then(|| self.editor.selection_bounds());
+        let cursor = self.editor.cursor;
         let path_label = self
             .session
             .output
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "未命名（保存时选择路径）".to_owned());
-        let can_edit = self
-            .current_output_row
-            .and_then(|row_idx| model.rows.get(row_idx))
-            .is_some_and(|row| row.line.is_some());
         let encoding_picker = self.render_output_encoding_picker(cx);
         let line_ending_picker = self.render_output_line_ending_picker(cx);
         let line_ending_chip = if self.session.output_settings.line_ending_conflict {
@@ -2597,9 +2933,10 @@ impl RdiffApp {
             .child(
                 Button::new("edit-line-btn")
                     .small()
-                    .label("编辑行 (F2)")
-                    .disabled(!can_edit)
-                    .on_click(cx.listener(|this, _, window, cx| this.begin_edit(window, cx))),
+                    .label("编辑 (F2)")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.focus_output_editor(window, cx)),
+                    ),
             )
             .child(
                 Button::new("copy-line-btn")
@@ -2615,6 +2952,9 @@ impl RdiffApp {
             current_group: self.current_group,
             current_output_row: self.current_output_row,
             show_whitespace: self.show_whitespace_chars,
+            editor_focused,
+            selection,
+            cursor,
             font_family: mono.clone(),
             palette: *palette,
             bounds_cell: self.output_bounds.clone(),
@@ -2629,18 +2969,61 @@ impl RdiffApp {
             .child(header)
             .child(
                 div()
+                    .id("output-editor")
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
+                    .track_focus(&self.output_focus)
+                    .key_context("OutputEditor")
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                        this.on_output_key_down(event, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &OutputSelectAll, window, cx| {
+                        this.output_select_all(window, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|this, _: &OutputCopy, _window, cx| this.output_copy(cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &OutputCut, window, cx| this.output_cut(window, cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &OutputPaste, window, cx| {
+                        this.output_paste(window, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|this, _: &OutputUndo, window, cx| {
+                            this.output_undo(window, cx)
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &OutputRedo, window, cx| {
+                            this.output_redo(window, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(|this, _: &OutputLineBelow, window, cx| {
+                        this.output_insert_line_below(window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &OutputDeleteLine, window, cx| {
+                        this.output_delete_current_line(window, cx)
+                    }))
                     .child(paint::render_output_pane(paint_data))
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                         this.on_output_scroll(event, cx)
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                            this.on_output_click(event, cx)
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            this.on_output_click(event, window, cx)
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                        this.on_output_drag(event, window, cx)
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                            this.on_output_drag_end(cx)
                         }),
                     ),
             )
@@ -2651,6 +3034,7 @@ impl RdiffApp {
         &mut self,
         palette: &Palette,
         mono: &SharedString,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.session.is_binary {
@@ -2671,7 +3055,7 @@ impl RdiffApp {
         let mut column = v_flex().flex_1().min_w_0().min_h_0();
         column = column.child(div().flex_1().min_h_0().flex().child(panes));
         if self.is_merge() {
-            column = column.child(self.render_output_area(palette, mono, cx));
+            column = column.child(self.render_output_area(palette, mono, window, cx));
         }
         column.into_any_element()
     }
@@ -3126,52 +3510,6 @@ impl RdiffApp {
         panel.into_any_element()
     }
 
-    fn render_edit_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(edit) = &self.edit else {
-            return div().into_any_element();
-        };
-        let input = edit.input.clone();
-        v_flex()
-            .w(px(560.))
-            .gap_3()
-            .p_4()
-            .rounded_lg()
-            .bg(cx.theme().popover)
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(div().text_sm().font_medium().child("编辑输出行"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("支持多行文本，提交后按行拆分；Ctrl+Enter 提交，Esc 取消。"),
-            )
-            .child(Textarea::new(&input).h(px(120.)))
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("edit-cancel-btn")
-                            .small()
-                            .label("取消")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("edit-commit-btn")
-                            .small()
-                            .primary()
-                            .label("确定")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.commit_edit(window, cx)),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
     fn render_options_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let mut panel = v_flex()
             .w(px(460.))
@@ -3407,7 +3745,7 @@ impl RdiffApp {
         modal_overlay(cx).child(panel).into_any_element()
     }
 
-    fn render_root(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_root(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = paint::palette(cx);
         let mono = cx.theme().mono_font_family.clone();
 
@@ -3448,7 +3786,9 @@ impl RdiffApp {
             .on_action(
                 cx.listener(|this, _: &ChooseC, _window, cx| this.choose_current(Side::C, cx)),
             )
-            .on_action(cx.listener(|this, _: &EditLine, window, cx| this.begin_edit(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &EditLine, window, cx| this.focus_output_editor(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &CopyLine, _window, cx| this.copy_current_line(cx)))
             .on_action(cx.listener(|this, _: &AutoSolve, window, cx| this.reset_auto(window, cx)))
             .on_action(cx.listener(|this, _: &DeltasToConflicts, window, cx| {
@@ -3465,14 +3805,14 @@ impl RdiffApp {
                 this.handle_drop(paths, window, cx)
             }))
             .child(self.render_title_bar(cx))
-            .child(self.render_command_bar(_window, cx));
+            .child(self.render_command_bar(window, cx));
         if self.is_merge() {
             root = root.child(self.render_merge_bar(cx));
         }
         let workspace = if self.session.inputs.is_empty() && !self.session.is_binary {
             self.render_empty_state(cx)
         } else {
-            self.render_workspace(&palette, &mono, cx)
+            self.render_workspace(&palette, &mono, window, cx)
         };
         root = root.child(workspace).child(self.render_status_bar(cx));
 
@@ -3504,17 +3844,6 @@ impl RdiffApp {
         }
         if self.open_modal.is_some() {
             root = root.child(modal_overlay(cx).child(self.render_open_modal(cx)));
-        }
-        if self.edit.is_some() {
-            let overlay = modal_overlay(cx)
-                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        this.cancel_edit(window, cx);
-                    }
-                }))
-                .child(self.render_edit_modal(cx));
-            root = root.child(overlay);
         }
         root.into_any_element()
     }
@@ -4155,5 +4484,285 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn output_editor_typing_newline_join_undo_and_save(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rdiff-ui-editor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("out.txt");
+        let mut session = file_session(&[
+            ("base.txt", "alpha\nbeta\n"),
+            ("local.txt", "ALPHA\nbeta\n"),
+            ("remote.txt", "alpha\nbeta\n"),
+        ]);
+        session.merge = true;
+        session.output = Some(out_path.clone());
+        session.compute(&[]).unwrap();
+        let (handle, app, saved_ok) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // F2 focuses the output editor at the end of the current group row.
+            window.press("f2", cx);
+            window.input("!", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["ALPHA!", "beta"]
+                );
+                assert!(!saved_ok.get());
+                let model = app.output_model.as_ref().unwrap();
+                assert!(model.rows[0].edited);
+                assert_eq!(model.rows[0].source, Some(Side::B));
+            });
+            // Enter inserts a line; typed text goes to the new line.
+            window.press("enter", cx);
+            window.input("new", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["ALPHA!", "new", "beta"]
+                );
+            });
+            // Save writes exactly what the editor shows.
+            window.press("ctrl-s", cx);
+            assert!(saved_ok.get());
+            assert_eq!(
+                std::fs::read_to_string(&out_path).unwrap(),
+                "ALPHA!\nnew\nbeta\n"
+            );
+            // Home then Backspace joins "new" onto the previous line.
+            window.press("home", cx);
+            window.press("backspace", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["ALPHA!new", "beta"]
+                );
+            });
+            window.press("ctrl-z", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["ALPHA!", "new", "beta"]
+                );
+            });
+            window.press("ctrl-shift-z", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["ALPHA!new", "beta"]
+                );
+            });
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn output_editor_selection_clipboard_select_all_and_mouse(cx: &mut TestAppContext) {
+        let mut session = file_session(&[
+            ("base.txt", "one\ntwo\nthree\n"),
+            ("local.txt", "ONE\ntwo\nthree\n"),
+            ("remote.txt", "one\ntwo\nthree\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("f2", cx);
+            window.press("home", cx);
+            window.press("shift-right", cx);
+            window.press("shift-right", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.editor
+                        .selected_text(app.session.doc.as_ref().unwrap())
+                        .unwrap(),
+                    "ON"
+                );
+            });
+            window.press("ctrl-c", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("ON".to_owned())
+            );
+            window.press("ctrl-x", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["E", "two", "three"]
+                );
+            });
+            window.press("ctrl-v", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["ONE", "two", "three"]
+                );
+            });
+            // Select all + replace across groups collapses to a single line.
+            window.press("ctrl-a", cx);
+            window.input("replaced", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["replaced"]
+                );
+            });
+            window.press("ctrl-z", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["ONE", "two", "three"]
+                );
+            });
+            window.press("ctrl-shift-z", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["replaced"]
+                );
+            });
+            window.press("ctrl-z", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["ONE", "two", "three"]
+                );
+            });
+
+            // Mouse down/move/up maps y/x to row 1, column 0.
+            let bounds = app.read_with(cx, |app, _| app.output_bounds.borrow().unwrap());
+            let text_x = bounds.origin.x + px(30.);
+            let row1_y = bounds.origin.y + px(ROW_HEIGHT + 5.0);
+            window.drag(
+                gpui_kit::point(text_x, row1_y),
+                gpui_kit::point(text_x, row1_y),
+                cx,
+            );
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.editor.cursor, EditorPos { row: 1, col: 0 });
+            });
+            // Drag right selects the whole row text; typing replaces it.
+            window.drag(
+                gpui_kit::point(text_x, row1_y),
+                gpui_kit::point(text_x + px(400.), row1_y),
+                cx,
+            );
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.editor
+                        .selected_text(app.session.doc.as_ref().unwrap())
+                        .unwrap(),
+                    "two"
+                );
+            });
+            window.input("X", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["ONE", "X", "three"]
+                );
+            });
+            window.press("ctrl-z", cx);
+
+            // Insert line below (Ctrl+Enter) into the stable group, then delete it.
+            window.drag(
+                gpui_kit::point(text_x, row1_y),
+                gpui_kit::point(text_x, row1_y),
+                cx,
+            );
+            window.press("ctrl-enter", cx);
+            window.input("fresh", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["ONE", "two", "fresh", "three"]
+                );
+            });
+            window.press("ctrl-d", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["ONE", "two", "three"]
+                );
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn output_editor_conflict_placeholder_readonly_until_choose(cx: &mut TestAppContext) {
+        let dir =
+            std::env::temp_dir().join(format!("rdiff-ui-editor-conflict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("out.txt");
+        let mut session = file_session(&[
+            ("base.txt", "base\n"),
+            ("local.txt", "local\n"),
+            ("remote.txt", "remote\n"),
+        ]);
+        session.merge = true;
+        session.output = Some(out_path.clone());
+        session.compute(&[]).unwrap();
+        let (handle, app, saved_ok) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("f2", cx);
+            window.input("x", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.session.doc.as_ref().unwrap().unsolved_conflicts(), 1);
+                assert!(!app.session.doc.as_ref().unwrap().has_edits());
+                assert!(app.toast.as_deref().unwrap_or("").contains("只读"));
+            });
+            window.press("ctrl-d", cx);
+            window.press("enter", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.session.doc.as_ref().unwrap().unsolved_conflicts(), 1);
+                assert!(!app.session.doc.as_ref().unwrap().has_edits());
+            });
+            // Saving is still blocked while the conflict is unresolved.
+            window.press("ctrl-s", cx);
+            assert!(!saved_ok.get());
+            assert!(!out_path.exists());
+            app.read_with(cx, |app, _| {
+                assert!(app.toast.as_deref().unwrap_or("").contains("未解决"));
+            });
+
+            // Choosing B resolves the group and replaces the placeholder row.
+            window.press("alt-2", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["local"]
+                );
+            });
+            window.press("f2", cx);
+            window.input("!", cx);
+            app.read_with(cx, |app, _| {
+                let doc = app.session.doc.as_ref().unwrap();
+                assert_eq!(doc.output_lines().unwrap(), vec!["local!"]);
+                let model = app.output_model.as_ref().unwrap();
+                assert_eq!(model.rows[0].source, Some(Side::B));
+                assert!(model.rows[0].edited);
+            });
+            window.press("ctrl-z", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["local"]
+                );
+            });
+            window.press("ctrl-shift-z", cx);
+            window.press("ctrl-s", cx);
+            assert!(saved_ok.get());
+            assert_eq!(std::fs::read_to_string(&out_path).unwrap(), "local!\n");
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

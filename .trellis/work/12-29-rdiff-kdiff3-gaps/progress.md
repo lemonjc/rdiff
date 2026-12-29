@@ -49,3 +49,19 @@
   - session/engine 测试：输入覆盖开关手动标记并恢复；重载保持手动编码；输出选择叠加（来自 B / 指定编码 / 显式行尾 / 自动还原）；`--auto` 混合行尾直接写出 A 默认 LF；显式 UTF-16LE+CRLF 与来自 B 的 BOM 字节断言。
   - 无头 GPUI 测试：输入编码下拉切换 windows-1252 重解码（缓存行同步更新）并恢复自动检测；手动合并选择后改输入编码弹确认（取消保留、继续重解码并重置自动合并）；输出编码/行尾下拉生效并影响保存字节；自动行尾+冲突触发保存确认（取消不写文件、确认按 LF 写出 UTF-8），显式行尾保存不提示。
   - 环境限制：18:34 工作站仍锁定（`LogonUI.exe` 运行），S3 真实窗口截图未重拍；由无头 Popover 点击/渲染帧与字节断言替代。
+
+### S4 完成（G2 可编辑输出区）
+
+- 路线：按计划第 4 条回退路线（API 核实：gpui-base 的 `LineDecorationCollection` 仅对 `EditorState` 开放且 gutter 仅支持 SVG 图标，无法直接承载 A/B/C/m/? 文本标记与冲突占位只读；保留自绘结构化输出区，新增自建扁平编辑引擎 `OutputEditor`，验收项不变）。
+- 实现：
+  - `rdiff-core/src/merge.rs`：`MergeDoc::set_line_text` / `insert_line` / `delete_line`（冲突占位拒绝；未解决冲突组拒绝插入；删除可清空分组；编辑标记 `edited=true`）。
+  - `rdiff/src/editor.rs`（新模块）：`OutputEditor`（anchor/cursor、UTF-8 字节列、选区/全选/复制文本、键入/多行粘贴替换、Enter 拆分、Backspace/Delete 删除或合并行、Ctrl+Enter 插行、Ctrl+D 删行、`insert_text` 连续单行输入合并撤销、`undo`/`redo` 仅快照 groups、`reset` 外部重算清理历史并裁剪）；扁平行映射与 `OutputModel` 一致（空分组无行、未解决冲突占位只读）。
+  - `rdiff/src/view_model.rs`：`OutputModel` 跳过空分组、移除未使用的 `line` 字段；空分组不产生占位行（`output_model_skips_empty_groups`）。
+  - `rdiff/src/ui/paint.rs`：输出区绘制选区底色与光标（`ShapedLine::split_at` 计算前缀宽度，`col_for_x` 将点击坐标映射到字节列）；保留源色条/A-B-C/m/? 标记/冲突样式。
+  - `rdiff/src/ui/app.rs`：移除 v1 逐行编辑弹层（`EditState`/`begin_edit`/`commit_edit`/`cancel_edit`/`render_edit_modal`/Textarea 依赖）；`F2` 与「编辑 (F2)」按钮改为聚焦输出编辑器并定位当前组；`output-editor` 元素 `track_focus(output_focus)` + `key_context("OutputEditor")`，新增 `OutputSelectAll/Copy/Cut/Paste/Undo/Redo/LineBelow/DeleteLine` 绑定（覆盖全局 `Ctrl+V`）及 `on_key_down` 处理键入/Enter/Backspace/Delete/方向/Home/End/Tab；鼠标按下/拖动/释放设置光标与选区并同步当前组/输入窗格；编辑经 `after_editor_change` 标记未保存、重建模型、同步当前组并滚动；外部重建（选择 A/B/C、全局选择、自动解决、正则、选项、手动对齐、重载/换文件/粘贴/打开）调用 `editor.reset`；点击输入窗格/概览回到根焦点并同步编辑器光标到当前输出行；`Esc` 收起选区返回根焦点。
+- 验证：
+  - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿：65 rdiff（含 7 editor 单测 + 3 项 S4 无头 GPUI 测试）+ 6 CLI + 59 core。
+  - core 测试：`set_line_text`/`insert_line`/`delete_line` 行为与未解决冲突占位拒绝；编辑/插入/删除后输出与 `has_manual_changes`。
+  - editor 单测：冲突占位只读（编辑/退格/换行/删行/全选替换均拒绝且无历史）；行内编辑、多行粘贴拆分、退格合并行、Enter 拆分；连续键入合并一步撤销与导航后分组撤销；跨行选择复制/替换、Ctrl+A 替换跨分组折叠单行；插行/删行/撤销重做/删空恢复；两文件冲突选择后可编辑；外部重建裁剪光标并清空历史。
+  - 无头 GPUI 测试：F2 聚焦键入/换行/新行输入/Ctrl+S 保存文件内容一致/Home+Backspace 合并行/撤销重做；剪切复制粘贴、Ctrl+A+替换、撤销重做；鼠标点击定位、鼠标拖选、选区替换、Ctrl+Enter 插行与 Ctrl+D 删行；冲突占位只读提示与未解决禁存（不写文件）、Alt+2 解决后可编辑并保存；`m` 标记对应 `OutputRowView { edited: true, source: Some(B) }`。
+  - 环境限制：18:49 工作站仍锁定（`LogonUI.exe` 运行），S4 真实窗口截图未重拍；由无头 GPUI 键鼠/剪贴板事件与文件字节断言替代。

@@ -559,6 +559,67 @@ impl MergeDoc {
         }
     }
 
+    /// Replace the text of one existing output line without splitting.
+    /// Conflict placeholders are read-only and reject the change.
+    pub fn set_line_text(&mut self, group_idx: usize, line_idx: usize, new_text: &str) -> bool {
+        let Some(group) = self.groups.get_mut(group_idx) else {
+            return false;
+        };
+        let Some(line) = group.lines.get_mut(line_idx) else {
+            return false;
+        };
+        if line.conflict {
+            return false;
+        }
+        if line.text.as_deref() == Some(new_text) && line.edited {
+            return false;
+        }
+        line.text = Some(new_text.to_owned());
+        line.edited = true;
+        true
+    }
+
+    /// Insert a user-edited line at `line_idx` inside a resolved group.
+    /// Unresolved conflict groups reject insertion until A/B/C is chosen.
+    pub fn insert_line(&mut self, group_idx: usize, line_idx: usize, text: &str) -> bool {
+        let Some(group) = self.groups.get_mut(group_idx) else {
+            return false;
+        };
+        if group.is_unresolved_conflict() || line_idx > group.lines.len() {
+            return false;
+        }
+        let anchor_row = group
+            .lines
+            .get(line_idx)
+            .or_else(|| group.lines.last())
+            .map(|line| line.row)
+            .unwrap_or(group.rows.start);
+        group.lines.insert(
+            line_idx,
+            MergeLine {
+                source: None,
+                row: anchor_row,
+                conflict: false,
+                edited: true,
+                text: Some(text.to_owned()),
+            },
+        );
+        true
+    }
+
+    /// Delete one output line. Conflict placeholders are read-only; deleting
+    /// the last editable line leaves the group with no output lines.
+    pub fn delete_line(&mut self, group_idx: usize, line_idx: usize) -> bool {
+        let Some(group) = self.groups.get_mut(group_idx) else {
+            return false;
+        };
+        if line_idx >= group.lines.len() || group.lines[line_idx].conflict {
+            return false;
+        }
+        group.lines.remove(line_idx);
+        true
+    }
+
     /// Edit one output line; embedded newlines split it into multiple lines.
     pub fn edit_line(&mut self, group_idx: usize, line_idx: usize, new_text: &str) -> bool {
         let Some(group) = self.groups.get_mut(group_idx) else {
@@ -1038,6 +1099,35 @@ mod s2_tests {
         let (a, b, c) = (lines(a), lines(b), lines(c));
         let rows = align_three(&a, &b, &c, opts);
         MergeDoc::new(a, b, Some(c), rows)
+    }
+
+    #[test]
+    fn line_insert_delete_and_set_operations() {
+        let opts = DiffOptions::default();
+        let mut doc = merge3_opts(&["base"], &["local"], &["remote"], &opts);
+        assert_eq!(doc.unsolved_conflicts(), 1);
+        // Unresolved conflict placeholder rejects line edits and insertion.
+        assert!(!doc.set_line_text(0, 0, "x"));
+        assert!(!doc.insert_line(0, 0, "x"));
+        assert!(!doc.delete_line(0, 0));
+
+        doc.choose(0, Side::B);
+        assert!(doc.set_line_text(0, 0, "custom"));
+        assert_eq!(doc.line_text(&doc.groups[0].lines[0]), "custom");
+        assert!(doc.groups[0].lines[0].edited);
+
+        assert!(doc.insert_line(0, 1, "inserted"));
+        assert_eq!(doc.output_lines().unwrap(), vec!["custom", "inserted"]);
+        let inserted = &doc.groups[0].lines[1];
+        assert!(inserted.edited);
+        assert_eq!(inserted.source, None);
+
+        assert!(doc.delete_line(0, 1));
+        assert_eq!(doc.output_lines().unwrap(), vec!["custom"]);
+        assert!(doc.delete_line(0, 0));
+        assert!(doc.groups[0].lines.is_empty());
+        assert_eq!(doc.output_lines().unwrap(), Vec::<String>::new());
+        assert!(doc.has_manual_changes());
     }
 
     #[test]

@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 use rdiff_core::{GroupKind, Side};
 
+use crate::editor::{EditorPos, clamp_col};
 use crate::view_model::{InputModel, OutputModel, highlight_ranges, row_line};
 
 pub const ROW_HEIGHT: f32 = 22.0;
@@ -47,6 +48,8 @@ pub struct Palette {
     pub edited_bg: Hsla,
     pub ws_marker: Hsla,
     pub ws_delta_bg: Hsla,
+    pub editor_selection: Hsla,
+    pub caret: Hsla,
 }
 
 fn tint(mut color: Hsla, alpha: f32) -> Hsla {
@@ -84,6 +87,8 @@ pub fn palette(cx: &App) -> Palette {
         edited_bg: tint(theme.warning, 0.12),
         ws_marker: tint(theme.warning, 0.95),
         ws_delta_bg: tint(theme.warning, 0.15),
+        editor_selection: tint(theme.primary, 0.35),
+        caret: theme.foreground,
     }
 }
 
@@ -498,10 +503,66 @@ pub struct OutputPaint {
     pub current_group: Option<usize>,
     pub current_output_row: Option<usize>,
     pub show_whitespace: bool,
+    pub editor_focused: bool,
+    pub selection: Option<(EditorPos, EditorPos)>,
+    pub cursor: EditorPos,
     pub font_family: SharedString,
     pub palette: Palette,
     pub bounds_cell: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub visible_cell: Rc<Cell<usize>>,
+}
+
+/// Horizontal advance of `text[..col]` in the output monospace font.
+fn prefix_width(window: &mut Window, font: &Font, text: &str, col: usize) -> Pixels {
+    if col == 0 || text.is_empty() {
+        return px(0.);
+    }
+    let col = clamp_col(text, col);
+    if col == 0 {
+        return px(0.);
+    }
+    let shaped = window.text_system().shape_line(
+        SharedString::from(text.to_owned()),
+        px(FONT_SIZE),
+        &[run(text.len(), font, transparent_black(), None)],
+        None,
+    );
+    shaped.split_at(col).0.width()
+}
+
+/// Byte column nearest to `rel_x` (relative to the output text origin).
+pub fn col_for_x(family: &SharedString, text: &str, rel_x: Pixels, window: &mut Window) -> usize {
+    if text.is_empty() || rel_x <= px(0.) {
+        return 0;
+    }
+    let font = mono_font(family);
+    let shaped = window.text_system().shape_line(
+        SharedString::from(text.to_owned()),
+        px(FONT_SIZE),
+        &[run(text.len(), &font, transparent_black(), None)],
+        None,
+    );
+    if rel_x >= shaped.width() {
+        return text.len();
+    }
+    let x = rel_x.as_f32();
+    let mut best_col = 0usize;
+    let mut best_dist = x.abs();
+    for (idx, _) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), '\0')))
+    {
+        if idx == 0 {
+            continue;
+        }
+        let width = shaped.split_at(idx).0.width().as_f32();
+        let dist = (width - x).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best_col = idx;
+        }
+    }
+    best_col
 }
 
 pub fn render_output_pane(output: OutputPaint) -> AnyElement {
@@ -667,6 +728,43 @@ fn paint_output(output: &OutputPaint, bounds: Bounds<Pixels>, window: &mut Windo
                 );
             }
 
+            // Selection highlight for this row.
+            if let Some((sel_start, sel_end)) = output.selection
+                && row_idx >= sel_start.row
+                && row_idx <= sel_end.row
+            {
+                let start_col = if row_idx == sel_start.row {
+                    sel_start.col
+                } else {
+                    0
+                };
+                let end_col = if row_idx == sel_end.row {
+                    sel_end.col
+                } else {
+                    row.text.len()
+                };
+                let start_col = clamp_col(&row.text, start_col);
+                let end_col = clamp_col(&row.text, end_col).max(start_col);
+                let start_x = prefix_width(window, &font, &row.text, start_col);
+                let end_x = prefix_width(window, &font, &row.text, end_col);
+                let width = (end_x - start_x).max(px(2.));
+                let sel = Bounds {
+                    origin: Point {
+                        x: text_x + start_x,
+                        y: y + px(2.),
+                    },
+                    size: size(width, row_h - px(4.)),
+                };
+                window.paint_quad(quad(
+                    sel,
+                    px(1.),
+                    palette.editor_selection,
+                    px(0.),
+                    transparent_black(),
+                    BorderStyle::default(),
+                ));
+            }
+
             let display = if output.show_whitespace && !row.placeholder {
                 whitespace_display(&row.text)
             } else {
@@ -697,6 +795,31 @@ fn paint_output(output: &OutputPaint, bounds: Bounds<Pixels>, window: &mut Windo
                 window,
                 cx,
             );
+        }
+        // Caret on its own after text so it stays visible over glyphs.
+        if output.editor_focused
+            && output.cursor.row >= output.first_row
+            && output.cursor.row < end_row
+        {
+            let row_idx = output.cursor.row;
+            let row = &output.model.rows[row_idx];
+            let y = bounds.origin.y + px((row_idx - output.first_row) as f32 * ROW_HEIGHT);
+            let caret_x = text_x + prefix_width(window, &font, &row.text, output.cursor.col);
+            let caret = Bounds {
+                origin: Point {
+                    x: caret_x,
+                    y: y + px(2.),
+                },
+                size: size(px(2.), row_h - px(4.)),
+            };
+            window.paint_quad(quad(
+                caret,
+                px(0.),
+                palette.caret,
+                px(0.),
+                transparent_black(),
+                BorderStyle::default(),
+            ));
         }
     });
 }

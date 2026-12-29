@@ -1,6 +1,7 @@
 //! rdiff — native file diff and three-way merge tool (KDiff3-style).
 
 mod cli;
+mod editor;
 mod engine;
 mod session;
 mod settings;

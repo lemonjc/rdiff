@@ -167,8 +167,6 @@ fn row_changed(row: &AlignRow, three_way: bool) -> bool {
 #[derive(Clone, Debug)]
 pub struct OutputRowView {
     pub group: usize,
-    /// Index into `MergeDoc::groups[group].lines`; `None` for placeholders.
-    pub line: Option<usize>,
     pub text: String,
     pub source: Option<Side>,
     pub conflict: bool,
@@ -198,39 +196,22 @@ impl OutputModel {
                 kind: group.kind,
                 chosen: group.chosen.clone(),
             });
-            if group.lines.is_empty() {
-                let unresolved = group.is_unresolved_conflict();
-                let text = if unresolved {
-                    "«合并冲突»"
-                } else {
-                    "«无输出行（已删除）»"
-                };
+            // Empty groups (all editable lines deleted) contribute no visible
+            // rows; unresolved conflicts always keep their placeholder line.
+            for line in &group.lines {
+                let conflict = line.conflict;
                 rows.push(OutputRowView {
                     group: gi,
-                    line: None,
-                    text: text.to_owned(),
-                    source: None,
-                    conflict: unresolved,
-                    edited: false,
-                    placeholder: true,
+                    text: if conflict {
+                        "«合并冲突»".to_owned()
+                    } else {
+                        doc.line_text(line).to_owned()
+                    },
+                    source: line.source,
+                    conflict,
+                    edited: line.edited,
+                    placeholder: conflict,
                 });
-            } else {
-                for (li, line) in group.lines.iter().enumerate() {
-                    let conflict = line.conflict;
-                    rows.push(OutputRowView {
-                        group: gi,
-                        line: if conflict { None } else { Some(li) },
-                        text: if conflict {
-                            "«合并冲突»".to_owned()
-                        } else {
-                            doc.line_text(line).to_owned()
-                        },
-                        source: line.source,
-                        conflict,
-                        edited: line.edited,
-                        placeholder: conflict,
-                    });
-                }
             }
             group_rows.push(start..rows.len());
         }
@@ -311,7 +292,7 @@ mod tests {
         assert_eq!(model.rows[0].source, Some(Side::B));
         assert!(!model.rows[0].placeholder);
         assert_eq!(model.rows[1].text, "b");
-        assert_eq!(model.rows[1].line, Some(0));
+        assert_eq!(model.rows[1].group, 1);
     }
 
     #[test]
@@ -322,7 +303,7 @@ mod tests {
         assert_eq!(model.rows.len(), 1);
         assert!(model.rows[0].conflict);
         assert!(model.rows[0].placeholder);
-        assert_eq!(model.rows[0].line, None);
+        assert_eq!(model.rows[0].group, 0);
 
         doc.choose(0, Side::C);
         let model = OutputModel::build(&doc);
@@ -330,16 +311,17 @@ mod tests {
         assert_eq!(model.solved, 1);
         assert_eq!(model.rows[0].text, "remote");
         assert_eq!(model.rows[0].source, Some(Side::C));
-        assert_eq!(model.rows[0].line, Some(0));
+        assert_eq!(model.rows[0].group, 0);
     }
 
     #[test]
-    fn output_model_removed_delta_placeholder() {
+    fn output_model_skips_empty_groups() {
         let doc = doc3(&["gone", "keep"], &["keep"], &["keep"]);
         let model = OutputModel::build(&doc);
-        // Row for "gone" is a delta group with no output lines -> placeholder.
-        assert_eq!(model.rows.len(), 2);
-        assert!(model.rows[0].placeholder);
-        assert_eq!(model.rows[1].text, "keep");
+        // A deletion delta has no output lines and contributes no visible row.
+        assert_eq!(model.rows.len(), 1);
+        assert_eq!(model.rows[0].text, "keep");
+        assert_eq!(model.rows[0].group, 1);
+        assert!(model.group_rows[0].is_empty());
     }
 }
