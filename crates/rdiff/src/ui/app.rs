@@ -4380,7 +4380,7 @@ impl RdiffApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(style::icon(style::icons::BRAND, cx.theme().primary, 14.)),
+                            .child(style::brand_mark(16., cx.theme().primary)),
                     )
                     .child(div().text_sm().font_medium().child("rdiff"))
                     .child(style::pill(
@@ -6005,7 +6005,7 @@ impl RdiffApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(style::icon(style::icons::BRAND, primary, 22.)),
+                            .child(style::brand_mark(24., primary)),
                     )
                     .child(div().text_lg().font_medium().child("rdiff"))
                     .child(

@@ -23,8 +23,10 @@ crates/
     src/editor.rs     OutputEditor：输出区扁平编辑、选区、撤销/重做快照（纯逻辑）
     src/row_metrics.rs RowMetrics / InputWrapStore / OutputWrapStore：变高行几何与折行缓存
     src/view_model.rs 渲染用投影（InputModel / OutputModel，可单测）
-    src/ui/mod.rs    应用启动、主题、资产（`AllAssets` 完整 Lucide 图标目录）
-    src/ui/style.rs  视觉令牌（高度/圆角/颜色 tint）、语义图标映射、图标按钮/pill/菜单项/对话框外壳原语
+    src/ui/mod.rs    应用启动、主题、窗口图标与资产（`AllAssets` 完整 Lucide 图标目录）
+    src/ui/style.rs  视觉令牌（高度/圆角/颜色 tint）、语义图标映射、原创品牌图标 helper、图标按钮/pill/菜单项/对话框外壳原语
+    assets/          应用图标（`rdiff.svg` 母版、`rdiff-mark.svg` 单色版、`rdiff-256.png`、`rdiff.ico`、`rdiff.rc`）
+    build.rs         Windows 下嵌入资源 ID 1 的 exe/窗口/任务栏图标
     src/ui/paint.rs  canvas 自绘：输入对齐窗格、概览条、输出窗格
     src/ui/app.rs    RdiffApp：状态、交互、快捷键、弹层、保存/关闭
 docs/architecture.md

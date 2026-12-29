@@ -32,6 +32,13 @@ pub fn apply_theme(preference: ThemePref, window: &mut Window, cx: &mut gpui_kit
     Theme::change(mode, Some(window), cx);
 }
 
+fn app_window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    let bytes = include_bytes!("../../assets/rdiff-256.png");
+    image::load_from_memory(bytes)
+        .ok()
+        .map(|image| std::sync::Arc::new(image.to_rgba8()))
+}
+
 /// Run the GPUI window; returns the process exit code once the window closes.
 ///
 /// Exit code is 0 when the merge output was saved (or the session is a plain
@@ -53,6 +60,7 @@ pub fn run(session: Session, settings: Settings) -> i32 {
                 )),
                 window_min_size: Some(size(px(1000.), px(640.))),
                 app_id: Some("rdiff".into()),
+                icon: app_window_icon(),
                 ..TitleBar::window_options()
             };
             let settings = settings.clone();

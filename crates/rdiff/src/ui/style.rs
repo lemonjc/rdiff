@@ -10,7 +10,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Div, ElementId, Hsla, ParentElement as _, SharedString, Styled as _, Window, div, px,
+    AnyElement, App, Div, ElementId, Hsla, IntoElement as _, ParentElement as _, SharedString,
+    Styled as _, Window, div, px,
 };
 
 pub const TITLE_BAR_HEIGHT: f32 = 40.0;
@@ -28,7 +29,6 @@ pub const SPLITTER_ACTIVE_ALPHA: f32 = 0.22;
 pub mod icons {
     use gpui_kit::assets::IconName;
 
-    pub const BRAND: IconName = IconName::GitCompareArrows;
     pub const OPEN: IconName = IconName::FolderOpen;
     pub const SAVE: IconName = IconName::Save;
     pub const SAVE_AS: IconName = IconName::SaveAll;
@@ -79,6 +79,15 @@ pub fn tint(mut color: Hsla, alpha: f32) -> Hsla {
 /// A standalone icon colored to match the surrounding chrome.
 pub fn icon(name: IconName, color: Hsla, size: f32) -> Icon {
     Icon::new(name).with_size(px(size)).text_color(color)
+}
+
+/// Original rdiff brand mark (monochrome, tinted by caller).
+pub fn brand_mark(size: f32, color: Hsla) -> AnyElement {
+    gpui_kit::svg()
+        .data(include_bytes!("../../assets/rdiff-mark.svg"))
+        .size(px(size))
+        .text_color(color)
+        .into_any_element()
 }
 
 /// Ghost icon button with a 28px hit target and tooltip.
@@ -266,6 +275,21 @@ pub fn menu_item(
 mod tests {
     use super::*;
     use gpui_kit::rgb;
+
+    #[test]
+    fn embedded_icon_assets_are_valid() {
+        let svg = include_bytes!("../../assets/rdiff.svg");
+        let mark = include_bytes!("../../assets/rdiff-mark.svg");
+        let png = include_bytes!("../../assets/rdiff-256.png");
+        let ico = include_bytes!("../../assets/rdiff.ico");
+        assert!(svg.starts_with(b"<svg"));
+        assert!(String::from_utf8_lossy(svg).contains("#22C55E"));
+        assert!(mark.starts_with(b"<svg"));
+        assert!(String::from_utf8_lossy(mark).contains("currentColor"));
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&ico[..4], &[0, 0, 1, 0]);
+        assert_eq!(u16::from_le_bytes([ico[4], ico[5]]), 7);
+    }
 
     #[test]
     fn tint_preserves_rgb_and_sets_alpha() {
