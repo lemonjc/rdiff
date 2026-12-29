@@ -71,6 +71,27 @@ pub struct InputModel {
     pub groups: Vec<GroupMeta>,
 }
 
+/// Overview mark mode: normal (changes + conflicts), or pairwise diffs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverviewMode {
+    #[default]
+    Normal,
+    Ab,
+    Ac,
+    Bc,
+}
+
+impl OverviewMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            OverviewMode::Normal => "标准",
+            OverviewMode::Ab => "A↔B",
+            OverviewMode::Ac => "A↔C",
+            OverviewMode::Bc => "B↔C",
+        }
+    }
+}
+
 impl InputModel {
     pub fn build(rows: &[AlignRow], three_way: bool, merge: bool, doc: Option<&MergeDoc>) -> Self {
         let changed: Vec<bool> = rows.iter().map(|row| row_changed(row, three_way)).collect();
@@ -122,6 +143,37 @@ impl InputModel {
         self.group_of_row(row)
             .and_then(|gi| self.groups.get(gi))
             .is_some_and(|g| g.is_unresolved_conflict())
+    }
+
+    /// Pairwise overview marks for A↔B/A↔C/B↔C (or the normal mode).
+    pub fn overview_marks_for(&self, mode: OverviewMode) -> Vec<(usize, u8)> {
+        if mode == OverviewMode::Normal {
+            return self.overview_marks();
+        }
+        let mut marks = Vec::new();
+        for (row, aligned) in self.rows.iter().enumerate() {
+            let differs = match mode {
+                OverviewMode::Ab => {
+                    aligned.a.is_some() != aligned.b.is_some() || aligned.fine_ab.is_some()
+                }
+                OverviewMode::Ac => {
+                    aligned.a.is_some() != aligned.c.is_some() || aligned.fine_ac.is_some()
+                }
+                OverviewMode::Bc => {
+                    aligned.b.is_some() != aligned.c.is_some() || aligned.fine_bc.is_some()
+                }
+                OverviewMode::Normal => false,
+            };
+            if differs {
+                let kind = if self.is_unresolved_conflict_row(row) {
+                    2
+                } else {
+                    1
+                };
+                marks.push((row, kind));
+            }
+        }
+        marks
     }
 
     /// Marks for the overview bar: (row, kind) where 2 = conflict, 1 = change.
@@ -316,5 +368,31 @@ mod tests {
         assert_eq!(model.rows[0].text, "keep");
         assert_eq!(model.rows[0].group, 1);
         assert!(model.group_rows[0].is_empty());
+    }
+
+    #[test]
+    fn overview_modes_select_pairwise_differences() {
+        // Row0: B changed only (AB diff, AC same, BC diff).
+        // Row1: C changed only (AB same, AC diff, BC diff).
+        // Row2: unchanged.
+        // Row3: A/B/C all different (conflict; all pairwise differ).
+        let doc = doc3(
+            &["base", "same", "tail", "x"],
+            &["B", "same", "tail", "y"],
+            &["base", "C", "tail", "z"],
+        );
+        let model = InputModel::build(&doc.rows, true, true, Some(&doc));
+        let normal = model.overview_marks_for(OverviewMode::Normal);
+        assert!(normal.contains(&(0, 1)));
+        assert!(normal.contains(&(1, 1)));
+        assert!(normal.contains(&(3, 2)));
+        assert!(!normal.iter().any(|(row, _)| *row == 2));
+
+        let ab = model.overview_marks_for(OverviewMode::Ab);
+        assert_eq!(ab, vec![(0, 1), (3, 2)]);
+        let ac = model.overview_marks_for(OverviewMode::Ac);
+        assert_eq!(ac, vec![(1, 1), (3, 2)]);
+        let bc = model.overview_marks_for(OverviewMode::Bc);
+        assert_eq!(bc, vec![(0, 1), (1, 1), (3, 2)]);
     }
 }

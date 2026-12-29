@@ -80,3 +80,22 @@
   - 无头 GPUI 测试：选项开启换行后 A/B 长行多段、短行 1 段、合并行高取各侧最大段数；输出区折行（解决冲突为 B 后长行多段）；按第二折行段 y 点击仍选逻辑行 0、按累计行高点击选行 1；`scroll_to_row` 末行居中/可见；关闭换行恢复 22px 均一行高并保留顶部行索引。垂直分隔条拖动增大输出占比并写盘 `layout_output_ratio`；窗格分隔条拖动使 A 宽于 B 并写盘 `layout_pane_ratios`；隐藏 B 窗格输出不变、切上下后可见窗格同 x 纵排；行号关闭/并排切换/恢复默认布局（比例、方向、窗口尺寸归零默认）。输入垂直/水平滚动条、输出垂直/水平滚动条拖动分别改变 `input_scroll_y`/`h_offset`/`output_scroll_y`/`output_h_offset`。`Ctrl+End/Ctrl+Home/Ctrl+Space` 与按钮首/末/当前差异跳转；窗格 `↓/End/Home/PgDn/PgUp` 导航。
   - 10k 对齐行性能探针（临时 ignored 测试，测后已删除）：3 文件各 10,001 行（每 10 行改 1 行）；compute+align 861 ms；关闭换行首帧 4.6 ms、次帧 4.9 ms；开启换行首帧（计算 3 侧 10k 行折行段数）824 ms、次帧 7.5 ms、第三帧 7.9 ms；换行开启滚动到末行帧 7.5 ms；折行缓存/RowMetrics 约 156 KiB（10k 行：3 侧 counts 60 KB + RowMetrics ~100 KB）。记录为观测值，不设硬阈值。
   - 环境限制：19:10 工作站仍锁定（`LogonUI.exe` 运行），S5 真实窗口截图/实时拖动观感未重拍；由无头 GPUI 鼠标/滚轮/键盘事件、设置写盘断言与探针数据替代。
+
+### S6 完成（G8–G12 查找、Diff 段落、备份、自动复制、打印导出、统计/Overview）
+
+- 实现：
+  - `crates/rdiff/src/search.rs`（新）：`find_ranges`（字符索引、非重叠、区分大小写/Unicode 小写折叠）、`find_all`（遍历 A/B/C 与 `OutputModel`，跳过未解决冲突占位，按对齐行/侧排序，输出行命中归属其组起始对齐行）、`collect_highlights`（输入/输出逐行高亮范围表）。
+  - `crates/rdiff/src/export.rs`（新）：`escape_html`、`render_html`（自包含 HTML 表格：两栏/三栏 diff、合并附输出列与 A/B/C/m/? 标记；行级 changed/conflict/ws、细粒度 `.fine`、缺失占位与 HTML 转义）、`write_html_report`（临时文件）、`open_in_browser`（Windows `cmd /C start`、macOS `open`、其他 `xdg-open`）。
+  - `crates/rdiff/src/stats.rs`（新）：`compute_stats` 汇总每输入行数/字节/编码/行尾、两两文本行或原始字节相等性、二进制全等、对齐差异行数、冲突组/已解决/未解决/空白冲突。
+  - `rdiff-core/src/merge.rs`：新增 `split_at_row_bounds`（在选区首行前与末行后切开所在组，保留各组已有输出行/选择/编辑/删除；未解决冲突按子区间各生成占位）与 `join_groups`（把选区触及的多个组合并为一个未解决冲突占位组，单组返回 false）；`reset_auto` 清除手工分组；编辑/删除后拆分不再从自动结果重建，避免丢失手动内容。
+  - `crates/rdiff/src/engine.rs`：`write_output` 在 `create_backup_files` 开启且目标已存在时先备份 `<输出>.orig`（覆盖已有备份；失败中止写目标）；新增 `backup_existing_output`；`--auto` 文本与二进制相等复制均遵循同一备份规则；`--auto` 行尾冲突仍直接按默认行尾写出。
+  - `crates/rdiff/src/settings.rs`：新增 `create_backup_files`（默认 true）与 `auto_copy_selection`（默认 false）；旧设置缺省由 `#[serde(default)]` 补齐。
+  - `crates/rdiff/src/view_model.rs` / `ui/paint.rs`：`OverviewMode::{Normal,Ab,Ac,Bc}` 与 `overview_marks_for` 成对差异/冲突 marks；输入与输出绘制 `find_matches` 字符范围高亮（`CharHighlights` + `paint_char_highlights` 支持折行段字符基准）；概览条改用 `RowMetrics::row_top/total_height/row_at_y` 与 `scroll_y`/视口高度，自动换行下刻度、视口与点击映射与输入几何一致。
+  - `crates/rdiff/src/ui/app.rs`：查找栏（`Ctrl+F`、`F3`/`Shift+F3`、按钮、`Aa`、命中计数、循环、关闭清除高亮）；`InputState` 以 `cx.observe` 同步文本变化（覆盖 IME 组合与 `set_value`，并保留 `PressEnter` 订阅），避免只依赖 `InputEvent::Change`；合并栏「拆分差异」「合并差异」经统一 `PendingAction` 确认并标记未保存；选项弹层新增概览模式与「保存与剪贴板」开关（`.orig` 备份、自动复制）；状态栏新增「导出 HTML」「统计」按钮与 `Modal::Stats` 文本/二进制统计弹层；自动复制输入选区（多侧带 `A:`/`B:`/`C:` 标签、空行分隔）与输出选区纯文本，按上次选区去重；`Ctrl+P` 绑定 `PrintHtml`；确认弹层文案改为「可能改变或重置」以覆盖保留内容的拆分操作。
+- 验证：
+  - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿：90 rdiff（含 search 2、export 3、stats 2、view_model overview、无头 GPUI 5 项 S6 测试）+ 6 CLI + 60 core。
+  - core 测试：`split_and_join_merge_groups` 覆盖 delta 三段拆分/未解决冲突拆分/跨组 join/reset_auto/单组 no-op，并新增编辑、删除、稳定组编辑后拆分保持内容与 `has_manual_changes`。
+  - engine 测试：新建无备份、既有目标生成/覆盖 `.orig`、备份目录占用失败中止且目标不变、`create_backup_files=false` 跳过、`--auto` 文本与二进制相等复制遵循备份规则。
+  - search/export/stats/view_model 测试：大小写/非重叠/Unicode 字符范围、输入与输出命中/冲突占位跳过/无 C 侧/高亮总数、HTML 转义与 `&#39;`/两栏/三栏/缺失行/合并输出列/冲突与差异样式、临时文件写出、文本与二进制统计与成对相等、四种概览模式 marks。
+  - 无头 GPUI 测试：查找条输入/导航 `F3`/`Shift+F3`/按钮循环/`Aa`/输出与输入高亮/关闭清空（更新输入与观察更新分属两次 window update 以冲刷 GPUI effects）；拆分/合并差异组、确认、未解决禁存、Alt+2 解决后保存；自动复制输入选区标签格式、重复选区不覆盖剪贴板、输出选区复制与去重；概览模式切换、`.orig` 备份保存、自动复制/备份开关持久化、统计弹层（文本与二进制）；自动换行下概览条点击按 `RowMetrics` 命中 row 1；状态栏「导出 HTML」按钮渲染存在。
+  - 环境限制：19:45 工作站仍锁定（`LogonUI.exe` 运行），S6 真实窗口截图/实时点击观感未重拍；`Ctrl+P`/按钮的真实浏览器打开与物理打印未在桌面会话验证，由 `export` 单测（HTML 生成/转义/写出）与无头按钮渲染断言替代。

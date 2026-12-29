@@ -59,6 +59,10 @@ pub struct Settings {
     /// Last window viewport size; 0 uses the default size.
     pub window_width: f32,
     pub window_height: f32,
+    /// Copy an existing output file to `<output>.orig` before overwriting.
+    pub create_backup_files: bool,
+    /// Copy new input/output selections to the clipboard automatically.
+    pub auto_copy_selection: bool,
     /// Whole-line regular expression used by regex auto-merge.
     pub regex_auto_merge: String,
     /// Run regex auto-merge automatically when a merge starts.
@@ -93,6 +97,8 @@ impl Default for Settings {
             layout_pane_ratios: Vec::new(),
             window_width: 0.0,
             window_height: 0.0,
+            create_backup_files: true,
+            auto_copy_selection: false,
             regex_auto_merge: String::new(),
             regex_on_merge_start: false,
             recent_inputs: Vec::new(),
@@ -351,6 +357,8 @@ mod tests {
         let parsed: Settings = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
         assert!(!parsed.word_wrap);
         assert!(parsed.show_line_numbers);
+        assert!(parsed.create_backup_files);
+        assert!(!parsed.auto_copy_selection);
         assert_eq!(parsed.split_orientation, SplitOrientation::SideBySide);
         assert!(!parsed.pane_is_hidden(1));
         assert!((parsed.output_ratio() - 0.28).abs() < f32::EPSILON);

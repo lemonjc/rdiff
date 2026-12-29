@@ -3,9 +3,12 @@
 mod cli;
 mod editor;
 mod engine;
+mod export;
 mod row_metrics;
+mod search;
 mod session;
 mod settings;
+mod stats;
 mod ui;
 mod view_model;
 
@@ -54,7 +57,7 @@ fn run() -> i32 {
     }
 
     if cli.auto && cli.output.is_some() {
-        match engine::try_auto_save(&session, &cli) {
+        match engine::try_auto_save(&session, &cli, &settings) {
             Ok(Some(code)) => return code,
             Ok(None) => {
                 // Conflicts remain: open the GUI for manual resolution.

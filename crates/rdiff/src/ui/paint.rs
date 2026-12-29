@@ -16,6 +16,7 @@ use rdiff_core::{GroupKind, Side};
 
 use crate::editor::{EditorPos, clamp_col};
 use crate::row_metrics::{InputWrapStore, OutputWrapStore};
+use crate::search::{OutputRowMatches, SideRowMatches};
 use crate::view_model::{InputModel, OutputModel, highlight_ranges, row_line};
 
 pub use crate::row_metrics::ROW_HEIGHT;
@@ -56,6 +57,7 @@ pub struct Palette {
     pub ws_delta_bg: Hsla,
     pub editor_selection: Hsla,
     pub caret: Hsla,
+    pub find_bg: Hsla,
 }
 
 fn tint(mut color: Hsla, alpha: f32) -> Hsla {
@@ -95,6 +97,7 @@ pub fn palette(cx: &App) -> Palette {
         ws_delta_bg: tint(theme.warning, 0.15),
         editor_selection: tint(theme.primary, 0.35),
         caret: theme.foreground,
+        find_bg: tint(theme.warning, 0.55),
     }
 }
 
@@ -503,6 +506,7 @@ pub struct InputPaint {
     pub show_line_numbers: bool,
     pub wrap: bool,
     pub wrap_store: Rc<RefCell<InputWrapStore>>,
+    pub find_matches: Rc<SideRowMatches>,
     pub font_family: SharedString,
     pub palette: Palette,
     pub bounds_cell: Rc<RefCell<[Option<Bounds<Pixels>>; 3]>>,
@@ -697,6 +701,8 @@ fn paint_input(
                 continue;
             }
             let ranges = highlight_ranges(&pane.model.rows[row], pane.side);
+            let find_ranges: &[(usize, usize)] =
+                pane.find_matches.get(row).map(Vec::as_slice).unwrap_or(&[]);
             if let Some(wrapper) = wrapper.as_mut() {
                 let segments = wrapped_segments(wrapper, line, wrap_width);
                 for (seg_idx, seg) in segments.iter().enumerate() {
@@ -723,6 +729,20 @@ fn paint_input(
                             ))
                         })
                         .collect();
+                    let seg_y = y + px(seg_idx as f32 * ROW_HEIGHT);
+                    paint_char_highlights(
+                        window,
+                        CharHighlights {
+                            font: &font,
+                            text: seg_text,
+                            ranges: find_ranges,
+                            base_char: base_chars,
+                            x: text_x,
+                            y: seg_y,
+                            height: ROW_HEIGHT,
+                            color: pane.palette.find_bg,
+                        },
+                    );
                     let runs = build_runs(
                         &display,
                         &seg_ranges,
@@ -739,7 +759,7 @@ fn paint_input(
                     let _ = shaped.paint(
                         Point {
                             x: text_x,
-                            y: y + px(seg_idx as f32 * ROW_HEIGHT),
+                            y: seg_y,
                         },
                         row_h,
                         TextAlign::Left,
@@ -749,6 +769,19 @@ fn paint_input(
                     );
                 }
             } else {
+                paint_char_highlights(
+                    window,
+                    CharHighlights {
+                        font: &font,
+                        text: line,
+                        ranges: find_ranges,
+                        base_char: 0,
+                        x: text_x,
+                        y,
+                        height: ROW_HEIGHT,
+                        color: pane.palette.find_bg,
+                    },
+                );
                 let display = if pane.show_whitespace {
                     whitespace_display(line)
                 } else {
@@ -792,9 +825,9 @@ fn paint_input(
 
 pub struct OverviewPaint {
     pub marks: Vec<(usize, u8)>,
-    pub row_count: usize,
-    pub first_row: usize,
-    pub visible_rows: usize,
+    pub metrics: crate::row_metrics::RowMetrics,
+    pub scroll_y: f32,
+    pub viewport_height: f32,
     pub bounds_cell: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub palette: Palette,
 }
@@ -810,7 +843,7 @@ pub fn render_overview(overview: OverviewPaint) -> AnyElement {
 
 fn paint_overview(overview: &OverviewPaint, bounds: Bounds<Pixels>, window: &mut Window) {
     overview.bounds_cell.borrow_mut().replace(bounds);
-    let total = overview.row_count.max(1) as f32;
+    let total = overview.metrics.total_height().max(1.0);
     let top = bounds.origin.y;
     let height = bounds.size.height.max(px(1.));
     window.paint_quad(quad(
@@ -826,7 +859,7 @@ fn paint_overview(overview: &OverviewPaint, bounds: Bounds<Pixels>, window: &mut
     let mark_count = overview.marks.len();
     let step = (mark_count / 2000).max(1);
     for (row, kind) in overview.marks.iter().step_by(step) {
-        let y = top + px(*row as f32 / total * height.as_f32());
+        let y = top + px((overview.metrics.row_top(*row) / total) * height.as_f32());
         let color = if *kind == 2 {
             overview.palette.danger
         } else {
@@ -849,9 +882,11 @@ fn paint_overview(overview: &OverviewPaint, bounds: Bounds<Pixels>, window: &mut
         ));
     }
 
-    // Viewport indicator.
-    let view_top = top + px(overview.first_row as f32 / total * height.as_f32());
-    let view_height = px((overview.visible_rows as f32 / total * height.as_f32()).max(6.));
+    // Viewport indicator (variable row heights make the scroll offset the
+    // only accurate source for the top and height of the visible slice).
+    let view_top = top + px((overview.scroll_y.clamp(0.0, total) / total) * height.as_f32());
+    let view_height =
+        px(((overview.viewport_height / total) * height.as_f32()).clamp(6.0, height.as_f32()));
     let view = Bounds {
         origin: Point {
             x: bounds.origin.x + px(1.),
@@ -879,6 +914,7 @@ pub struct OutputPaint {
     pub show_whitespace: bool,
     pub wrap: bool,
     pub wrap_store: Rc<RefCell<OutputWrapStore>>,
+    pub find_matches: Rc<OutputRowMatches>,
     pub editor_focused: bool,
     pub selection: Option<(EditorPos, EditorPos)>,
     pub cursor: EditorPos,
@@ -904,6 +940,64 @@ fn prefix_width(window: &mut Window, font: &Font, text: &str, col: usize) -> Pix
         None,
     );
     shaped.split_at(col).0.width()
+}
+
+struct CharHighlights<'a> {
+    font: &'a Font,
+    text: &'a str,
+    ranges: &'a [(usize, usize)],
+    base_char: usize,
+    x: Pixels,
+    y: Pixels,
+    height: f32,
+    color: Hsla,
+}
+
+fn paint_char_highlights(window: &mut Window, highlight: CharHighlights<'_>) {
+    let CharHighlights {
+        font,
+        text,
+        ranges,
+        base_char,
+        x,
+        y,
+        height,
+        color,
+    } = highlight;
+    if ranges.is_empty() || text.is_empty() {
+        return;
+    }
+    let seg_chars = text.chars().count();
+    let mut offsets: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+    offsets.push(text.len());
+    for &(start, end) in ranges {
+        if end <= base_char || start >= base_char + seg_chars {
+            continue;
+        }
+        let local_start = start.saturating_sub(base_char).min(seg_chars);
+        let local_end = end.saturating_sub(base_char).min(seg_chars);
+        if local_start >= local_end {
+            continue;
+        }
+        let byte_start = offsets[local_start];
+        let byte_end = offsets[local_end];
+        let x0 = prefix_width(window, font, text, byte_start);
+        let x1 = prefix_width(window, font, text, byte_end);
+        window.paint_quad(quad(
+            Bounds {
+                origin: Point {
+                    x: x + x0,
+                    y: y + px(2.),
+                },
+                size: size((x1 - x0).max(px(2.)), px((height - 4.).max(2.))),
+            },
+            px(1.),
+            color,
+            px(0.),
+            transparent_black(),
+            BorderStyle::default(),
+        ));
+    }
 }
 
 /// Byte column nearest to `rel_x` (relative to the output text origin).
@@ -1202,11 +1296,31 @@ fn paint_output(
             }
 
             // Text (possibly wrapped into multiple visual segments).
+            let find_ranges: &[(usize, usize)] = output
+                .find_matches
+                .get(row_idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             for (seg_idx, seg) in segments.iter().enumerate() {
                 let seg_text = &row.text[seg.clone()];
                 if seg_text.is_empty() {
                     continue;
                 }
+                let seg_base_char = row.text[..seg.start].chars().count();
+                let seg_y = y + px(seg_idx as f32 * ROW_HEIGHT);
+                paint_char_highlights(
+                    window,
+                    CharHighlights {
+                        font: &font,
+                        text: seg_text,
+                        ranges: find_ranges,
+                        base_char: seg_base_char,
+                        x: text_x,
+                        y: seg_y,
+                        height: ROW_HEIGHT,
+                        color: palette.find_bg,
+                    },
+                );
                 let display = if output.show_whitespace && !row.placeholder {
                     whitespace_display(seg_text)
                 } else {
@@ -1232,7 +1346,7 @@ fn paint_output(
                 let _ = shaped.paint(
                     Point {
                         x: text_x,
-                        y: y + px(seg_idx as f32 * ROW_HEIGHT),
+                        y: seg_y,
                     },
                     row_h,
                     TextAlign::Left,

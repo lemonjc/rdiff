@@ -559,6 +559,100 @@ impl MergeDoc {
         }
     }
 
+    /// Split merge groups at alignment-row boundaries inside a group
+    /// (boundaries before `first_row` and after `last_row`). Returns the
+    /// number of splits performed. Output content is preserved.
+    pub fn split_at_row_bounds(&mut self, first_row: usize, last_row: usize) -> usize {
+        let mut boundaries = Vec::new();
+        if first_row > 0 {
+            boundaries.push(first_row);
+        }
+        if let Some(after) = last_row.checked_add(1) {
+            boundaries.push(after);
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+
+        let mut splits = 0usize;
+        let old_groups = std::mem::take(&mut self.groups);
+        let mut new_groups = Vec::with_capacity(old_groups.len() + 1);
+        for group in old_groups {
+            let cuts: Vec<usize> = boundaries
+                .iter()
+                .copied()
+                .filter(|boundary| *boundary > group.rows.start && *boundary < group.rows.end)
+                .collect();
+            if cuts.is_empty() {
+                new_groups.push(group);
+                continue;
+            }
+            splits += cuts.len();
+            let mut starts = Vec::with_capacity(cuts.len() + 2);
+            starts.push(group.rows.start);
+            starts.extend(cuts);
+            starts.push(group.rows.end);
+            for pair in starts.windows(2) {
+                let rows = pair[0]..pair[1];
+                // Preserve the group's existing output lines (choices, edits and
+                // deletions) instead of rebuilding from the automatic merge.
+                let lines = if group.kind == GroupKind::Conflict && group.chosen.is_empty() {
+                    vec![self.conflict_placeholder(rows.start)]
+                } else {
+                    group
+                        .lines
+                        .iter()
+                        .filter(|line| rows.contains(&line.row))
+                        .cloned()
+                        .collect()
+                };
+                let sub = MergeGroup {
+                    rows,
+                    kind: group.kind,
+                    whitespace_conflict: group.whitespace_conflict,
+                    chosen: group.chosen.clone(),
+                    lines,
+                };
+                new_groups.push(sub);
+            }
+        }
+        self.groups = new_groups;
+        splits
+    }
+
+    /// Merge every group touched by `[first_row, last_row]` into one unresolved
+    /// conflict group with a placeholder row. Requires at least two groups.
+    pub fn join_groups(&mut self, first_row: usize, last_row: usize) -> bool {
+        let Some(start_idx) = self
+            .groups
+            .iter()
+            .position(|group| group.rows.end > first_row)
+        else {
+            return false;
+        };
+        let Some(end_idx) = self
+            .groups
+            .iter()
+            .rposition(|group| group.rows.start <= last_row)
+        else {
+            return false;
+        };
+        if start_idx >= end_idx || end_idx >= self.groups.len() {
+            return false;
+        }
+        let rows_start = self.groups[start_idx].rows.start;
+        let rows_end = self.groups[end_idx].rows.end;
+        let placeholder = self.conflict_placeholder(rows_start);
+        let merged = MergeGroup {
+            rows: rows_start..rows_end,
+            kind: GroupKind::Conflict,
+            whitespace_conflict: false,
+            chosen: Vec::new(),
+            lines: vec![placeholder],
+        };
+        self.groups.splice(start_idx..=end_idx, [merged]);
+        true
+    }
+
     /// Replace the text of one existing output line without splitting.
     /// Conflict placeholders are read-only and reject the change.
     pub fn set_line_text(&mut self, group_idx: usize, line_idx: usize, new_text: &str) -> bool {
@@ -1128,6 +1222,70 @@ mod s2_tests {
         assert!(doc.groups[0].lines.is_empty());
         assert_eq!(doc.output_lines().unwrap(), Vec::<String>::new());
         assert!(doc.has_manual_changes());
+    }
+
+    #[test]
+    fn split_and_join_merge_groups() {
+        let opts = DiffOptions::default();
+        // One delta group spanning three rows.
+        let mut doc = merge3_opts(&["a", "b", "c"], &["A", "B", "C"], &["a", "b", "c"], &opts);
+        assert_eq!(doc.groups.len(), 1);
+        assert_eq!(doc.output_lines().unwrap(), vec!["A", "B", "C"]);
+        assert!(doc.split_at_row_bounds(1, 1) >= 2);
+        assert_eq!(doc.groups.len(), 3);
+        assert_eq!(doc.output_lines().unwrap(), vec!["A", "B", "C"]);
+        assert!(doc.has_manual_changes());
+        doc.reset_auto();
+        assert_eq!(doc.groups.len(), 1);
+        assert!(!doc.has_manual_changes());
+
+        // Splitting an unresolved conflict group creates one conflict group per part.
+        let mut doc = merge3_opts(&["a", "b"], &["x", "y"], &["z", "w"], &opts);
+        assert_eq!(doc.unsolved_conflicts(), 1);
+        assert_eq!(doc.split_at_row_bounds(1, 1), 1);
+        assert_eq!(doc.groups.len(), 2);
+        assert_eq!(doc.unsolved_conflicts(), 2);
+        doc.reset_auto();
+        assert_eq!(doc.unsolved_conflicts(), 1);
+
+        // Join multiple groups into one unresolved conflict with a placeholder.
+        let mut doc = merge3_opts(
+            &["a", "keep", "b"],
+            &["A", "keep", "B"],
+            &["a", "keep", "b"],
+            &opts,
+        );
+        assert_eq!(doc.groups.len(), 3);
+        assert!(doc.join_groups(0, 2));
+        assert_eq!(doc.groups.len(), 1);
+        assert_eq!(doc.unsolved_conflicts(), 1);
+        assert!(doc.output_lines().is_err());
+        assert!(doc.has_manual_changes());
+        doc.reset_auto();
+        assert_eq!(doc.groups.len(), 3);
+        assert_eq!(doc.output_lines().unwrap(), vec!["A", "keep", "B"]);
+
+        // Join inside a single group is a no-op.
+        assert!(!doc.join_groups(0, 0));
+
+        // Splitting preserves user edits and deletions in delta/stable groups.
+        let mut edited = merge3_opts(&["a", "b", "c"], &["A", "B", "C"], &["a", "b", "c"], &opts);
+        assert!(edited.set_line_text(0, 0, "edited"));
+        assert!(edited.delete_line(0, 2));
+        assert!(edited.split_at_row_bounds(1, 1) >= 2);
+        assert_eq!(edited.output_lines().unwrap(), vec!["edited", "B"]);
+        assert!(edited.groups[0].lines[0].edited);
+
+        let mut stable = merge3_opts(&["a", "b"], &["a", "b"], &["a", "b"], &opts);
+        assert_eq!(stable.groups.len(), 1);
+        assert!(stable.set_line_text(0, 0, "kept edit"));
+        assert_eq!(stable.split_at_row_bounds(1, 1), 1);
+        assert_eq!(stable.groups.len(), 2);
+        assert_eq!(stable.output_lines().unwrap(), vec!["kept edit", "b"]);
+        let mut emptied = merge3_opts(&["a", "b"], &["a", "b"], &["a", "b"], &opts);
+        assert!(emptied.delete_line(0, 0));
+        assert_eq!(emptied.split_at_row_bounds(1, 1), 1);
+        assert_eq!(emptied.output_lines().unwrap(), vec!["b"]);
     }
 
     #[test]

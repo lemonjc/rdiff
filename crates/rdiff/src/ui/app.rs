@@ -9,7 +9,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     popover::Popover,
     status_bar::StatusBar,
     v_flex,
@@ -19,16 +19,17 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, ExternalPaths,
     FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollEvent,
-    SharedString, Styled as _, Window, div, px,
+    SharedString, Styled as _, Subscription, Window, div, px,
 };
 use rdiff_core::{AlignAnchor, GlobalScope, GroupKind, Side, TextEncoding, validate_anchors};
 
 use crate::editor::{EditorError, EditorPos, OutputEditor};
 use crate::row_metrics::{InputWrapStore, OutputWrapStore};
+use crate::search::{OutputRowMatches, SearchHit, SearchTarget, SideRowMatches};
 use crate::session::{InputSlot, LineEndingChoice, OutputEncodingChoice, Session};
 use crate::settings::{Settings, SplitOrientation, ThemePref};
 use crate::ui::paint::{self, Palette, ROW_HEIGHT};
-use crate::view_model::{InputModel, OutputModel, row_line};
+use crate::view_model::{InputModel, OutputModel, OverviewMode, row_line};
 
 mod actions {
     gpui_kit::actions!(
@@ -65,7 +66,11 @@ mod actions {
             OutputDeleteLine,
             CurrentDelta,
             FirstDelta,
-            LastDelta
+            LastDelta,
+            OpenFind,
+            FindNext,
+            FindPrev,
+            PrintHtml
         ]
     );
 }
@@ -137,6 +142,14 @@ enum PendingAction {
         side: usize,
         encoding: Option<TextEncoding>,
     },
+    SplitDiff {
+        first_row: usize,
+        last_row: usize,
+    },
+    JoinDiff {
+        first_row: usize,
+        last_row: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +159,7 @@ enum Modal {
     CloseConfirm,
     ConfirmModified(PendingAction),
     ConfirmLineEnding { path: PathBuf, close_after: bool },
+    Stats,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -182,6 +196,18 @@ pub struct RdiffApp {
     show_line_numbers: bool,
     split_drag: Option<SplitDrag>,
     scroll_drag: Option<ScrollDrag>,
+    overview_mode: OverviewMode,
+    find_open: bool,
+    find_input: Entity<InputState>,
+    find_case: bool,
+    find_pattern: String,
+    find_hits: Vec<SearchHit>,
+    find_index: Option<usize>,
+    _find_subscription: Option<Vec<Subscription>>,
+    find_side_matches: [Rc<SideRowMatches>; 3],
+    find_output_matches: Rc<OutputRowMatches>,
+    last_auto_copy_input: Option<(usize, usize)>,
+    last_auto_copy_output: Option<(EditorPos, EditorPos)>,
     current_row: usize,
     current_group: Option<usize>,
     current_output_row: Option<usize>,
@@ -248,6 +274,10 @@ impl RdiffApp {
             KeyBinding::new("ctrl-space", CurrentDelta, None),
             KeyBinding::new("ctrl-home", FirstDelta, None),
             KeyBinding::new("ctrl-end", LastDelta, None),
+            KeyBinding::new("ctrl-f", OpenFind, None),
+            KeyBinding::new("f3", FindNext, None),
+            KeyBinding::new("shift-f3", FindPrev, None),
+            KeyBinding::new("ctrl-p", PrintHtml, None),
         ]);
 
         let show_whitespace_chars = settings.show_whitespace_chars;
@@ -289,7 +319,7 @@ impl RdiffApp {
         });
         let encoding_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("编码标签，如 gbk / shift_jis"));
-
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("查找文本（Ctrl+F）"));
         let mut app = Self {
             focus,
             session,
@@ -314,6 +344,18 @@ impl RdiffApp {
             show_line_numbers,
             split_drag: None,
             scroll_drag: None,
+            overview_mode: OverviewMode::Normal,
+            find_open: false,
+            find_input,
+            find_case: false,
+            find_pattern: String::new(),
+            find_hits: Vec::new(),
+            find_index: None,
+            _find_subscription: None,
+            find_side_matches: std::array::from_fn(|_| Rc::new(Vec::new())),
+            find_output_matches: Rc::new(Vec::new()),
+            last_auto_copy_input: None,
+            last_auto_copy_output: None,
             current_row: 0,
             current_group: None,
             current_output_row: None,
@@ -495,6 +537,44 @@ impl RdiffApp {
                     });
                 }
             }
+            PendingAction::SplitDiff {
+                first_row,
+                last_row,
+            } => {
+                let splits = self
+                    .session
+                    .doc
+                    .as_mut()
+                    .map(|doc| doc.split_at_row_bounds(first_row, last_row))
+                    .unwrap_or(0);
+                if splits > 0 {
+                    self.mark_unsaved();
+                    self.sync_models(cx);
+                    self.reset_editor_for_doc();
+                    self.toast = Some(format!("已拆分差异组（新增 {splits} 个分组）"));
+                } else {
+                    self.toast = Some("选区边界不在分组内部，无需拆分".to_owned());
+                }
+            }
+            PendingAction::JoinDiff {
+                first_row,
+                last_row,
+            } => {
+                let joined = self
+                    .session
+                    .doc
+                    .as_mut()
+                    .map(|doc| doc.join_groups(first_row, last_row))
+                    .unwrap_or(false);
+                if joined {
+                    self.mark_unsaved();
+                    self.sync_models(cx);
+                    self.reset_editor_for_doc();
+                    self.toast = Some("已合并所选分组为未解决冲突".to_owned());
+                } else {
+                    self.toast = Some("请选择跨多个合并组的行范围".to_owned());
+                }
+            }
         }
         cx.notify();
     }
@@ -638,6 +718,9 @@ impl RdiffApp {
                     .clamp_scroll(self.output_scroll_y, output_viewport);
                 self.output_first_row = store.metrics.row_at_y(self.output_scroll_y).unwrap_or(0);
             }
+        }
+        if self.find_open && !self.find_pattern.is_empty() {
+            self.refresh_find_hits();
         }
     }
 
@@ -1173,6 +1256,7 @@ impl RdiffApp {
             self.selection = Some((row, row + 1));
         }
         self.current_row = row;
+        self.maybe_auto_copy_input(cx);
         if self.model.merge
             && let Some(group) = self.model.group_of_row(row)
         {
@@ -1330,6 +1414,7 @@ impl RdiffApp {
         if let Some(doc) = self.session.doc.as_ref() {
             self.editor.set_cursor(doc, pos, extend);
         }
+        self.maybe_auto_copy_output(cx);
         self.editor.dragging = true;
         self.output_focus.focus(window, cx);
         self.sync_cursor_to_output_row();
@@ -1366,6 +1451,7 @@ impl RdiffApp {
         if let Some(doc) = self.session.doc.as_ref() {
             self.editor.set_cursor(doc, pos, true);
         }
+        self.maybe_auto_copy_output(cx);
         self.sync_cursor_to_output_row();
         self.scroll_output_to_row(pos.row);
         cx.notify();
@@ -1393,7 +1479,14 @@ impl RdiffApp {
             return;
         }
         let ratio = ((event.position.y - bounds.origin.y) / bounds.size.height).clamp(0.0, 1.0);
-        let row = ((ratio * total as f32).floor() as usize).min(total - 1);
+        let row = {
+            let store = self.input_metrics.borrow();
+            store
+                .metrics
+                .row_at_y(ratio * store.metrics.total_height())
+                .unwrap_or(0)
+                .min(total - 1)
+        };
         self.select_row(row, false, cx);
         self.scroll_to_row(row);
         cx.notify();
@@ -1757,6 +1850,7 @@ impl RdiffApp {
         }
         self.sync_cursor_to_output_row();
         self.scroll_output_to_row(self.editor.cursor.row);
+        self.maybe_auto_copy_output(cx);
         cx.notify();
     }
 
@@ -2283,12 +2377,310 @@ impl RdiffApp {
         cx.notify();
     }
 
+    // ---- find, split/join, auto-copy and export ----
+
+    fn refresh_find_hits(&mut self) {
+        if self.find_pattern.is_empty() {
+            self.find_hits.clear();
+            self.find_index = None;
+            self.find_side_matches = std::array::from_fn(|_| Rc::new(Vec::new()));
+            self.find_output_matches = Rc::new(Vec::new());
+            return;
+        }
+        let side_lines: &[Vec<String>; 3] = self.lines.as_ref();
+        let output_rows = self
+            .output_model
+            .as_ref()
+            .map(|model| model.rows.len())
+            .unwrap_or(0);
+        let hits = crate::search::find_all(
+            &self.find_pattern,
+            self.find_case,
+            side_lines,
+            self.session.inputs.len(),
+            &self.model.rows,
+            self.output_model.as_deref(),
+        );
+        let (mut side_hl, output_hl) =
+            crate::search::collect_highlights(&hits, self.model.rows.len(), output_rows);
+        self.find_side_matches = [
+            Rc::new(std::mem::take(&mut side_hl[0])),
+            Rc::new(std::mem::take(&mut side_hl[1])),
+            Rc::new(std::mem::take(&mut side_hl[2])),
+        ];
+        self.find_output_matches = Rc::new(output_hl);
+        let len = hits.len();
+        self.find_hits = hits;
+        if len == 0 {
+            self.find_index = None;
+        } else if self.find_index.is_none_or(|index| index >= len) {
+            self.find_index = Some(0);
+        }
+    }
+
+    fn on_find_pattern_changed(&mut self, value: &str, cx: &mut Context<Self>) {
+        self.find_pattern = value.to_owned();
+        self.refresh_find_hits();
+        if self.find_open && !self.find_hits.is_empty() {
+            let idx = self
+                .find_hits
+                .iter()
+                .position(|hit| hit.input_row >= self.current_row)
+                .unwrap_or(0);
+            self.goto_find_hit(idx, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        self.find_open = true;
+        self.cancel_pending_advance();
+        if self._find_subscription.is_none() {
+            let input_entity = self.find_input.clone();
+            let press_enter = cx.subscribe(
+                &input_entity,
+                move |this, _input, event: &InputEvent, cx| {
+                    if let InputEvent::PressEnter { secondary, shift } = event {
+                        let direction = if *secondary || *shift { -1 } else { 1 };
+                        this.find_next(direction, cx);
+                    }
+                },
+            );
+            // Observe instead of relying only on `InputEvent::Change`: observed
+            // updates also fire for IME composition and `set_value`.
+            let value_changed = cx.observe(&input_entity, |this, input, cx| {
+                let value = input.read(cx).value().to_string();
+                if value != this.find_pattern {
+                    this.on_find_pattern_changed(&value, cx);
+                }
+            });
+            self._find_subscription = Some(vec![press_enter, value_changed]);
+        }
+        let value = self.find_input.read(cx).value().to_string();
+        self.find_pattern = value;
+        self.refresh_find_hits();
+        if !self.find_hits.is_empty() {
+            let idx = self
+                .find_hits
+                .iter()
+                .position(|hit| hit.input_row >= self.current_row)
+                .unwrap_or(0);
+            self.goto_find_hit(idx, cx);
+        }
+        self.find_input
+            .update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.find_pattern.clear();
+        self.find_hits.clear();
+        self.find_index = None;
+        self.find_side_matches = std::array::from_fn(|_| Rc::new(Vec::new()));
+        self.find_output_matches = Rc::new(Vec::new());
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_find_case(&mut self, cx: &mut Context<Self>) {
+        self.find_case = !self.find_case;
+        self.refresh_find_hits();
+        if self.find_open && !self.find_hits.is_empty() {
+            let idx = self
+                .find_hits
+                .iter()
+                .position(|hit| hit.input_row >= self.current_row)
+                .unwrap_or(0);
+            self.goto_find_hit(idx, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn find_next(&mut self, direction: i32, cx: &mut Context<Self>) {
+        if !self.find_open || self.find_pattern.is_empty() {
+            return;
+        }
+        if self.find_hits.is_empty() {
+            self.refresh_find_hits();
+        }
+        let len = self.find_hits.len();
+        if len == 0 {
+            self.toast = Some("未找到匹配".to_owned());
+            cx.notify();
+            return;
+        }
+        let index = match self.find_index {
+            Some(current) if direction >= 0 => (current + 1) % len,
+            Some(current) => (current + len - 1) % len,
+            None => 0,
+        };
+        self.goto_find_hit(index, cx);
+    }
+
+    fn goto_find_hit(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(hit) = self.find_hits.get(index).cloned() else {
+            return;
+        };
+        self.find_index = Some(index);
+        self.toast = None;
+        self.select_row(hit.input_row, false, cx);
+        match hit.target {
+            SearchTarget::Input(side) => {
+                self.active_pane = side.min(2);
+            }
+            SearchTarget::Output => {
+                if let Some(out_row) = hit.output_row
+                    && let Some(model) = self.output_model.clone()
+                    && let Some(row) = model.rows.get(out_row)
+                {
+                    self.current_output_row = Some(out_row);
+                    self.current_group = Some(row.group);
+                    self.scroll_output_to_row(out_row);
+                }
+            }
+        }
+        self.scroll_to_row(hit.input_row);
+        cx.notify();
+    }
+
+    fn selected_row_bounds(&self) -> Option<(usize, usize)> {
+        self.selection
+            .filter(|(start, end)| end > start)
+            .map(|(start, end)| (start, end - 1))
+    }
+
+    fn split_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || !self.is_merge() {
+            return;
+        }
+        let Some((first_row, last_row)) = self.selected_row_bounds() else {
+            self.toast = Some("请先在输入窗格选择行范围".to_owned());
+            cx.notify();
+            return;
+        };
+        self.request(
+            PendingAction::SplitDiff {
+                first_row,
+                last_row,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn join_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || !self.is_merge() {
+            return;
+        }
+        let Some((first_row, last_row)) = self.selected_row_bounds() else {
+            self.toast = Some("请先在输入窗格选择行范围".to_owned());
+            cx.notify();
+            return;
+        };
+        self.request(
+            PendingAction::JoinDiff {
+                first_row,
+                last_row,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn input_selection_clipboard_text(&self, start: usize, end: usize) -> String {
+        let roles = ["A", "B", "C"];
+        let mut sections = Vec::new();
+        for side in 0..self.session.inputs.len().min(3) {
+            let mut lines = Vec::new();
+            for row in start..end.min(self.model.rows.len()) {
+                if let Some(line_idx) = row_line(&self.model.rows[row], side)
+                    && let Some(line) = self.lines[side].get(line_idx)
+                {
+                    lines.push(line.clone());
+                }
+            }
+            if !lines.is_empty() {
+                sections.push(format!("{}:\n{}", roles[side], lines.join("\n")));
+            }
+        }
+        sections.join("\n\n")
+    }
+
+    fn maybe_auto_copy_input(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.auto_copy_selection {
+            self.last_auto_copy_input = None;
+            return;
+        }
+        let Some((start, end)) = self.selection else {
+            self.last_auto_copy_input = None;
+            return;
+        };
+        if end <= start || self.last_auto_copy_input == Some((start, end)) {
+            return;
+        }
+        let text = self.input_selection_clipboard_text(start, end);
+        self.last_auto_copy_input = Some((start, end));
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn maybe_auto_copy_output(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.auto_copy_selection {
+            self.last_auto_copy_output = None;
+            return;
+        }
+        let selection = self
+            .editor
+            .has_selection()
+            .then(|| self.editor.selection_bounds());
+        if selection == self.last_auto_copy_output {
+            return;
+        }
+        self.last_auto_copy_output = selection;
+        if selection.is_none() {
+            return;
+        }
+        if let Some(text) = self
+            .session
+            .doc
+            .as_ref()
+            .and_then(|doc| self.editor.selected_text(doc))
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn export_html(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        match crate::export::write_html_report(&self.session, None) {
+            Ok(path) => {
+                let open_error = crate::export::open_in_browser(&path).err();
+                self.toast = Some(match open_error {
+                    Some(err) => format!(
+                        "已生成对照 HTML（打开浏览器失败：{err}）：{}",
+                        path.display()
+                    ),
+                    None => format!("已生成对照 HTML 并在浏览器打开：{}", path.display()),
+                });
+            }
+            Err(err) => self.toast = Some(format!("生成对照 HTML 失败：{err}")),
+        }
+        cx.notify();
+    }
+
     fn apply_editor_result(&mut self, result: Result<bool, EditorError>, cx: &mut Context<Self>) {
         match result {
             Ok(true) => self.after_editor_change(cx),
             Ok(false) => {
                 self.sync_cursor_to_output_row();
                 self.scroll_output_to_row(self.editor.cursor.row);
+                self.maybe_auto_copy_output(cx);
                 cx.notify();
             }
             Err(EditorError::ReadOnly) => {
@@ -2373,6 +2765,7 @@ impl RdiffApp {
         if let Some(doc) = self.session.doc.as_ref() {
             self.editor.select_all(doc);
         }
+        self.maybe_auto_copy_output(cx);
         cx.notify();
     }
 
@@ -2503,6 +2896,8 @@ impl RdiffApp {
         } else if self.modal.is_some() {
             self.modal = None;
             cx.notify();
+        } else if self.find_open {
+            self.close_find(window, cx);
         } else if self.output_focus.is_focused(window) {
             self.editor.collapse_selection();
             self.focus.focus(window, cx);
@@ -2532,7 +2927,8 @@ impl RdiffApp {
     // ---- saving & closing ----
 
     fn write_output_to(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
-        let result = crate::engine::write_output(path, &self.session);
+        let result =
+            crate::engine::write_output(path, &self.session, self.settings.create_backup_files);
         match result {
             Ok(()) => {
                 self.session.output = Some(path.to_path_buf());
@@ -3209,6 +3605,12 @@ impl RdiffApp {
                     .on_click(cx.listener(|this, _, _window, cx| this.nav_delta(1, cx))),
             )
             .child(
+                Button::new("find-btn")
+                    .small()
+                    .label("查找")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
+            )
+            .child(
                 Button::new("current-delta-btn")
                     .small()
                     .label("当前差异")
@@ -3354,6 +3756,18 @@ impl RdiffApp {
                     .on_click(cx.listener(|this, _, window, cx| this.reset_auto(window, cx))),
             )
             .child(
+                Button::new("split-diff-btn")
+                    .small()
+                    .label("拆分差异")
+                    .on_click(cx.listener(|this, _, window, cx| this.split_diff(window, cx))),
+            )
+            .child(
+                Button::new("join-diff-btn")
+                    .small()
+                    .label("合并差异")
+                    .on_click(cx.listener(|this, _, window, cx| this.join_diff(window, cx))),
+            )
+            .child(
                 Button::new("deltas-to-conflicts-btn")
                     .small()
                     .label("全部设为冲突")
@@ -3473,6 +3887,7 @@ impl RdiffApp {
             show_line_numbers: self.show_line_numbers,
             wrap: self.word_wrap,
             wrap_store: self.input_metrics.clone(),
+            find_matches: self.find_side_matches[side.min(2)].clone(),
             font_family: mono.clone(),
             palette: *palette,
             bounds_cell: self.input_bounds.clone(),
@@ -3556,11 +3971,12 @@ impl RdiffApp {
     }
 
     fn render_overview(&mut self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let metrics = self.input_metrics.borrow().metrics.clone();
         let paint_data = paint::OverviewPaint {
-            marks: self.model.overview_marks(),
-            row_count: self.model.rows.len(),
-            first_row: self.first_row,
-            visible_rows: self.input_visible_rows(),
+            marks: self.model.overview_marks_for(self.overview_mode),
+            metrics,
+            scroll_y: self.input_scroll_y,
+            viewport_height: self.input_viewport_height(),
             bounds_cell: self.overview_bounds.clone(),
             palette: *palette,
         };
@@ -3686,6 +4102,7 @@ impl RdiffApp {
             show_whitespace: self.show_whitespace_chars,
             wrap: self.word_wrap,
             wrap_store: self.output_metrics.clone(),
+            find_matches: self.find_output_matches.clone(),
             editor_focused,
             selection,
             cursor,
@@ -4081,10 +4498,29 @@ impl RdiffApp {
                     }),
             )
             .right(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(right_text),
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(right_text),
+                    )
+                    .child(
+                        Button::new("print-btn")
+                            .small()
+                            .label("导出 HTML")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.export_html(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("stats-btn")
+                            .small()
+                            .label("统计")
+                            .on_click(cx.listener(|this, _, _window, cx| this.open_stats(cx))),
+                    ),
             )
             .into_any_element()
     }
@@ -4558,6 +4994,81 @@ impl RdiffApp {
             panel = panel.child(row);
         }
         panel = panel
+            .child(div().border_t_1().border_color(cx.theme().border))
+            .child(div().text_xs().font_medium().child("概览模式"))
+            .child({
+                let mut row = h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().text_xs().child("概览条显示"));
+                for (mode, id) in [
+                    (OverviewMode::Normal, "opt-overview-normal"),
+                    (OverviewMode::Ab, "opt-overview-ab"),
+                    (OverviewMode::Ac, "opt-overview-ac"),
+                    (OverviewMode::Bc, "opt-overview-bc"),
+                ] {
+                    row = row.child(
+                        Button::new(id)
+                            .small()
+                            .label(mode.label())
+                            .toggled(self.overview_mode == mode)
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.overview_mode = mode;
+                                cx.notify();
+                            })),
+                    );
+                }
+                row
+            })
+            .child(div().border_t_1().border_color(cx.theme().border))
+            .child(div().text_xs().font_medium().child("保存与剪贴板"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().text_xs().child("覆盖保存前生成 .orig 备份"))
+                    .child(
+                        Button::new("opt-backup-btn")
+                            .small()
+                            .label(if self.settings.create_backup_files {
+                                "开"
+                            } else {
+                                "关"
+                            })
+                            .toggled(self.settings.create_backup_files)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.settings.create_backup_files =
+                                    !this.settings.create_backup_files;
+                                this.settings.save();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().text_xs().child("自动复制选区到剪贴板"))
+                    .child(
+                        Button::new("opt-autocopy-btn")
+                            .small()
+                            .label(if self.settings.auto_copy_selection {
+                                "开"
+                            } else {
+                                "关"
+                            })
+                            .toggled(self.settings.auto_copy_selection)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.settings.auto_copy_selection =
+                                    !this.settings.auto_copy_selection;
+                                this.last_auto_copy_output = None;
+                                this.last_auto_copy_input = None;
+                                this.settings.save();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        panel = panel
             .child(
                 h_flex().justify_end().child(
                     Button::new("opt-reset-layout-btn")
@@ -4594,7 +5105,7 @@ impl RdiffApp {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("当前合并结果包含手动选择或编辑，继续将重置这些修改。是否继续？"),
+                    .child("当前合并结果包含手动选择或编辑，继续将执行该操作，可能改变或重置这些修改。是否继续？"),
             )
             .child(
                 h_flex()
@@ -4688,6 +5199,148 @@ impl RdiffApp {
             .into_any_element()
     }
 
+    fn render_find_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let count = format!(
+            "{}/{}",
+            self.find_index.map(|index| index + 1).unwrap_or(0),
+            self.find_hits.len()
+        );
+        h_flex()
+            .h(px(36.))
+            .flex_none()
+            .px_3()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted)
+            .child(div().text_xs().child("查找"))
+            .child(Input::new(&self.find_input).w(px(240.)))
+            .child(
+                Button::new("find-case-btn")
+                    .small()
+                    .label("Aa")
+                    .toggled(self.find_case)
+                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_find_case(cx))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(count),
+            )
+            .child(
+                Button::new("find-prev-btn")
+                    .small()
+                    .label("上一个")
+                    .on_click(cx.listener(|this, _, _window, cx| this.find_next(-1, cx))),
+            )
+            .child(
+                Button::new("find-next-btn")
+                    .small()
+                    .label("下一个")
+                    .on_click(cx.listener(|this, _, _window, cx| this.find_next(1, cx))),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("find-close-btn")
+                    .small()
+                    .label("关闭")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn open_stats(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        self.modal = Some(Modal::Stats);
+        cx.notify();
+    }
+
+    fn render_stats_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let stats = crate::stats::compute_stats(&self.session, &self.model);
+        let roles = ["A", "B", "C"];
+        let mut panel = v_flex()
+            .w(px(540.))
+            .gap_2()
+            .p_4()
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(div().text_sm().font_medium().child("统计"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "对齐行 {} · 差异行 {}",
+                        self.model.rows.len(),
+                        stats.changed_rows
+                    )),
+            );
+        for (idx, input) in stats.inputs.iter().enumerate() {
+            panel = panel.child(div().text_xs().child(format!(
+                "{}：{} 行 · {} 字节 · {} · 行尾 {}",
+                roles.get(idx).copied().unwrap_or("?"),
+                input.lines,
+                input.bytes,
+                input.encoding,
+                input.line_ending
+            )));
+        }
+        if stats.binary {
+            panel = panel.child(div().text_xs().child(format!(
+                "二进制：是 · 全部字节相同：{}",
+                if stats.binary_all_equal == Some(true) {
+                    "是"
+                } else {
+                    "否"
+                }
+            )));
+        }
+        let pairs: Vec<String> = stats
+            .pairwise_equal
+            .iter()
+            .map(|(a, b, equal)| {
+                format!(
+                    "{}↔{}: {}",
+                    roles.get(*a).copied().unwrap_or("?"),
+                    roles.get(*b).copied().unwrap_or("?"),
+                    if *equal { "相同" } else { "不同" }
+                )
+            })
+            .collect();
+        if !pairs.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .child(format!("输入比较：{}", pairs.join(" · "))),
+            );
+        }
+        if stats.conflict_total > 0 || self.is_merge() {
+            panel = panel.child(div().text_xs().child(format!(
+                "冲突组 {} · 已解决 {} · 未解决 {} · 空白冲突 {}",
+                stats.conflict_total, stats.solved, stats.unsolved, stats.whitespace_conflicts
+            )));
+        }
+        panel
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("stats-close-btn")
+                        .small()
+                        .label("关闭")
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.modal = None;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .into_any_element()
+    }
+
     fn render_modal(&mut self, modal: Modal, cx: &mut Context<Self>) -> AnyElement {
         let panel = match modal {
             Modal::Options => self.render_options_modal(cx),
@@ -4695,6 +5348,7 @@ impl RdiffApp {
             Modal::CloseConfirm => self.render_close_confirm(cx),
             Modal::ConfirmModified(_) => self.render_confirm_modified(cx),
             Modal::ConfirmLineEnding { path, .. } => self.render_line_ending_confirm(path, cx),
+            Modal::Stats => self.render_stats_modal(cx),
         };
         modal_overlay(cx).child(panel).into_any_element()
     }
@@ -4772,11 +5426,18 @@ impl RdiffApp {
             )
             .on_action(cx.listener(|this, _: &FirstDelta, _window, cx| this.jump_first_delta(cx)))
             .on_action(cx.listener(|this, _: &LastDelta, _window, cx| this.jump_last_delta(cx)))
+            .on_action(cx.listener(|this, _: &OpenFind, window, cx| this.open_find(window, cx)))
+            .on_action(cx.listener(|this, _: &FindNext, _window, cx| this.find_next(1, cx)))
+            .on_action(cx.listener(|this, _: &FindPrev, _window, cx| this.find_next(-1, cx)))
+            .on_action(cx.listener(|this, _: &PrintHtml, window, cx| this.export_html(window, cx)))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.handle_drop(paths, window, cx)
             }))
             .child(self.render_title_bar(cx))
             .child(self.render_command_bar(window, cx));
+        if self.find_open {
+            root = root.child(self.render_find_bar(cx));
+        }
         if self.is_merge() {
             root = root.child(self.render_merge_bar(cx));
         }
@@ -5809,6 +6470,29 @@ mod tests {
                 assert!(app.output_metrics.borrow().metrics.row_height(0) > ROW_HEIGHT);
                 assert!(app.output_metrics.borrow().metrics.total_height() > 0.0);
             });
+            // Overview ticks and hit testing follow the same variable row
+            // heights as the panes: row 1 starts after row 0's wrapped height.
+            let (overview_bounds, overview_y) = app.read_with(cx, |app, _| {
+                let bounds = app.overview_bounds.borrow().expect("overview painted");
+                let store = app.input_metrics.borrow();
+                let ratio =
+                    (store.metrics.row_top(1) + ROW_HEIGHT * 0.5) / store.metrics.total_height();
+                (
+                    bounds,
+                    bounds.origin.y + px(bounds.size.height.as_f32() * ratio),
+                )
+            });
+            window.drag(
+                gpui_kit::point(overview_bounds.origin.x + px(4.), overview_y),
+                gpui_kit::point(overview_bounds.origin.x + px(4.), overview_y),
+                cx,
+            );
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.current_row, 1,
+                    "overview click maps pixels through wrapped row heights"
+                );
+            });
             // Clicking the second visual segment of row 0 still selects row 0;
             // clicking row 1 selects row 1 using accumulated variable heights.
             let bounds = app.read_with(cx, |app, _| app.input_bounds.borrow()[0].unwrap());
@@ -6158,6 +6842,315 @@ mod tests {
             app.read_with(cx, |app, _| assert_eq!(app.current_row, 4));
             window.click("current-delta-btn", cx);
             app.read_with(cx, |app, _| assert_eq!(app.current_row, 5));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn find_bar_searches_navigates_case_and_clears_highlights(cx: &mut TestAppContext) {
+        let mut session = file_session(&[
+            ("base.txt", "alpha keep\nbeta\ngamma alpha\n"),
+            ("local.txt", "alpha keep\nbeta changed\ngamma alpha\n"),
+            ("remote.txt", "alpha keep\nbeta\ngamma alpha\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-f", cx);
+            app.read_with(cx, |app, _| assert!(app.find_open));
+            window.input("alpha", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.find_pattern, "alpha");
+                assert!(!app.find_hits.is_empty());
+                assert_eq!(app.find_index, Some(0));
+                assert_eq!(app.current_row, 0);
+                assert!(!app.find_side_matches[0].is_empty());
+                assert!(!app.find_output_matches.is_empty());
+            });
+            let total = app.read_with(cx, |app, _| app.find_hits.len());
+            window.press("f3", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.find_index, Some(1)));
+            window.press("shift-f3", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.find_index, Some(0)));
+            window.click("find-next-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.find_index, Some(1)));
+            // Wrap around via prev from index 0.
+            window.click("find-prev-btn", cx);
+            window.click("find-prev-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.find_index, Some(total - 1));
+            });
+            window.press("f3", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.find_index, Some(0)));
+
+            // Case sensitivity toggle: uppercase BETA only matches when Aa is off.
+            window.press("ctrl-f", cx);
+            app.update(cx, |app, cx| {
+                app.find_input
+                    .update(cx, |state, cx| state.set_value("BETA", window, cx));
+            });
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.find_hits.is_empty(), "case-insensitive by default");
+            });
+            window.click("find-case-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.find_case);
+                assert!(app.find_hits.is_empty());
+                assert_eq!(app.find_index, None);
+            });
+            window.click("find-case-btn", cx);
+            app.read_with(cx, |app, _| assert!(!app.find_hits.is_empty()));
+
+            window.click("find-close-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.find_open);
+                assert!(app.find_hits.is_empty());
+                assert!(app.find_side_matches[0].is_empty());
+                assert!(app.find_output_matches.is_empty());
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn split_and_join_diff_groups_with_confirm_and_save_gate(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rdiff-ui-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.txt");
+        let mut session = file_session(&[
+            ("base.txt", "a\nb\nc\n"),
+            ("local.txt", "A\nB\nC\n"),
+            ("remote.txt", "a\nb\nc\n"),
+        ]);
+        session.merge = true;
+        session.output = Some(out.clone());
+        session.compute(&[]).unwrap();
+        let (handle, app, saved_ok) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |app, cx| {
+                app.select_row(0, false, cx);
+                app.select_row(1, true, cx);
+            });
+            window.click("split-diff-btn", cx);
+            app.read_with(cx, |app, _| {
+                let doc = app.session.doc.as_ref().unwrap();
+                assert_eq!(doc.groups.len(), 2);
+                assert_eq!(doc.output_lines().unwrap(), vec!["A", "B", "C"]);
+                assert!(app.toast.as_deref().unwrap_or("").contains("拆分"));
+            });
+            // Select across both groups and join: manual changes require confirm.
+            app.update(cx, |app, cx| {
+                app.select_row(0, false, cx);
+                app.select_row(2, true, cx);
+            });
+            window.click("join-diff-btn", cx);
+            assert!(window.try_find("confirm-continue-btn").is_some());
+            window.click("confirm-continue-btn", cx);
+            app.read_with(cx, |app, _| {
+                let doc = app.session.doc.as_ref().unwrap();
+                assert_eq!(doc.groups.len(), 1);
+                assert_eq!(doc.unsolved_conflicts(), 1);
+                assert!(doc.output_lines().is_err());
+            });
+            window.press("ctrl-s", cx);
+            assert!(!saved_ok.get());
+            assert!(!out.exists());
+            // Resolve the merged conflict by choosing B, then save.
+            window.press("alt-2", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.session.doc.as_ref().unwrap().output_lines().unwrap(),
+                    vec!["A", "B", "C"]
+                );
+            });
+            window.press("ctrl-s", cx);
+            assert!(saved_ok.get());
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "A\nB\nC\n");
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn auto_copy_selection_input_and_output(cx: &mut TestAppContext) {
+        // Input selection auto-copy with role labels.
+        let mut session = file_session(&[
+            ("a.txt", "a0\na1\n"),
+            ("b.txt", "b0\nb1\n"),
+            ("c.txt", "c0\nc1\n"),
+        ]);
+        session.compute(&[]).unwrap();
+        let settings = Settings {
+            auto_copy_selection: true,
+            ..Settings::default()
+        };
+        let (handle, app, _saved) = open_app(cx, session, settings.clone());
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |app, cx| app.select_row(0, false, cx));
+            app.update(cx, |app, cx| app.select_row(1, true, cx));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("A:\na0\na1\n\nB:\nb0\nb1\n\nC:\nc0\nc1".to_owned())
+            );
+            // Repeating the same selection does not touch the clipboard again.
+            cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()));
+            app.update(cx, |app, cx| app.select_row(1, true, cx));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("sentinel".to_owned())
+            );
+        })
+        .unwrap();
+
+        // Output editor selection auto-copy.
+        let mut session = file_session(&[
+            ("base.txt", "one\ntwo\nthree\n"),
+            ("local.txt", "ONE\ntwo\nthree\n"),
+            ("remote.txt", "one\ntwo\nthree\n"),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, settings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("f2", cx);
+            window.press("home", cx);
+            window.press("shift-right", cx);
+            window.press("shift-right", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("ON".to_owned())
+            );
+            cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()));
+            window.press("shift-right", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("ONE".to_owned())
+            );
+            app.read_with(cx, |app, _| {
+                assert_eq!(
+                    app.last_auto_copy_output,
+                    app.editor.selection_bounds().into()
+                );
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn options_overview_stats_and_backup_save(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rdiff-ui-s6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("merged.txt");
+        std::fs::write(&out, "old output\n").unwrap();
+        let mut session = file_session(&[
+            ("base.txt", "a\nb\n"),
+            ("local.txt", "A\nb\n"),
+            ("remote.txt", "a\nb\n"),
+        ]);
+        session.merge = true;
+        session.output = Some(out.clone());
+        session.compute(&[]).unwrap();
+        let (handle, app, saved_ok) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("print-btn").is_some(),
+                "HTML export button is available"
+            );
+            // Options: overview modes, backup and auto-copy toggles.
+            window.click("options-btn", cx);
+            window.click("opt-overview-ab", cx);
+            window.click("opt-autocopy-btn", cx);
+            window.click("opt-backup-btn", cx);
+            window.click("opt-backup-btn", cx);
+            window.click("options-close-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.overview_mode, OverviewMode::Ab);
+                assert!(app.settings.auto_copy_selection);
+                assert!(app.settings.create_backup_files, "toggled twice");
+            });
+            window.click("options-btn", cx);
+            window.click("opt-overview-normal", cx);
+            window.click("options-close-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.overview_mode, OverviewMode::Normal);
+            });
+
+            // Saving over an existing output creates <out>.orig when enabled.
+            window.click("save-btn", cx);
+            assert!(saved_ok.get());
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "A\nb\n");
+            assert_eq!(
+                std::fs::read_to_string(crate::engine::backup_output_path(&out)).unwrap(),
+                "old output\n"
+            );
+
+            // Stats modal opens and closes.
+            window.click("stats-btn", cx);
+            assert!(window.try_find("stats-close-btn").is_some());
+            app.read_with(cx, |app, _| {
+                assert!(matches!(app.modal, Some(Modal::Stats)));
+            });
+            window.click("stats-close-btn", cx);
+            app.read_with(cx, |app, _| assert!(app.modal.is_none()));
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn binary_session_stats_modal_opens(cx: &mut TestAppContext) {
+        let a = rdiff_core::SourceText::from_bytes(None, b"abc\0def".to_vec());
+        let b = rdiff_core::SourceText::from_bytes(None, b"abc\0def".to_vec());
+        let mut session = Session {
+            inputs: vec![
+                InputSlot {
+                    source: a,
+                    origin: crate::session::InputOrigin::Memory {
+                        name: "a.bin".to_owned(),
+                    },
+                    encoding_manual: false,
+                },
+                InputSlot {
+                    source: b,
+                    origin: crate::session::InputOrigin::Memory {
+                        name: "b.bin".to_owned(),
+                    },
+                    encoding_manual: false,
+                },
+            ],
+            ..Session::empty()
+        };
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("stats-btn", cx);
+            assert!(window.try_find("stats-close-btn").is_some());
+            let stats = app.read_with(cx, |app, _| {
+                crate::stats::compute_stats(&app.session, &app.model)
+            });
+            assert!(stats.binary);
+            assert_eq!(stats.binary_all_equal, Some(true));
+            window.click("stats-close-btn", cx);
+            app.read_with(cx, |app, _| assert!(app.modal.is_none()));
         })
         .unwrap();
     }

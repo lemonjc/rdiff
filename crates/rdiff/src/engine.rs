@@ -50,8 +50,32 @@ pub fn apply_auto_merges(session: &mut Session, settings: &Settings) -> Result<(
     Ok(())
 }
 
-/// Write serialized merge output to `path`.
-pub fn write_output(path: &Path, session: &Session) -> Result<(), String> {
+/// `<output>.orig` backup path used before overwriting an existing file.
+pub fn backup_output_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".orig");
+    std::path::PathBuf::from(name)
+}
+
+fn backup_existing_output(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let backup = backup_output_path(path);
+    std::fs::copy(path, &backup).map(|_| ()).map_err(|err| {
+        format!(
+            "备份 {} 到 {} 失败: {err}",
+            path.display(),
+            backup.display()
+        )
+    })
+}
+
+/// Serialize the merge output and write it to `path`. When
+/// `create_backup` is true and `path` already exists, the previous file is
+/// copied to `<path>.orig` first (overwriting an older backup); a failed
+/// backup aborts the save without touching the target.
+pub fn write_output(path: &Path, session: &Session, create_backup: bool) -> Result<(), String> {
     let doc = session
         .doc
         .as_ref()
@@ -69,12 +93,19 @@ pub fn write_output(path: &Path, session: &Session) -> Result<(), String> {
         session.output_settings.encoding,
         session.output_settings.bom,
     );
+    if create_backup {
+        backup_existing_output(path)?;
+    }
     std::fs::write(path, bytes).map_err(|err| format!("写入 {} 失败: {err}", path.display()))
 }
 
 /// Headless `--auto` handling. Returns `Ok(Some(exit_code))` when handled
 /// without a window, `Ok(None)` when conflicts remain and the GUI must open.
-pub fn try_auto_save(session: &Session, cli: &Cli) -> Result<Option<i32>, String> {
+pub fn try_auto_save(
+    session: &Session,
+    cli: &Cli,
+    settings: &Settings,
+) -> Result<Option<i32>, String> {
     if !cli.auto {
         return Ok(None);
     }
@@ -87,6 +118,9 @@ pub fn try_auto_save(session: &Session, cli: &Cli) -> Result<Option<i32>, String
     if session.is_binary {
         return match session.binary_copy_source {
             Some(index) => {
+                if settings.create_backup_files {
+                    backup_existing_output(output)?;
+                }
                 std::fs::write(output, &session.inputs[index].source.raw)
                     .map_err(|err| format!("写入 {} 失败: {err}", output.display()))?;
                 Ok(Some(0))
@@ -103,7 +137,7 @@ pub fn try_auto_save(session: &Session, cli: &Cli) -> Result<Option<i32>, String
     if doc.unsolved_conflicts() > 0 {
         return Ok(None);
     }
-    write_output(output, session)?;
+    write_output(output, session, settings.create_backup_files)?;
     Ok(Some(0))
 }
 
@@ -155,7 +189,7 @@ mod tests {
             remote.to_str().unwrap(),
         ]);
         let session = open_session(&cli, &Settings::default()).unwrap();
-        let result = try_auto_save(&session, &cli).unwrap();
+        let result = try_auto_save(&session, &cli, &Settings::default()).unwrap();
         assert_eq!(result, Some(0));
         assert_eq!(
             std::fs::read_to_string(&out).unwrap(),
@@ -180,7 +214,7 @@ mod tests {
             remote.to_str().unwrap(),
         ]);
         let session = open_session(&cli, &Settings::default()).unwrap();
-        let result = try_auto_save(&session, &cli).unwrap();
+        let result = try_auto_save(&session, &cli, &Settings::default()).unwrap();
         assert_eq!(result, None);
         assert!(!out.exists());
         assert_eq!(session.doc.as_ref().unwrap().unsolved_conflicts(), 1);
@@ -205,9 +239,21 @@ mod tests {
         let session = open_session(&cli, &Settings::default()).unwrap();
         assert!(session.is_binary);
         assert!(session.binary_copy_source.is_some());
-        let result = try_auto_save(&session, &cli).unwrap();
+        let result = try_auto_save(&session, &cli, &Settings::default()).unwrap();
         assert_eq!(result, Some(0));
         assert_eq!(std::fs::read(&out).unwrap(), b"abc\0def");
+
+        // Overwriting an existing binary output follows the same .orig rule.
+        std::fs::write(&out, b"old binary").unwrap();
+        assert_eq!(
+            try_auto_save(&session, &cli, &Settings::default()).unwrap(),
+            Some(0)
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"abc\0def");
+        assert_eq!(
+            std::fs::read(backup_output_path(&out)).unwrap(),
+            b"old binary"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -225,7 +271,7 @@ mod tests {
             b.to_str().unwrap(),
         ]);
         let session = open_session(&cli, &Settings::default()).unwrap();
-        assert!(try_auto_save(&session, &cli).is_err());
+        assert!(try_auto_save(&session, &cli, &Settings::default()).is_err());
         assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -246,7 +292,10 @@ mod tests {
             remote.to_str().unwrap(),
         ]);
         let session = open_session(&cli, &Settings::default()).unwrap();
-        assert_eq!(try_auto_save(&session, &cli).unwrap(), Some(0));
+        assert_eq!(
+            try_auto_save(&session, &cli, &Settings::default()).unwrap(),
+            Some(0)
+        );
         assert_eq!(std::fs::read(&out).unwrap(), b"a\r\nB\r\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -274,7 +323,10 @@ mod tests {
         ]);
         let session = open_session(&cli, &settings).unwrap();
         assert_eq!(session.doc.as_ref().unwrap().unsolved_conflicts(), 0);
-        assert_eq!(try_auto_save(&session, &cli).unwrap(), Some(0));
+        assert_eq!(
+            try_auto_save(&session, &cli, &Settings::default()).unwrap(),
+            Some(0)
+        );
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "$Id: 3 $\nkeep\n");
 
         // --qall disables startup auto merge.
@@ -313,7 +365,10 @@ mod tests {
         ]);
         let session = open_session(&cli, &settings).unwrap();
         assert_eq!(session.doc.as_ref().unwrap().unsolved_conflicts(), 0);
-        assert_eq!(try_auto_save(&session, &cli).unwrap(), Some(0));
+        assert_eq!(
+            try_auto_save(&session, &cli, &Settings::default()).unwrap(),
+            Some(0)
+        );
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "x   =   1;\n");
 
         let cli_qall = run_cli(&[
@@ -349,7 +404,10 @@ mod tests {
         ]);
         let session = open_session(&cli, &settings).unwrap();
         assert_eq!(session.doc.as_ref().unwrap().unsolved_conflicts(), 0);
-        assert_eq!(try_auto_save(&session, &cli).unwrap(), Some(0));
+        assert_eq!(
+            try_auto_save(&session, &cli, &Settings::default()).unwrap(),
+            Some(0)
+        );
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "a b\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -425,7 +483,10 @@ mod tests {
         assert_eq!(session.output_settings.line_ending, LineEnding::Lf);
         assert!(session.line_ending_prompt_needed());
         // Headless --auto cannot prompt: writes with the default line ending.
-        assert_eq!(try_auto_save(&session, &cli).unwrap(), Some(0));
+        assert_eq!(
+            try_auto_save(&session, &cli, &Settings::default()).unwrap(),
+            Some(0)
+        );
         assert_eq!(std::fs::read(&out).unwrap(), b"a\nB\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -454,7 +515,7 @@ mod tests {
         session.output_line_ending_choice = LineEndingChoice::CrLf;
         session.refresh_output_settings();
         assert!(!session.output_settings.bom);
-        write_output(&out, &session).unwrap();
+        write_output(&out, &session, false).unwrap();
         let expected: Vec<u8> = "x\r\nY\r\n"
             .encode_utf16()
             .flat_map(|unit| unit.to_le_bytes())
@@ -486,7 +547,7 @@ mod tests {
         session.refresh_output_settings();
         assert_eq!(session.output_settings.encoding, TextEncoding::Utf16Le);
         assert!(session.output_settings.bom);
-        write_output(&out, &session).unwrap();
+        write_output(&out, &session, false).unwrap();
         let bytes = std::fs::read(&out).unwrap();
         assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
         assert_eq!(
@@ -497,6 +558,90 @@ mod tests {
                 .flat_map(|u| u.to_le_bytes())
                 .collect::<Vec<_>>()
                 .as_slice()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_backup_rules() {
+        let dir = temp_dir("backup");
+        let base = write_file(&dir, "base.txt", "a\nb\n");
+        let local = write_file(&dir, "local.txt", "a\nB\n");
+        let remote = write_file(&dir, "remote.txt", "a\nb\n");
+        let out = dir.join("merged.txt");
+        let cli = run_cli(&[
+            "--auto",
+            "-o",
+            out.to_str().unwrap(),
+            base.to_str().unwrap(),
+            local.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ]);
+        let settings = Settings::default();
+        let session = open_session(&cli, &settings).unwrap();
+        let backup = backup_output_path(&out);
+        assert_eq!(backup, dir.join("merged.txt.orig"));
+
+        // New file: no backup is created.
+        write_output(&out, &session, settings.create_backup_files).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "a\nB\n");
+        assert!(!backup.exists());
+
+        // Existing target: previous content is copied to .orig.
+        std::fs::write(&out, "old content 1\n").unwrap();
+        write_output(&out, &session, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "a\nB\n");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "old content 1\n");
+
+        // Existing .orig is overwritten with the current previous content.
+        std::fs::write(&out, "old content 2\n").unwrap();
+        write_output(&out, &session, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "a\nB\n");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "old content 2\n");
+
+        // Backup failure aborts the save and leaves the target untouched.
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(&out, "keep me\n").unwrap();
+        let err = write_output(&out, &session, true).unwrap_err();
+        assert!(err.contains("备份"), "err: {err}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "keep me\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_save_respects_backup_setting() {
+        let dir = temp_dir("backup-auto");
+        let base = write_file(&dir, "base.txt", "a\nb\n");
+        let local = write_file(&dir, "local.txt", "a\nB\n");
+        let remote = write_file(&dir, "remote.txt", "a\nb\n");
+        let out = dir.join("merged.txt");
+        std::fs::write(&out, "old\n").unwrap();
+        let cli = run_cli(&[
+            "--auto",
+            "-o",
+            out.to_str().unwrap(),
+            base.to_str().unwrap(),
+            local.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ]);
+        let session = open_session(&cli, &Settings::default()).unwrap();
+        let settings = Settings {
+            create_backup_files: false,
+            ..Settings::default()
+        };
+        assert_eq!(try_auto_save(&session, &cli, &settings).unwrap(), Some(0));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "a\nB\n");
+        assert!(!backup_output_path(&out).exists());
+
+        std::fs::write(&out, "old 2\n").unwrap();
+        assert_eq!(
+            try_auto_save(&session, &cli, &Settings::default()).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup_output_path(&out)).unwrap(),
+            "old 2\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
