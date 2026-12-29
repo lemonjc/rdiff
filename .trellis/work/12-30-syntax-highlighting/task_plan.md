@@ -2,7 +2,7 @@
 
 ## 当前状态与下一步
 
-- **状态**：计划完成，尚未实施（plan_only）；下一步等待“按计划实施”授权。
+- **状态**：已完成（代码提交 `43028b65ad`；验证与截图证据见 [progress.md](progress.md)）。阶段 1–3、R1–R6 全部完成，文档与真实窗口验收已记录。
 - **目标**：为输入窗格（A/B/C）与合并输出编辑器增加常见语言语法高亮；自动识别为主、支持手动覆盖语言；主题匹配的亮/暗语义色板；导出的 HTML 同步包含语法着色。
 - **已定决策**：用户确认三项取舍——`auto-manual`（自动识别 + 每窗格手动选择）、`include`（HTML 导出包含语法高亮）、`theme-matched`（内置亮/暗语义色板，不新增语法颜色设置项）。技术路线采用 `syntect 5.3 + two-face`，不采用 tree-sitter。
 - **首个可用入口**：打开任意已有语法支持的源文件（例如 `.rs`、`.py`、`.ts`、`.c`），输入窗格立即按语言着色；合并输出编辑器与 HTML 导出使用同一语义色板。
@@ -34,12 +34,12 @@
 
 | 请求 | 工作与可验证证据 | 当前状态 |
 | --- | --- | --- |
-| R1 · 常见语言识别与手动覆盖 | 自动检测覆盖常见扩展名/特殊文件名/shebang（Rust、C/C++、C#、Java、JS/TS/TSX、Python、Go、Ruby、PHP、SQL、Shell、HTML、CSS/SCSS、JSON、YAML、TOML、XML、Markdown、Lua、Kotlin、Swift、Zig、Proto、GraphQL、Makefile、Dockerfile、CMake 等）；未知/二进制→纯文本。窗格头语言图标菜单可搜索、显示当前/自动识别项、选中态清晰；选择立即重绘并用覆盖语言生成 spans；替换/清空输入槽清除对应覆盖；输出 auto 优先输出文件名，其次首个非纯文本输入语言。 | 待实施 |
-| R2 · 绘制叠加与多行正确性 | 输入三窗格 + 合并输出行显示语法前景色；fine diff 背景、当前行/冲突/差异底色、查找高亮、选区、折行、可见空白、水平滚动全部保留且可读；多行块注释/三引号字符串延续到后续行，关闭后恢复正常；未解决占位/缺失行/二进制保持原样式。 | 待实施 |
-| R3 · 主题、设置与开关 | 亮/暗主题立即切换语法色板且不重新解析；色板与现有自定义差异颜色协调；选项弹层与设置编辑页开关可即时关闭/开启；`--cs SyntaxHighlight=false`、配置持久化、恢复默认、中英文词典测试通过。 | 待实施 |
-| R4 · HTML 导出 | `Ctrl+P` / 导出文件生成的 HTML 含语法颜色 CSS class、转义保持正确（`<script>`/`&` 等不被注入）、输出列也高亮、`fine` 与语法颜色可叠加；现有两栏/三栏/合并/缺失行断言继续通过。 | 待实施 |
-| R5 · 性能与缓存 | 连续 `render_frame` 不重复解析；输入加载/语言变更只计算一次；输出编辑触发带版本的后台/去抖重算并丢弃过期结果；大文件或超长行不会阻塞滚动/输入；测试覆盖缓存复用与过期结果丢弃。 | 待实施 |
-| R6 · 回归与体验验收 | `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；真实窗口（亮/暗、中/英、1000×640）截图确认颜色可读、无溢出/裁切；更新 README/architecture/progress。 | 待实施 |
+| R1 · 常见语言识别与手动覆盖 | 自动检测覆盖常见扩展名/特殊文件名/shebang（Rust、C/C++、C#、Java、JS/TS/TSX、Python、Go、Ruby、PHP、SQL、Shell、HTML、CSS/SCSS、JSON、YAML、TOML、XML、Markdown、Lua、Kotlin、Swift、Zig、Proto、GraphQL、Makefile、Dockerfile、CMake 等）；未知/二进制→纯文本。窗格头语言图标菜单可搜索、显示当前/自动识别项、选中态清晰；选择立即重绘并用覆盖语言生成 spans；替换/清空输入槽清除对应覆盖；输出 auto 优先输出文件名，其次首个非纯文本输入语言。 | 已完成，见 [progress.md](progress.md) |
+| R2 · 绘制叠加与多行正确性 | 输入三窗格 + 合并输出行显示语法前景色；fine diff 背景、当前行/冲突/差异底色、查找高亮、选区、折行、可见空白、水平滚动全部保留且可读；多行块注释/三引号字符串延续到后续行，关闭后恢复正常；未解决占位/缺失行/二进制保持原样式。 | 已完成，见 [progress.md](progress.md) |
+| R3 · 主题、设置与开关 | 亮/暗主题立即切换语法色板且不重新解析；色板与现有自定义差异颜色协调；选项弹层与设置编辑页开关可即时关闭/开启；`--cs SyntaxHighlight=false`、配置持久化、恢复默认、中英文词典测试通过。 | 已完成，见 [progress.md](progress.md) |
+| R4 · HTML 导出 | `Ctrl+P` / 导出文件生成的 HTML 含语法颜色 CSS class、转义保持正确（`<script>`/`&` 等不被注入）、输出列也高亮、`fine` 与语法颜色可叠加；现有两栏/三栏/合并/缺失行断言继续通过。 | 已完成，见 [progress.md](progress.md) |
+| R5 · 性能与缓存 | 连续 `render_frame` 不重复解析；输入加载/语言变更只计算一次；输出编辑触发带版本的后台/去抖重算并丢弃过期结果；大文件或超长行不会阻塞滚动/输入；测试覆盖缓存复用与过期结果丢弃。 | 已完成，见 [progress.md](progress.md) |
+| R6 · 回归与体验验收 | `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；真实窗口（亮/暗、中/英、1000×640）截图确认颜色可读、无溢出/裁切；更新 README/architecture/progress。 | 已完成，见 [progress.md](progress.md) |
 
 ## 推荐实施路线
 

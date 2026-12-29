@@ -583,4 +583,24 @@ mod tests {
         assert!(content.contains("rdiff"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn write_html_report_includes_syntax_classes() {
+        let dir = std::env::temp_dir().join(format!("rdiff-export-syn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Session {
+            inputs: vec![
+                file_slot("a.rs", "fn main() { let x = \"ok\"; }\n"),
+                file_slot("b.rs", "fn main() { let x = \"no\"; }\n"),
+            ],
+            ..Session::empty()
+        };
+        s.compute(&[]).unwrap();
+        let path = write_html_report(&s, Some(&dir)).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains(".syn.keyword{color:#a626a4}"));
+        assert!(content.contains("syn keyword"));
+        assert!(content.contains("syn string"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
