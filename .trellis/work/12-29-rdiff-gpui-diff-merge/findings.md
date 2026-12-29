@@ -63,3 +63,20 @@
 - H2：输出编辑器可复用 gpui-component 多行编辑引擎，或自研成本可控（M2/M3 spike）。
 - H3：`similar` 生成的成对 diff 足以支撑三路对齐与 `--auto` 对照；不足时在 `rdiff-core::diff` 内换 Myers 实现。
 - H4：三遍对齐算法在边界（空文件、无末尾换行、重复行、纯空白行）下保持不变量（M0 性质测试）。
+
+## 实施后的补充（2026-12-29）
+
+- 对齐实现：最终采用“A 轴配对 + A 行间隙内 B/C 插入行用 B–C diff 对齐”（`crates/rdiff-core/src/align.rs::core_three`），而非逐行照搬 KDiff3 的 AB→AC→trim(+BC) 过程。理由：结构更简单、天然保持“每行恰好出现一次且递增”的不变量（随机 200 例测试通过）、对 KDiff3 简单夹具形状（B/C 共享插入、空白差异、空行）与无冲突自动合并输出一致；与 KDiff3 在重复行/复杂移动场景的启发式可能不同（已验证 1 个无冲突三路样例 `--auto -o` 逐字节一致）。
+- 合并分类与选择语义按 KDiff3 `mergeOneLine` / `choose` 复刻：`choose` 为切换式（再次点击取消、清空选择回到冲突、多个来源按点击顺序拼接），`choose_global` 会重置用户编辑（`AllGroups` / `UnsolvedConflicts` / `UnsolvedWhitespaceConflicts`），`set_deltas_to_conflicts` 与 `reset_auto` 对应 KDiff3 的 Unsolve / AutoSolve。
+- 正则自动合并：用 `^(?:pattern)$` 包装复刻 `QRegExp::exactMatch`；缺失侧按空串参与匹配（与 KDiff3 `getString` 返回空串一致）；多行冲突组按首行拆分。
+- GPUI 落地要点（实测 API，供后续维护）：
+  - 对齐窗格/概览/输出窗格全部用 `canvas` + `window.text_system().shape_line(...)` + `ShapedLine::paint(origin, line_height, TextAlign::Left, None, window, cx)` 自绘；字符级高亮通过 `TextRun { background_color: Some(...) }` 实现；`window.with_content_mask(Some(ContentMask { bounds }), ...)` 裁剪滚动/水平偏移内容；`quad(...)` 画背景、占位、来源色条与概览刻度。
+  - 点击/滚轮坐标：canvas 绘制闭包把 `bounds` 与可视行数写入 `Rc<RefCell<...>>` / `Rc<Cell<usize>>`，事件处理器用 `event.position.y` 减 `bounds.origin.y` 除以 `px(ROW_HEIGHT)` 得行号（`Pixels / Pixels -> f32`；`Pixels` 的 f32 字段不可直接访问，使用 `.as_f32()` 或除法）。
+  - 布局：`h_flex()` 默认交叉轴居中，横向并排输入窗格需 `.items_stretch()` 才能撑满高度；`h_flex` 内边距/分隔线配合 `border_r_1`/`border_t_1`。
+  - 合并输出行编辑复用 gpui-component `TextareaState` 弹层：`InputEvent::PressEnter { secondary, .. }` 用于 Ctrl+Enter 提交；Esc 会被 Textarea 自己消费，需在外层遮罩 `.capture_key_down(...)` + `cx.stop_propagation()` 取消；`TextareaState::focus(window, cx)` 聚焦，`value()` 读取内容。
+  - gpui-component 的 `InputState` 自带补全/IME 行为；Windows 中文 IME 会使自动化 SendKeys 的空格被候选窗消费——这是输入法行为，不是应用输入缺陷（文本编辑通过 `doc.edit_line` 验证）。
+  - 主题：`Theme::change(mode, Some(window), cx)`；`cx.theme()` 通过 `ActiveTheme` 获得 `&Theme`（`Deref<Target = ThemeColor>`）；颜色 `Hsla` 可直接传给 `quad`/`bg`/`text_color`，透明底色用 `Hsla { a: ... }` 调整。
+  - 关闭确认：`window.on_window_should_close(cx, |window, cx| bool)` 可拦截关闭；按钮里 `window.remove_window()` 关闭窗口；进程退出码由 `ui::run` 读取共享 `Rc<Cell<bool>>`（保存成功为 true）返回。
+- 环境/测试细节：本机物理屏幕 2880×1800、200% 缩放（逻辑 1440×900），PowerShell 截图与窗口坐标需 `SetProcessDPIAware()`，否则只截到窗口左上角 1/2.25 区域。
+- Git 集成实测：`mergetool` 采用 git 内置 kdiff3 模板（`--auto --L1/--L2/--L3 -o "$MERGED" "$BASE" "$LOCAL" "$REMOTE"`）时 rdiff 窗口正常打开，选择来源并 Ctrl+S、关闭窗口后 git 显示 “All conflicts fixed but you are still merging”（退出码 0 且 `git ls-files -u` 清空）；`difftool` 形态（`--L1/--L2 "$LOCAL" "$REMOTE"`）窗口正常打开/关闭。
+- 未做量化：10k+ 行滚动性能未基准测试（绘制本身按可视行数虚拟化；`InputModel::build` 在每次选择/编辑后克隆 rows，超大文件可再优化为 `Rc` 共享）；`另存为` 对话框未自动点击验证。

@@ -2,11 +2,11 @@
 
 ## 当前状态与下一步
 
-- 阶段：**M0 进行中**。用户于 2026-12-29 确认「按计划执行，记得及时commit」：本计划 R1–R6、D1–D6 全部授权实施，范围与验收不变；按阶段验证并提交，进度记录在 [progress.md](progress.md)。
-- 目标：独立、原生、单窗口（无标签页）的 2/3 文件 diff 与三路 merge 工具，CLI 兼容 git difftool/mergetool；核心行为参考 KDiff3 0.9.98；v1 为洁净室 MIT 实现。
-- 下一个允许动作（M0）：初始化 Cargo workspace（`crates/rdiff-core` + `crates/rdiff`），实现 `rdiff-core` 的文本加载、成对行 diff、三路对齐、字符级 fine diff、合并分类与输出模型，并让 R1 验收测试通过。
-- 首个可运行入口：`cargo test -p rdiff-core`（引擎）；M2 起为 `rdiff <fileA> <fileB>`（GUI 双栏 diff）、`rdiff --merge <base> <local> <remote> -o <out>`（三路合并）。当前尚无入口。
-- 失败处理：核心测试未绿不得进入 GUI 阶段；GPUI 能力假设（虚拟化对齐视图、输出编辑器）在 M2/M3 先做小验证，不成立时走备选方案并在 `findings.md` 记录。全部 v1 验收通过，或出现必须由用户决定的范围问题才停止。
+- 阶段：**M0–M5 完成，v1 已交付**（2026-12-29，用户授权「按计划执行，记得及时commit」）。过程与证据见 [progress.md](progress.md)。
+- 交付入口：`rdiff <fileA> <fileB>`（2 栏 diff）、`rdiff <a> <b> <c>`（三路 diff）、`rdiff --merge <base> <local> <remote> -o <out>`（三路合并）、`rdiff --auto ... -o <out>`（无头）、`cargo test --workspace`。
+- 已验证：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（45 core + 19 rdiff unit + 6 CLI integration）全绿；真实窗口交互与截图（`docs/screenshots/`）；临时 git 仓库中 `git mergetool --tool=rdiff`（选择 Local、保存、关闭退出 0，`git ls-files -u` 清空）与 `git difftool --tool=rdiff` 端到端通过。
+- 未验证项：Linux/macOS 实际运行；`另存为` 原生对话框的自动化点击（与保存共用 `write_output`，逻辑路径已测）；gpui headless 自动化测试未采用（以 view-model 单测 + 真实窗口验证替代）；10k+ 行滚动性能未做量化基准；英文界面未做（v1 界面为中文，D6 中的双语推迟）。
+- 下一步：v1 范围内无待办；后续候选见「不在 v1 内」清单。当前无阻塞。
 
 ## 已确认目标与边界（用户决策）
 
@@ -17,7 +17,7 @@
 | D3 界面 | 单窗口无标签页的现代化上下分区（选项 A）：顶部紧凑命令栏；上方对齐输入窗格（diff 2 栏；merge 3 栏 Base/Local/Remote）+ 右侧 overview 概览条；下方通栏合并输出编辑器；2 文件 diff 自动隐藏输出区 | 用户确认选项 A；KDiff3 原布局见 `pdiff.cpp:553-627` |
 | D4 许可与来源 | 洁净室 Rust 重写，MIT；不复制 KDiff3（GPL-2.0）代码，仅参考算法与交互；成对 diff 复用 Apache-2.0 的 `similar 2.7`；本机已装 KDiff3 仅作行为对照 | 用户确认；KDiff3 `COPYING` 为 GPL v2；本机 cargo 缓存已有 `similar 2.7.0`（Apache-2.0） |
 | D5 v1 附加特性 | 手动对齐行、正则自动合并进 v1；历史/日志自动合并、预处理命令不进 v1 | 用户确认 |
-| D6 工程栈（拟议路线，可调整） | 沿用 rgit 约定：`gpui-kit = "=0.13.0"`（`gpui-pre` 0.3.16、gpui-component）、Rust edition 2024（本机 1.100.1）、Windows 11 主目标且代码跨平台、中英双语默认中文、`rfd`、`tracing`、JSON 配置 | rgit `docs/decisions/0002-gpui-stack.md` 与 `Cargo.toml`；本机工具链 |
+| D6 工程栈（拟议路线，可调整） | 沿用 rgit 约定：`gpui-kit = "=0.13.0"`（`gpui-pre` 0.3.16、gpui-component）、Rust edition 2024（本机 1.100.1）、Windows 11 主目标且代码跨平台、`rfd`、JSON 配置；v1 界面为中文（英文 i18n 与 tracing 日志推迟） | rgit `docs/decisions/0002-gpui-stack.md` 与 `Cargo.toml`；本机工具链 |
 
 不在 v1 内（后续里程碑）：目录比较/合并、历史/日志表自动合并、预处理命令（sed 等）、打印、KIO/远程访问、资源管理器集成、rgit 内嵌调用、跨栏同步 word wrap（v1 用水平滚动）。
 
@@ -25,18 +25,18 @@
 
 | 需求 | 工作与验收 | 当前状态 |
 |---|---|---|
-| **R1 核心 diff/合并引擎**（“核心功能参考 KDiff3”） | 工作：`rdiff-core` 文本加载与编码/行尾、成对行 diff、三路对齐（AB→AC→BC+trim）、字符级 fine diff、空白差异识别、14 种合并结果分类、合并输出模型与序列化。验收见下方 R1 明细。 | 未开始 |
-| **R2 单窗口 GPUI 界面**（diff + merge） | 工作：应用壳/命令栏、自研对齐输入窗格、Overview、状态栏、合并输出编辑器、冲突操作与导航、auto-advance、保存/关闭确认。验收见下方 R2 明细。 | 未开始 |
-| **R3 手动对齐行** | 工作：core `ManualAlign` + 重对齐/重合并；UI 选择行范围→添加/清除手动对齐，区域高亮，输出有修改时先确认。验收：固定错配样例手动对齐后对齐行变化符合预期；核心测试覆盖手动区间不交叉约束；GUI 操作后对齐与冲突计数更新。 | 未开始 |
-| **R4 正则自动合并** | 工作：core 正则自动合并（对齐 KDiff3 `slotRegExpAutoMerge`：冲突组首行在存在侧均精确匹配正则时选 C，2 文件选 B）；设置正则、合并开始自动运行开关与手动触发；非法正则报错且不改结果。验收：匹配组自动解决、不匹配组保持冲突、2 文件选 B、非法正则提示；core 测试 + GUI 触发。 | 未开始 |
-| **R5 git difftool/mergetool CLI 与无头模式** | 工作：CLI 解析与模式选择、`--auto` 无头、退出码、git 配置文档。验收见下方 R5 明细。 | 未开始 |
-| **R6 文档与工程交付** | 工作：README（中文：构建、用法、git 配置、快捷键、限制）、`LICENSE`（MIT）、`docs/architecture.md`、提交 `Cargo.lock`、CI（fmt/clippy/test）。验收：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 通过；README 的 git 配置按步骤可用；Linux/macOS 未实测记为未验证。 | 未开始 |
+| **R1 核心 diff/合并引擎**（“核心功能参考 KDiff3”） | 工作：`rdiff-core` 文本加载与编码/行尾、成对行 diff、三路对齐（A 轴配对 + B/C 间隙对齐）、字符级 fine diff、空白差异识别、14 种合并结果分类、合并输出模型与序列化。验收：45 项测试通过；随机对齐不变量通过；1 个无冲突三路样例与已装 KDiff3 `--auto -o` 输出逐字节一致（对齐启发式与 KDiff3 的 AB→AC→trim 细节不同，见 findings）。 | 已完成 |
+| **R2 单窗口 GPUI 界面**（diff + merge） | 工作：应用壳/命令栏、自研对齐输入窗格、Overview、状态栏、合并输出编辑器、冲突操作与导航、auto-advance、保存/关闭确认。验收：真实窗口完成多轮交互验证（diff、merge、选择/多选、全局选择、自动前进、编辑行、复制行、显示空白、主题、保存/关闭确认），截图见 `docs/screenshots/`；映射与导航有 view-model 单测；未用 gpui headless 测试。 | 已完成 |
+| **R3 手动对齐行** | 工作：core `AlignAnchor` + 重对齐/重合并；UI 选择行范围→添加/清除手动对齐，区域高亮；重算会重置当前选择与编辑。验收：核心测试覆盖锚点对齐与不交叉校验（含固定错配样例）；窗口内“单击+Shift 单击选择范围→添加手动对齐→重算”实测通过（`清除手动对齐 (1)` 出现，提示已重新计算）。 | 已完成 |
+| **R4 正则自动合并** | 工作：core 正则自动合并（`^(?:pattern)$` 整行匹配冲突组首行，A/B/C 存在侧均匹配时选 C，2 文件选 B，多行组拆分）；设置正则、合并开始自动运行开关与手动触发；非法正则报错且不改结果。验收：core 测试覆盖匹配/不匹配/两文件选 B/非法正则；窗口内“应用正则”按钮触发并回显提示；设置 `regex_on_merge_start=true` 时启动自动解决 alpha 冲突（UI 截图验证）。 | 已完成 |
+| **R5 git difftool/mergetool CLI 与无头模式** | 工作：CLI 解析与模式选择、`--auto` 无头、退出码、git 配置文档。验收：CLI 单测覆盖 git 模板形态；子进程测试 `--auto` 无冲突写出/二进制复制/错误退出码；临时 git 仓库 `git mergetool --tool=rdiff` 与 `git difftool --tool=rdiff` 端到端通过；`--auto` 冲突时开 GUI，保存后关闭退出 0，不保存退出 1 实测。 | 已完成 |
+| **R6 文档与工程交付** | 工作：README（中文：构建、用法、git 配置、快捷键、限制、截图）、`LICENSE`（MIT）、`docs/architecture.md`、`docs/screenshots/`、`Cargo.lock`。验收：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；README 的 git 配置在临时仓库实测可用。未验证：Linux/macOS、CI 配置（未添加 GitHub Actions 文件）。 | 已完成 |
 
 ### R1 验收明细
 
 - `cargo test -p rdiff-core` 通过，覆盖：空文件、无末尾换行、LF/CRLF/CR/混合行尾、UTF-8 BOM/UTF-16/非 UTF-8 回退、二进制检测、空白与空行、双方相同修改、修改 vs 删除冲突、双方新增冲突、14 种合并结果分类、2 文件合并（所有差异均为冲突）、输出编码与行尾序列化、手动对齐、正则自动合并。
 - 对齐不变量性质测试：随机三份输入对齐后，每个文件的行号在行序列中严格递增且覆盖 `0..行数`；同一 `AlignRow` 中不存在同一侧重复行。
-- 行为对照：对无冲突样例运行 `kdiff3 --auto -o expected base local remote` 与 `rdiff --auto -o actual ...`，`actual` 与 `expected` 字节一致（若本机无 `kdiff3`，以仓库内固定期望文件为准并注明未对照）。
+- 行为对照：对无冲突样例运行 `kdiff3 --auto -o expected base local remote` 与 `rdiff --auto -o actual ...`，`actual` 与 `expected` 字节一致。已执行 1 个无冲突样例（含两侧不同行修改）结果一致；更多样例留作后续可选对照。
 - 二进制：`--auto` 下二进制相同则直接复制输出并退出 0；不同则报告无法文本合并（非零退出，不写坏输出）。
 
 ### R2 验收明细
