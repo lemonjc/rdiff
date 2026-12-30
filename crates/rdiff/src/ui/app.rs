@@ -286,6 +286,14 @@ enum SettingsTab {
     Recent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitOperation {
+    InstallDiff,
+    UninstallDiff,
+    InstallMerge,
+    UninstallMerge,
+}
+
 const COLOR_KEYS: [&str; 7] = [
     "side_a",
     "side_b",
@@ -9007,25 +9015,45 @@ impl RdiffApp {
         self.refresh_git_status(cx);
     }
 
-    fn install_git_integration(&mut self, cx: &mut Context<Self>) {
+    fn run_git_operation(&mut self, operation: GitOperation, cx: &mut Context<Self>) {
         if self.git_pending {
             return;
         }
-        let executable = match std::env::current_exe() {
-            Ok(path) => path,
-            Err(error) => {
-                let message = error.to_string();
-                self.toast = Some(self.trf("Git 配置失败：%{error}", &[("error", &message)]));
-                cx.notify();
-                return;
+        let executable = if matches!(
+            operation,
+            GitOperation::InstallDiff | GitOperation::InstallMerge
+        ) {
+            match std::env::current_exe() {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    let message = error.to_string();
+                    self.toast = Some(self.trf("Git 配置失败：%{error}", &[("error", &message)]));
+                    cx.notify();
+                    return;
+                }
             }
+        } else {
+            None
         };
         self.git_generation = self.git_generation.wrapping_add(1);
         let generation = self.git_generation;
         self.git_pending = true;
         let backend = self.git_backend.clone();
         let task = cx.background_spawn(async move {
-            backend.install(&executable)?;
+            match operation {
+                GitOperation::InstallDiff => backend.install_diff(
+                    executable
+                        .as_deref()
+                        .ok_or_else(|| "missing executable path".to_owned())?,
+                )?,
+                GitOperation::UninstallDiff => backend.uninstall_diff()?,
+                GitOperation::InstallMerge => backend.install_merge(
+                    executable
+                        .as_deref()
+                        .ok_or_else(|| "missing executable path".to_owned())?,
+                )?,
+                GitOperation::UninstallMerge => backend.uninstall_merge()?,
+            }
             Ok::<_, String>(backend.inspect())
         });
         cx.spawn(async move |weak, cx| {
@@ -9042,47 +9070,12 @@ impl RdiffApp {
                         this.toast = Some(if let Some(error) = status_error {
                             this.trf("Git 配置失败：%{error}", &[("error", &error)])
                         } else {
-                            this.tr("Git 配置已更新")
-                        });
-                    }
-                    Err(error) => {
-                        this.toast = Some(this.trf("Git 配置失败：%{error}", &[("error", &error)]));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn uninstall_git_integration(&mut self, cx: &mut Context<Self>) {
-        if self.git_pending {
-            return;
-        }
-        self.git_generation = self.git_generation.wrapping_add(1);
-        let generation = self.git_generation;
-        self.git_pending = true;
-        let backend = self.git_backend.clone();
-        let task = cx.background_spawn(async move {
-            backend.uninstall()?;
-            Ok::<_, String>(backend.inspect())
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = task.await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.git_generation != generation {
-                    return;
-                }
-                this.git_pending = false;
-                match result {
-                    Ok(status) => {
-                        let status_error = status.error.clone();
-                        this.git_status = Some(status);
-                        this.toast = Some(if let Some(error) = status_error {
-                            this.trf("Git 配置失败：%{error}", &[("error", &error)])
-                        } else {
-                            this.tr("Git 配置已移除")
+                            match operation {
+                                GitOperation::InstallDiff => this.tr("Git diff 配置已更新"),
+                                GitOperation::UninstallDiff => this.tr("Git diff 配置已移除"),
+                                GitOperation::InstallMerge => this.tr("Git merge 配置已更新"),
+                                GitOperation::UninstallMerge => this.tr("Git merge 配置已移除"),
+                            }
                         });
                     }
                     Err(error) => {
@@ -9105,7 +9098,7 @@ impl RdiffApp {
                 .text_color(cx.theme().muted_foreground)
                 .child(translate(
                     language,
-                    "将 rdiff 设为 Git 默认的 difftool 与 mergetool，仅写入 rdiff 相关配置。",
+                    "独立配置 diff 与 merge；只写入所选工具的 rdiff 相关键。",
                 )),
         );
 
@@ -9166,7 +9159,7 @@ impl RdiffApp {
 
         let status = self.git_status.as_ref();
         let git_available = status.map(|item| item.git_available).unwrap_or(false);
-        let pending_label = translate(language, "检测中…");
+        let pending_label = translate(language, "处理中…");
         let not_checked = translate(language, "尚未检测");
         let unavailable = translate(language, "不可用");
         let not_set = translate(language, "未设置");
@@ -9210,7 +9203,9 @@ impl RdiffApp {
             .unwrap_or_else(|_| translate(language, "无法读取当前可执行文件路径"));
         let label_color = cx.theme().muted_foreground;
         let value_color = cx.theme().foreground;
-        let row = |label: String, value: String| {
+        let border_color = cx.theme().border;
+        let card_bg = cx.theme().muted.opacity(0.25);
+        let info_row = |label: String, value: String| {
             h_flex()
                 .gap_2()
                 .items_start()
@@ -9232,96 +9227,187 @@ impl RdiffApp {
                         .child(value),
                 )
         };
-        let mut card = v_flex()
+        let mut info = v_flex()
             .gap_2()
             .p_3()
             .rounded_md()
             .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().muted.opacity(0.25))
-            .child(row(translate(language, "Git 版本"), git_version))
-            .child(row(translate(language, "默认 diff 工具"), diff_tool))
-            .child(row(translate(language, "默认 merge 工具"), merge_tool))
-            .child(row(translate(language, "rdiff diff 命令"), diff_cmd))
-            .child(row(translate(language, "rdiff merge 命令"), merge_cmd))
-            .child(row(
-                "mergetool.rdiff.trustExitCode".to_owned(),
-                trust_exit_code,
-            ))
-            .child(row(translate(language, "可执行文件"), executable_path));
+            .border_color(border_color)
+            .bg(card_bg)
+            .child(info_row(translate(language, "Git 版本"), git_version))
+            .child(info_row(translate(language, "可执行文件"), executable_path));
         if let Some(error) = status.and_then(|item| item.error.clone()) {
-            card = card.child(div().text_xs().text_color(cx.theme().danger).child(error));
+            info = info.child(div().text_xs().text_color(cx.theme().danger).child(error));
         }
-        panel = panel.child(card);
+        panel = panel.child(info);
 
-        let has_rdiff = status
+        let tool_row = |label: String, value: String| {
+            v_flex()
+                .gap_1()
+                .child(div().text_xs().text_color(label_color).child(label))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(value_color)
+                        .truncate()
+                        .child(value),
+                )
+        };
+        let has_diff = status
             .map(|item| {
                 item.diff_ready()
-                    || item.merge_ready()
                     || item.diff_cmd.is_some()
-                    || item.merge_cmd.is_some()
                     || item.default_diff_tool.as_deref() == Some(crate::git_integration::TOOL_NAME)
+            })
+            .unwrap_or(false);
+        let has_merge = status
+            .map(|item| {
+                item.merge_ready()
+                    || item.merge_cmd.is_some()
+                    || item.trust_exit_code
                     || item.default_merge_tool.as_deref() == Some(crate::git_integration::TOOL_NAME)
             })
             .unwrap_or(false);
-        let install_label = if self.git_pending {
-            translate(language, "处理中…")
-        } else {
-            translate(language, "设为 Git diff / merge 工具")
-        };
-        let uninstall_label = translate(language, "移除 rdiff 配置");
-        let refresh_label = translate(language, "刷新状态");
-        let e_install = entity.clone();
-        let e_uninstall = entity.clone();
-        let e_refresh = entity.clone();
+
+        let e_install_diff = entity.clone();
+        let e_uninstall_diff = entity.clone();
+        let e_install_merge = entity.clone();
+        let e_uninstall_merge = entity.clone();
+        let diff_card = v_flex()
+            .flex_1()
+            .min_w(px(0.))
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(border_color)
+            .bg(card_bg)
+            .child(
+                div()
+                    .text_sm()
+                    .font_medium()
+                    .child(translate(language, "Git diff 工具")),
+            )
+            .child(tool_row(translate(language, "默认 diff 工具"), diff_tool))
+            .child(tool_row(translate(language, "rdiff diff 命令"), diff_cmd))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("settings-git-install-diff-btn")
+                            .small()
+                            .primary()
+                            .h(px(28.))
+                            .label(translate(language, "设为 Git diff 工具"))
+                            .disabled(self.git_pending || !git_available)
+                            .on_click(move |_, _window, cx| {
+                                e_install_diff.update(cx, |this, cx| {
+                                    this.run_git_operation(GitOperation::InstallDiff, cx)
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("settings-git-uninstall-diff-btn")
+                            .small()
+                            .ghost()
+                            .h(px(28.))
+                            .label(translate(language, "移除 diff 配置"))
+                            .disabled(self.git_pending || !git_available || !has_diff)
+                            .on_click(move |_, _window, cx| {
+                                e_uninstall_diff.update(cx, |this, cx| {
+                                    this.run_git_operation(GitOperation::UninstallDiff, cx)
+                                });
+                            }),
+                    ),
+            );
+        let merge_card = v_flex()
+            .flex_1()
+            .min_w(px(0.))
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(border_color)
+            .bg(card_bg)
+            .child(
+                div()
+                    .text_sm()
+                    .font_medium()
+                    .child(translate(language, "Git merge 工具")),
+            )
+            .child(tool_row(translate(language, "默认 merge 工具"), merge_tool))
+            .child(tool_row(translate(language, "rdiff merge 命令"), merge_cmd))
+            .child(tool_row(
+                "mergetool.rdiff.trustExitCode".to_owned(),
+                trust_exit_code,
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("settings-git-install-merge-btn")
+                            .small()
+                            .primary()
+                            .h(px(28.))
+                            .label(translate(language, "设为 Git merge 工具"))
+                            .disabled(self.git_pending || !git_available)
+                            .on_click(move |_, _window, cx| {
+                                e_install_merge.update(cx, |this, cx| {
+                                    this.run_git_operation(GitOperation::InstallMerge, cx)
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("settings-git-uninstall-merge-btn")
+                            .small()
+                            .ghost()
+                            .h(px(28.))
+                            .label(translate(language, "移除 merge 配置"))
+                            .disabled(self.git_pending || !git_available || !has_merge)
+                            .on_click(move |_, _window, cx| {
+                                e_uninstall_merge.update(cx, |this, cx| {
+                                    this.run_git_operation(GitOperation::UninstallMerge, cx)
+                                });
+                            }),
+                    ),
+            );
         panel = panel.child(
             h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    Button::new("settings-git-install-btn")
-                        .small()
-                        .primary()
-                        .h(px(28.))
-                        .label(install_label)
-                        .disabled(self.git_pending || !git_available)
-                        .on_click(move |_, _window, cx| {
-                            e_install.update(cx, |this, cx| this.install_git_integration(cx));
-                        }),
-                )
-                .child(
-                    Button::new("settings-git-uninstall-btn")
-                        .small()
-                        .ghost()
-                        .h(px(28.))
-                        .label(uninstall_label)
-                        .disabled(self.git_pending || !git_available || !has_rdiff)
-                        .on_click(move |_, _window, cx| {
-                            e_uninstall.update(cx, |this, cx| this.uninstall_git_integration(cx));
-                        }),
-                )
-                .child(
-                    style::label_button(
-                        "settings-git-refresh-btn",
-                        style::icons::RELOAD,
-                        refresh_label.clone(),
-                        refresh_label,
-                    )
-                    .disabled(self.git_pending)
-                    .on_click(move |_, _window, cx| {
-                        e_refresh.update(cx, |this, cx| this.refresh_git_status(cx));
-                    }),
-                ),
+                .gap_3()
+                .items_stretch()
+                .child(diff_card)
+                .child(merge_card),
         );
-        panel = panel.child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(translate(
-                    language,
-                    "只管理 diff.tool、difftool.rdiff.cmd、merge.tool、mergetool.rdiff.cmd、mergetool.rdiff.trustExitCode；不修改其他工具或提示设置。",
-                )),
+
+        let refresh_label = translate(language, "刷新状态");
+        let e_refresh = entity;
+        let mut actions = h_flex().gap_2().items_center().child(
+            style::label_button(
+                "settings-git-refresh-btn",
+                style::icons::RELOAD,
+                refresh_label.clone(),
+                refresh_label,
+            )
+            .disabled(self.git_pending)
+            .on_click(move |_, _window, cx| {
+                e_refresh.update(cx, |this, cx| this.refresh_git_status(cx));
+            }),
         );
+        if self.git_pending {
+            actions = actions.child(
+                div()
+                    .text_xs()
+                    .text_color(label_color)
+                    .child(pending_label.clone()),
+            );
+        }
+        panel = panel.child(actions);
+        panel = panel.child(div().text_xs().text_color(label_color).child(translate(
+            language,
+            "仅管理 rdiff 相关 Git 键；不修改其他工具或提示设置。",
+        )));
         panel.into_any_element()
     }
 
@@ -12929,7 +13015,35 @@ mod tests {
             app.read_with(cx, |app, _| {
                 assert_eq!(app.git_scope, GitScope::Global);
             });
-            window.click("settings-git-install-btn", cx);
+            window.click("settings-git-install-diff-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.git_pending);
+                let status = app.git_status.as_ref().expect("status loaded");
+                assert!(status.diff_ready());
+                assert!(!status.merge_ready());
+                assert_eq!(status.default_diff_tool.as_deref(), Some("rdiff"));
+                assert_eq!(status.default_merge_tool, None);
+                assert!(
+                    app.toast
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Git diff 配置已更新")
+                );
+            });
+            assert_ne!(
+                window.find("settings-git-uninstall-diff-btn").disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("settings-git-uninstall-merge-btn").disabled(),
+                Some(true)
+            );
+            window.click("settings-git-install-merge-btn", cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -12944,18 +13058,30 @@ mod tests {
                     app.toast
                         .as_deref()
                         .unwrap_or("")
-                        .contains("Git 配置已更新")
-                );
-                assert_eq!(
-                    app.git_backend.inspect().default_diff_tool.as_deref(),
-                    Some("rdiff")
+                        .contains("Git merge 配置已更新")
                 );
             });
-            assert_ne!(
-                window.find("settings-git-uninstall-btn").disabled(),
-                Some(true)
-            );
-            window.click("settings-git-uninstall-btn", cx);
+            window.click("settings-git-uninstall-diff-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.git_pending);
+                let status = app.git_status.as_ref().expect("status loaded");
+                assert!(!status.diff_ready());
+                assert_eq!(status.default_diff_tool, None);
+                assert_eq!(status.diff_cmd, None);
+                assert!(status.merge_ready());
+                assert!(
+                    app.toast
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Git diff 配置已移除")
+                );
+            });
+            window.click("settings-git-uninstall-merge-btn", cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -12972,7 +13098,7 @@ mod tests {
                     app.toast
                         .as_deref()
                         .unwrap_or("")
-                        .contains("Git 配置已移除")
+                        .contains("Git merge 配置已移除")
                 );
                 assert!(matches!(app.modal, Some(Modal::Settings)));
             });
@@ -12996,7 +13122,11 @@ mod tests {
                 assert!(status.error.is_some());
             });
             assert_eq!(
-                window.find("settings-git-install-btn").disabled(),
+                window.find("settings-git-install-diff-btn").disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("settings-git-install-merge-btn").disabled(),
                 Some(true)
             );
         })
@@ -13392,8 +13522,10 @@ mod tests {
                 "settings-tab-recent",
                 "settings-git-scope-global",
                 "settings-git-scope-local",
-                "settings-git-install-btn",
-                "settings-git-uninstall-btn",
+                "settings-git-install-diff-btn",
+                "settings-git-uninstall-diff-btn",
+                "settings-git-install-merge-btn",
+                "settings-git-uninstall-merge-btn",
                 "settings-git-refresh-btn",
             ] {
                 assert!(

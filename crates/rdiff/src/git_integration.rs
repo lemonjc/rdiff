@@ -118,32 +118,54 @@ impl GitConfigBackend {
         status
     }
 
-    pub fn install(&self, executable: &Path) -> Result<(), String> {
+    pub fn install_diff(&self, executable: &Path) -> Result<(), String> {
         let diff_cmd = diff_tool_command(executable);
+        // Write the tool-specific key first so a partial failure does not switch
+        // the user's default diff tool to a missing command.
+        self.set_key(KEY_DIFFTOOL_CMD, &diff_cmd)?;
+        self.set_key(KEY_DIFF_TOOL, TOOL_NAME)?;
+        Ok(())
+    }
+
+    pub fn install_merge(&self, executable: &Path) -> Result<(), String> {
         let merge_cmd = merge_tool_command(executable);
         // Write tool-specific keys first so a partial failure does not switch
-        // the user's default tools to a missing command.
-        self.set_key(KEY_DIFFTOOL_CMD, &diff_cmd)?;
+        // the user's default merge tool to a missing command.
         self.set_key(KEY_MERGETOOL_CMD, &merge_cmd)?;
         self.set_key(KEY_MERGETOOL_TRUST_EXIT_CODE, "true")?;
-        self.set_key(KEY_DIFF_TOOL, TOOL_NAME)?;
         self.set_key(KEY_MERGE_TOOL, TOOL_NAME)?;
         Ok(())
     }
 
-    pub fn uninstall(&self) -> Result<(), String> {
+    #[cfg(test)]
+    pub fn install(&self, executable: &Path) -> Result<(), String> {
+        self.install_diff(executable)?;
+        self.install_merge(executable)
+    }
+
+    pub fn uninstall_diff(&self) -> Result<(), String> {
         let diff_tool = self.get_key(KEY_DIFF_TOOL)?;
-        let merge_tool = self.get_key(KEY_MERGE_TOOL)?;
         self.unset_key(KEY_DIFFTOOL_CMD)?;
-        self.unset_key(KEY_MERGETOOL_CMD)?;
-        self.unset_key(KEY_MERGETOOL_TRUST_EXIT_CODE)?;
         if diff_tool.as_deref() == Some(TOOL_NAME) {
             self.unset_key(KEY_DIFF_TOOL)?;
         }
+        Ok(())
+    }
+
+    pub fn uninstall_merge(&self) -> Result<(), String> {
+        let merge_tool = self.get_key(KEY_MERGE_TOOL)?;
+        self.unset_key(KEY_MERGETOOL_CMD)?;
+        self.unset_key(KEY_MERGETOOL_TRUST_EXIT_CODE)?;
         if merge_tool.as_deref() == Some(TOOL_NAME) {
             self.unset_key(KEY_MERGE_TOOL)?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn uninstall(&self) -> Result<(), String> {
+        self.uninstall_diff()?;
+        self.uninstall_merge()
     }
 
     pub fn detect_repo_root(program: &str, start_dir: &Path) -> Result<PathBuf, String> {
@@ -426,6 +448,41 @@ mod tests {
         );
         // Removing absent keys is a no-op.
         backend.uninstall().unwrap();
+    }
+
+    #[test]
+    fn diff_and_merge_operations_are_independent() {
+        let temp = TempConfig::new("split");
+        let backend = temp.backend();
+        let exe = Path::new("C:/Tools/rdiff/rdiff.exe");
+
+        backend.install_diff(exe).unwrap();
+        let status = backend.inspect();
+        assert!(status.diff_ready());
+        assert!(!status.merge_ready());
+        assert_eq!(status.default_merge_tool, None);
+        assert_eq!(status.merge_cmd, None);
+        assert!(!status.trust_exit_code);
+
+        backend.install_merge(exe).unwrap();
+        let status = backend.inspect();
+        assert!(status.diff_ready());
+        assert!(status.merge_ready());
+
+        backend.uninstall_diff().unwrap();
+        let status = backend.inspect();
+        assert!(!status.diff_ready());
+        assert_eq!(status.default_diff_tool, None);
+        assert_eq!(status.diff_cmd, None);
+        assert!(status.merge_ready());
+
+        backend.uninstall_merge().unwrap();
+        let status = backend.inspect();
+        assert!(!status.diff_ready());
+        assert!(!status.merge_ready());
+        assert_eq!(status.default_merge_tool, None);
+        assert_eq!(status.merge_cmd, None);
+        assert!(!status.trust_exit_code);
     }
 
     #[test]
