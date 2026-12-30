@@ -29,6 +29,7 @@ use gpui_kit::{
 use rdiff_core::{AlignAnchor, GlobalScope, GroupKind, Side, TextEncoding, validate_anchors};
 
 use crate::editor::{EditorError, EditorPos, OutputEditor, clamp_col};
+use crate::git_integration::{GitConfigBackend, GitIntegrationStatus, GitScope, GitTarget};
 use crate::row_metrics::{InputWrapStore, OutputWrapStore};
 use crate::search::{OutputRowMatches, SearchHit, SearchTarget, SideRowMatches};
 use crate::session::{InputOrigin, InputSlot, LineEndingChoice, OutputEncodingChoice, Session};
@@ -280,6 +281,7 @@ enum SettingsTab {
     Appearance,
     Editor,
     DiffMerge,
+    Git,
     Shortcuts,
     Recent,
 }
@@ -599,6 +601,12 @@ pub struct RdiffApp {
     editor: OutputEditor,
     modal: Option<Modal>,
     open_modal: Option<OpenState>,
+    git_scope: GitScope,
+    git_repo_root: Option<PathBuf>,
+    git_backend: GitConfigBackend,
+    git_status: Option<GitIntegrationStatus>,
+    git_pending: bool,
+    git_generation: u64,
     toast: Option<String>,
     saved_ok: Rc<Cell<bool>>,
 }
@@ -895,6 +903,12 @@ impl RdiffApp {
             editor: OutputEditor::new(),
             modal: None,
             open_modal: None,
+            git_scope: GitScope::Global,
+            git_repo_root: None,
+            git_backend: GitConfigBackend::global(),
+            git_status: None,
+            git_pending: false,
+            git_generation: 0,
             toast: None,
             saved_ok,
         };
@@ -8234,6 +8248,9 @@ impl RdiffApp {
             .on_click(cx.listener(move |this, _, _window, cx| {
                 this.settings_tab = tab;
                 this.capturing_shortcut = None;
+                if tab == SettingsTab::Git {
+                    this.refresh_git_status(cx);
+                }
                 cx.notify();
             }))
             .into_any_element()
@@ -8260,6 +8277,7 @@ impl RdiffApp {
                 translate(&language, "差异与合并"),
                 cx,
             ),
+            self.settings_tab_button(SettingsTab::Git, "settings-tab-git", "Git".to_owned(), cx),
             self.settings_tab_button(
                 SettingsTab::Shortcuts,
                 "settings-tab-shortcuts",
@@ -8278,6 +8296,7 @@ impl RdiffApp {
             SettingsTab::Appearance => self.render_settings_appearance(&language, cx),
             SettingsTab::Editor => self.render_settings_editor(&language, cx),
             SettingsTab::DiffMerge => self.render_settings_merge(&language, cx),
+            SettingsTab::Git => self.render_settings_git(&language, cx),
             SettingsTab::Shortcuts => self.render_settings_shortcuts(&language, cx),
             SettingsTab::Recent => self.render_settings_recent(&language, cx),
         };
@@ -8897,6 +8916,412 @@ impl RdiffApp {
                 });
             },
         ));
+        panel.into_any_element()
+    }
+
+    fn git_candidate_dir(&self) -> Option<PathBuf> {
+        self.session.inputs.iter().find_map(|slot| {
+            let InputOrigin::File(path) = &slot.origin else {
+                return None;
+            };
+            let dir = if path.is_dir() {
+                path.clone()
+            } else {
+                path.parent()?.to_path_buf()
+            };
+            dir.exists().then_some(dir)
+        })
+    }
+
+    fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
+        self.git_generation = self.git_generation.wrapping_add(1);
+        let generation = self.git_generation;
+        self.git_pending = true;
+        let program = self.git_backend.program.clone();
+        let scope = self.git_scope;
+        let override_backend = if self.git_backend.target.is_file() {
+            Some(self.git_backend.clone())
+        } else {
+            None
+        };
+        let candidate_dir = self.git_candidate_dir();
+        let task = cx.background_spawn(async move {
+            let repo_root = candidate_dir
+                .and_then(|dir| GitConfigBackend::detect_repo_root(&program, &dir).ok());
+            if let Some(backend) = override_backend {
+                let status = backend.inspect();
+                return (repo_root, backend, status);
+            }
+            let backend = match scope {
+                GitScope::Global => GitConfigBackend::new(program, GitTarget::Global),
+                GitScope::Local => match repo_root.clone() {
+                    Some(root) => GitConfigBackend::new(program, GitTarget::Local(root)),
+                    None => {
+                        let probe =
+                            GitConfigBackend::new(program.clone(), GitTarget::Global).inspect();
+                        let mut status = GitIntegrationStatus {
+                            git_available: probe.git_available,
+                            git_version: probe.git_version,
+                            error: Some("未检测到 Git 仓库".to_owned()),
+                            ..Default::default()
+                        };
+                        if !status.git_available && probe.error.is_some() {
+                            status.error = probe.error;
+                        }
+                        return (
+                            repo_root,
+                            GitConfigBackend::new(program, GitTarget::Global),
+                            status,
+                        );
+                    }
+                },
+            };
+            let status = backend.inspect();
+            (repo_root, backend, status)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (repo_root, backend, status) = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.git_generation != generation {
+                    return;
+                }
+                this.git_pending = false;
+                this.git_repo_root = repo_root;
+                this.git_backend = backend;
+                this.git_status = Some(status);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn set_git_scope(&mut self, scope: GitScope, cx: &mut Context<Self>) {
+        if self.git_scope == scope || self.git_pending {
+            return;
+        }
+        if scope == GitScope::Local && self.git_repo_root.is_none() {
+            return;
+        }
+        self.git_scope = scope;
+        self.refresh_git_status(cx);
+    }
+
+    fn install_git_integration(&mut self, cx: &mut Context<Self>) {
+        if self.git_pending {
+            return;
+        }
+        let executable = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(error) => {
+                let message = error.to_string();
+                self.toast = Some(self.trf("Git 配置失败：%{error}", &[("error", &message)]));
+                cx.notify();
+                return;
+            }
+        };
+        self.git_generation = self.git_generation.wrapping_add(1);
+        let generation = self.git_generation;
+        self.git_pending = true;
+        let backend = self.git_backend.clone();
+        let task = cx.background_spawn(async move {
+            backend.install(&executable)?;
+            Ok::<_, String>(backend.inspect())
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.git_generation != generation {
+                    return;
+                }
+                this.git_pending = false;
+                match result {
+                    Ok(status) => {
+                        let status_error = status.error.clone();
+                        this.git_status = Some(status);
+                        this.toast = Some(if let Some(error) = status_error {
+                            this.trf("Git 配置失败：%{error}", &[("error", &error)])
+                        } else {
+                            this.tr("Git 配置已更新")
+                        });
+                    }
+                    Err(error) => {
+                        this.toast = Some(this.trf("Git 配置失败：%{error}", &[("error", &error)]));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn uninstall_git_integration(&mut self, cx: &mut Context<Self>) {
+        if self.git_pending {
+            return;
+        }
+        self.git_generation = self.git_generation.wrapping_add(1);
+        let generation = self.git_generation;
+        self.git_pending = true;
+        let backend = self.git_backend.clone();
+        let task = cx.background_spawn(async move {
+            backend.uninstall()?;
+            Ok::<_, String>(backend.inspect())
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.git_generation != generation {
+                    return;
+                }
+                this.git_pending = false;
+                match result {
+                    Ok(status) => {
+                        let status_error = status.error.clone();
+                        this.git_status = Some(status);
+                        this.toast = Some(if let Some(error) = status_error {
+                            this.trf("Git 配置失败：%{error}", &[("error", &error)])
+                        } else {
+                            this.tr("Git 配置已移除")
+                        });
+                    }
+                    Err(error) => {
+                        this.toast = Some(this.trf("Git 配置失败：%{error}", &[("error", &error)]));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_settings_git(&mut self, language: &str, cx: &mut Context<Self>) -> AnyElement {
+        let entity = cx.entity();
+        let mut panel = v_flex().gap_3();
+        panel = panel.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(translate(
+                    language,
+                    "将 rdiff 设为 Git 默认的 difftool 与 mergetool，仅写入 rdiff 相关配置。",
+                )),
+        );
+
+        let global_label = translate(language, "全局");
+        let local_label = translate(language, "当前仓库");
+        let local_disabled = self.git_pending || self.git_repo_root.is_none();
+        let scope_detail = match self.git_scope {
+            GitScope::Global => translate(language, "写入全局 Git 配置"),
+            GitScope::Local => match &self.git_repo_root {
+                Some(root) => root.display().to_string(),
+                None => translate(language, "未检测到 Git 仓库（请先打开仓库内文件）"),
+            },
+        };
+        let e_global = entity.clone();
+        let e_local = entity.clone();
+        let global_btn = style::choice_button(
+            Button::new("settings-git-scope-global")
+                .small()
+                .h(px(26.))
+                .label(global_label.clone()),
+            self.git_scope == GitScope::Global,
+        )
+        .on_click(move |_, _window, cx| {
+            e_global.update(cx, |this, cx| this.set_git_scope(GitScope::Global, cx));
+        });
+        let local_btn = style::choice_button(
+            Button::new("settings-git-scope-local")
+                .small()
+                .h(px(26.))
+                .label(local_label.clone()),
+            self.git_scope == GitScope::Local,
+        )
+        .disabled(local_disabled)
+        .on_click(move |_, _window, cx| {
+            e_local.update(cx, |this, cx| this.set_git_scope(GitScope::Local, cx));
+        });
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(130.))
+                        .text_xs()
+                        .child(translate(language, "作用域")),
+                )
+                .child(h_flex().gap_1().child(global_btn).child(local_btn))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate()
+                        .child(scope_detail),
+                ),
+        );
+
+        let status = self.git_status.as_ref();
+        let git_available = status.map(|item| item.git_available).unwrap_or(false);
+        let pending_label = translate(language, "检测中…");
+        let not_checked = translate(language, "尚未检测");
+        let unavailable = translate(language, "不可用");
+        let not_set = translate(language, "未设置");
+        let configured = translate(language, "已配置");
+        let not_configured = translate(language, "未配置");
+        let enabled_label = translate(language, "已启用");
+        let git_version = if let Some(item) = status {
+            if item.git_available {
+                item.git_version.clone().unwrap_or_else(|| "git".to_owned())
+            } else {
+                unavailable.clone()
+            }
+        } else if self.git_pending {
+            pending_label.clone()
+        } else {
+            not_checked.clone()
+        };
+        let diff_tool = status
+            .and_then(|item| item.default_diff_tool.clone())
+            .unwrap_or_else(|| not_set.clone());
+        let merge_tool = status
+            .and_then(|item| item.default_merge_tool.clone())
+            .unwrap_or_else(|| not_set.clone());
+        let diff_cmd = if status.map(|item| item.diff_cmd.is_some()).unwrap_or(false) {
+            configured.clone()
+        } else {
+            not_configured.clone()
+        };
+        let merge_cmd = if status.map(|item| item.merge_cmd.is_some()).unwrap_or(false) {
+            configured.clone()
+        } else {
+            not_configured.clone()
+        };
+        let trust_exit_code = if status.map(|item| item.trust_exit_code).unwrap_or(false) {
+            enabled_label.clone()
+        } else {
+            not_configured.clone()
+        };
+        let executable_path = std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| translate(language, "无法读取当前可执行文件路径"));
+        let label_color = cx.theme().muted_foreground;
+        let value_color = cx.theme().foreground;
+        let row = |label: String, value: String| {
+            h_flex()
+                .gap_2()
+                .items_start()
+                .child(
+                    div()
+                        .w(px(200.))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(label_color)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_xs()
+                        .text_color(value_color)
+                        .truncate()
+                        .child(value),
+                )
+        };
+        let mut card = v_flex()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted.opacity(0.25))
+            .child(row(translate(language, "Git 版本"), git_version))
+            .child(row(translate(language, "默认 diff 工具"), diff_tool))
+            .child(row(translate(language, "默认 merge 工具"), merge_tool))
+            .child(row(translate(language, "rdiff diff 命令"), diff_cmd))
+            .child(row(translate(language, "rdiff merge 命令"), merge_cmd))
+            .child(row(
+                "mergetool.rdiff.trustExitCode".to_owned(),
+                trust_exit_code,
+            ))
+            .child(row(translate(language, "可执行文件"), executable_path));
+        if let Some(error) = status.and_then(|item| item.error.clone()) {
+            card = card.child(div().text_xs().text_color(cx.theme().danger).child(error));
+        }
+        panel = panel.child(card);
+
+        let has_rdiff = status
+            .map(|item| {
+                item.diff_ready()
+                    || item.merge_ready()
+                    || item.diff_cmd.is_some()
+                    || item.merge_cmd.is_some()
+                    || item.default_diff_tool.as_deref() == Some(crate::git_integration::TOOL_NAME)
+                    || item.default_merge_tool.as_deref() == Some(crate::git_integration::TOOL_NAME)
+            })
+            .unwrap_or(false);
+        let install_label = if self.git_pending {
+            translate(language, "处理中…")
+        } else {
+            translate(language, "设为 Git diff / merge 工具")
+        };
+        let uninstall_label = translate(language, "移除 rdiff 配置");
+        let refresh_label = translate(language, "刷新状态");
+        let e_install = entity.clone();
+        let e_uninstall = entity.clone();
+        let e_refresh = entity.clone();
+        panel = panel.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    Button::new("settings-git-install-btn")
+                        .small()
+                        .primary()
+                        .h(px(28.))
+                        .label(install_label)
+                        .disabled(self.git_pending || !git_available)
+                        .on_click(move |_, _window, cx| {
+                            e_install.update(cx, |this, cx| this.install_git_integration(cx));
+                        }),
+                )
+                .child(
+                    Button::new("settings-git-uninstall-btn")
+                        .small()
+                        .ghost()
+                        .h(px(28.))
+                        .label(uninstall_label)
+                        .disabled(self.git_pending || !git_available || !has_rdiff)
+                        .on_click(move |_, _window, cx| {
+                            e_uninstall.update(cx, |this, cx| this.uninstall_git_integration(cx));
+                        }),
+                )
+                .child(
+                    style::label_button(
+                        "settings-git-refresh-btn",
+                        style::icons::RELOAD,
+                        refresh_label.clone(),
+                        refresh_label,
+                    )
+                    .disabled(self.git_pending)
+                    .on_click(move |_, _window, cx| {
+                        e_refresh.update(cx, |this, cx| this.refresh_git_status(cx));
+                    }),
+                ),
+        );
+        panel = panel.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(translate(
+                    language,
+                    "只管理 diff.tool、difftool.rdiff.cmd、merge.tool、mergetool.rdiff.cmd、mergetool.rdiff.trustExitCode；不修改其他工具或提示设置。",
+                )),
+        );
         panel.into_any_element()
     }
 
@@ -12421,6 +12846,166 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn settings_git_tab_installs_and_removes_rdiff_config(cx: &mut TestAppContext) {
+        let config_path = std::env::temp_dir().join(format!(
+            "rdiff-ui-git-{}-{}.gitconfig",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&config_path);
+        let repo_dir = std::env::temp_dir().join(format!(
+            "rdiff-ui-git-repo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let init = std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(&repo_dir)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let base_path = repo_dir.join("base.txt").to_string_lossy().to_string();
+        let local_path = repo_dir.join("local.txt").to_string_lossy().to_string();
+        let session = file_session(&[(&base_path, "a\n"), (&local_path, "b\n")]);
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |app, _| {
+                app.git_backend =
+                    GitConfigBackend::new("git", GitTarget::File(config_path.clone()));
+            });
+            window.press("ctrl-,", cx);
+            window.render_frame(cx);
+            window.click("settings-tab-git", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.settings_tab, SettingsTab::Git);
+                assert!(app.git_pending);
+                assert_eq!(app.git_scope, GitScope::Global);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.git_pending);
+                let status = app.git_status.as_ref().expect("status loaded");
+                assert!(status.git_available);
+                assert_eq!(status.default_diff_tool, None);
+                assert_eq!(status.default_merge_tool, None);
+                assert!(app.git_repo_root.is_some());
+            });
+            assert_ne!(
+                window.find("settings-git-scope-local").disabled(),
+                Some(true)
+            );
+            window.click("settings-git-scope-local", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.git_pending);
+                assert_eq!(app.git_scope, GitScope::Local);
+                assert!(app.git_repo_root.is_some());
+            });
+            window.click("settings-git-scope-global", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.git_scope, GitScope::Global);
+            });
+            window.click("settings-git-install-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.git_pending);
+                let status = app.git_status.as_ref().expect("status loaded");
+                assert!(status.diff_ready());
+                assert!(status.merge_ready());
+                assert!(
+                    app.toast
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Git 配置已更新")
+                );
+                assert_eq!(
+                    app.git_backend.inspect().default_diff_tool.as_deref(),
+                    Some("rdiff")
+                );
+            });
+            assert_ne!(
+                window.find("settings-git-uninstall-btn").disabled(),
+                Some(true)
+            );
+            window.click("settings-git-uninstall-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.git_pending);
+                let status = app.git_status.as_ref().expect("status loaded");
+                assert_eq!(status.default_diff_tool, None);
+                assert_eq!(status.default_merge_tool, None);
+                assert_eq!(status.diff_cmd, None);
+                assert_eq!(status.merge_cmd, None);
+                assert!(
+                    app.toast
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Git 配置已移除")
+                );
+                assert!(matches!(app.modal, Some(Modal::Settings)));
+            });
+            assert_eq!(window.find("settings-tab-git").label(), Some("Git"));
+            app.update(cx, |app, _| {
+                app.git_backend = GitConfigBackend::new(
+                    "rdiff-definitely-missing-git-binary",
+                    GitTarget::File(config_path.clone()),
+                );
+            });
+            window.click("settings-git-refresh-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.git_pending);
+                let status = app.git_status.as_ref().expect("status loaded");
+                assert!(!status.git_available);
+                assert!(status.error.is_some());
+            });
+            assert_eq!(
+                window.find("settings-git-install-btn").disabled(),
+                Some(true)
+            );
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&config_path);
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[gpui_kit::test]
     fn settings_panel_tabs_shortcuts_and_recent_management(cx: &mut TestAppContext) {
         let mut session = file_session(&[("base.txt", "a\n"), ("local.txt", "b\n")]);
         session.merge = true;
@@ -12786,10 +13371,36 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find("options-x-btn").is_none());
 
+            app.update(cx, |app, _| {
+                app.git_backend = GitConfigBackend::new(
+                    "rdiff-definitely-missing-git-binary",
+                    GitTarget::File(std::env::temp_dir().join("rdiff-unused-test.gitconfig")),
+                );
+            });
             window.click("settings-btn", cx);
             window.render_frame(cx);
             assert!(window.find("settings-x-btn").visible());
             assert_eq!(window.find("settings-close-btn").label(), Some("Close"));
+            window.click("settings-tab-git", cx);
+            window.render_frame(cx);
+            for id in [
+                "settings-tab-appearance",
+                "settings-tab-editor",
+                "settings-tab-diff-merge",
+                "settings-tab-git",
+                "settings-tab-shortcuts",
+                "settings-tab-recent",
+                "settings-git-scope-global",
+                "settings-git-scope-local",
+                "settings-git-install-btn",
+                "settings-git-uninstall-btn",
+                "settings-git-refresh-btn",
+            ] {
+                assert!(
+                    window.find(id).visible(),
+                    "{id} hidden in English 1000x640 Git settings page"
+                );
+            }
             window.click("settings-close-btn", cx);
             window.render_frame(cx);
             assert!(app.read_with(cx, |app, _| app.modal.is_none()));

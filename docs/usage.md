@@ -45,6 +45,17 @@ rdiff --merge base.txt local.txt remote.txt -o merged.txt
 
 ## Git 集成
 
+### 通过设置页一键配置
+
+打开「设置 → Git」，选择作用域：
+
+- **全局**：写入 `~/.gitconfig`（`git config --global`）。
+- **当前仓库**：根据已打开文件路径检测 Git 仓库根目录，写入仓库本地配置（`git config --local`）。
+
+点击「设为 Git diff / merge 工具」会写入 `diff.tool=rdiff`、`merge.tool=rdiff`、`difftool.rdiff.cmd`、`mergetool.rdiff.cmd`、`mergetool.rdiff.trustExitCode=true`；不会修改 `difftool.prompt` / `mergetool.prompt` 或其他工具配置。点击「移除 rdiff 配置」只清理上述 rdiff 键，并在默认工具仍为 `rdiff` 时移除默认工具设置。
+
+### 手动配置
+
 `rdiff` 支持 Git 内置 kdiff3 工具模板的完整调用形态（选项与位置参数混排、`--L1/--L2/--L3`、`-o`、`--auto`、两文件无 base 合并）：
 
 ```powershell

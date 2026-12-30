@@ -9,6 +9,7 @@ mod config;
 mod editor;
 mod engine;
 mod export;
+mod git_integration;
 mod row_metrics;
 mod search;
 mod session;
