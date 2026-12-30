@@ -13,6 +13,7 @@ pub const CONFIG_KEYS: &[(&str, &str)] = &[
     ("IgnoreMinorDifferences", "忽略次要差异（空白及已忽略方面）"),
     ("MinorDifferencesBlue", "次要差异使用蓝色分层显示"),
     ("FineDiffMode", "行内细粒度差异：characters / words / off"),
+    ("SmartLinePairing", "两路修改块按行相似度智能配对"),
     ("ShowLineNumbers", "显示行号槽"),
     ("WordWrap", "自动换行"),
     ("SyntaxHighlight", "启用语法高亮"),
@@ -137,6 +138,7 @@ fn set_key(settings: &mut Settings, key: &str, value: &str) -> Result<(), String
             settings.fine_diff_mode = parse_fine_mode(value)
                 .ok_or_else(|| invalid(key, value, "期望 characters / words / off"))?;
         }
+        "SmartLinePairing" => boolean(settings, key, |s, v| s.smart_line_pairing = v)?,
         "ShowLineNumbers" => boolean(settings, key, |s, v| s.show_line_numbers = v)?,
         "WordWrap" => boolean(settings, key, |s, v| s.word_wrap = v)?,
         "SyntaxHighlight" => boolean(settings, key, |s, v| s.syntax_highlight = v)?,
@@ -241,6 +243,7 @@ pub fn current_value(settings: &Settings, key: &str) -> Option<String> {
             FineDiffMode::Off => "off",
         }
         .to_owned(),
+        "SmartLinePairing" => settings.smart_line_pairing.to_string(),
         "ShowLineNumbers" => settings.show_line_numbers.to_string(),
         "WordWrap" => settings.word_wrap.to_string(),
         "SyntaxHighlight" => settings.syntax_highlight.to_string(),

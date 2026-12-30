@@ -216,6 +216,7 @@ _version: 1
 "概览标记色": "Overview mark color"
 "概览冲突色": "Overview conflict color"
 "概览连线色": "Overview link color"
+"智能行配对": "Smart line pairing"
 "diff 管理 diff.tool、difftool.rdiff.cmd；merge 管理 merge.tool、mergetool.rdiff.cmd、mergetool.rdiff.trustExitCode；不修改其他工具或提示设置。": "diff manages diff.tool and difftool.rdiff.cmd; merge manages merge.tool, mergetool.rdiff.cmd, and mergetool.rdiff.trustExitCode; other tools and prompt settings are untouched."
 "仅管理 rdiff 相关 Git 键；不修改其他工具或提示设置。": "Only manages rdiff Git keys; other tools and prompt settings are untouched."
 "仅管理 rdiff 相关 Git 键（含 GUI 工具配置）；不修改其他工具或提示设置。": "Only manages rdiff Git keys (including GUI tool entries); other tools and prompt settings are untouched."

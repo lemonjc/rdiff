@@ -5594,6 +5594,18 @@ impl RdiffApp {
         cx.notify();
     }
 
+    fn toggle_smart_line_pairing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut next = self.settings.clone();
+        next.smart_line_pairing = !next.smart_line_pairing;
+        self.request(
+            PendingAction::ApplyDiffOptions {
+                settings: Box::new(next),
+            },
+            window,
+            cx,
+        );
+    }
+
     fn expand_gap(&mut self, gap: std::ops::Range<usize>, cx: &mut Context<Self>) {
         if !self.expanded_gaps.iter().any(|existing| existing == &gap) {
             self.expanded_gaps.push(gap);
@@ -5667,6 +5679,7 @@ impl RdiffApp {
         let fine_words = self.tr("词");
         let fine_off = self.tr("无");
         let minor_blue_label = self.tr("次要差异蓝色显示");
+        let smart_label = self.tr("智能行配对");
         let minus_tooltip = self.tr("减少上下文行数");
         let plus_tooltip = self.tr("增加上下文行数");
         let context_value = self.trf("%{count} 行", &[("count", &self.context_lines.to_string())]);
@@ -5675,6 +5688,7 @@ impl RdiffApp {
         let context_lines = self.context_lines;
         let fine_mode = self.settings.fine_diff_mode;
         let minor_blue = self.settings.minor_differences_blue;
+        let smart_pairing = self.settings.smart_line_pairing;
         let hidden_gap_rows: Vec<(std::ops::Range<usize>, String)> =
             if self.view_mode == DiffDisplayMode::ChangesOnly {
                 self.view_state
@@ -5749,6 +5763,7 @@ impl RdiffApp {
                 let fine_words_entity = entity.clone();
                 let fine_off_entity = entity.clone();
                 let minor_blue_entity = entity.clone();
+                let smart_entity = entity.clone();
                 let all_entity = entity.clone();
                 let changes_entity = entity.clone();
                 let minus_entity = entity.clone();
@@ -5849,6 +5864,13 @@ impl RdiffApp {
                         minor_blue_entity
                             .update(cx, |app, cx| app.toggle_minor_differences_blue(cx))
                     });
+                let smart_switch = Switch::new("view-smart-pairing-btn")
+                    .small()
+                    .checked(smart_pairing)
+                    .accessibility_label(smart_label.clone())
+                    .on_click(move |_, window, cx| {
+                        smart_entity.update(cx, |app, cx| app.toggle_smart_line_pairing(window, cx))
+                    });
                 let mut content = v_flex()
                     .w(px(280.))
                     .gap_2()
@@ -5929,6 +5951,19 @@ impl RdiffApp {
                                     .child(minor_blue_label.clone()),
                             )
                             .child(minor_blue_switch),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(fg)
+                                    .child(smart_label.clone()),
+                            )
+                            .child(smart_switch),
                     );
                 if !expanded_gap_rows.is_empty() {
                     let mut list = v_flex().gap_1().child(
@@ -12689,6 +12724,12 @@ mod tests {
             window.render_frame(cx);
             app.read_with(cx, |app, _| {
                 assert!(app.settings.minor_differences_blue);
+            });
+            window.click("view-smart-pairing-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.settings.smart_line_pairing);
+                assert!(app.session.options.smart_line_pairing);
             });
             window.click("view-mode-all-btn", cx);
             window.render_frame(cx);

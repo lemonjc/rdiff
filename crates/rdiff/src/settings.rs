@@ -53,6 +53,8 @@ pub struct Settings {
     pub minor_differences_blue: bool,
     /// Granularity of intra-line emphasis.
     pub fine_diff_mode: FineDiffMode,
+    /// Smart similarity pairing inside two-way change blocks.
+    pub smart_line_pairing: bool,
     pub auto_advance: bool,
     /// Delay before auto-advance jumps to the next unsolved conflict (ms).
     pub auto_advance_delay_ms: u64,
@@ -127,6 +129,7 @@ impl Default for Settings {
             ignore_minor_differences: false,
             minor_differences_blue: false,
             fine_diff_mode: FineDiffMode::Characters,
+            smart_line_pairing: false,
             auto_advance: false,
             auto_advance_delay_ms: 500,
             ignore_numbers: false,
@@ -363,6 +366,7 @@ impl Settings {
             ignore_case: self.ignore_case,
             ignore_numbers: self.ignore_numbers,
             ignore_comments: self.ignore_comments,
+            smart_line_pairing: self.smart_line_pairing,
         }
     }
 

@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::diff::{PairOp, diff_keys, pairwise_align};
+use crate::diff::{DiffStep, PairOp, diff_keys, pairwise_align};
 use crate::fine::{FineDiff, fine_diff};
 use crate::text::{DiffOptions, is_whitespace_only, line_keys};
 
@@ -38,21 +38,22 @@ pub fn align_two(a: &[String], b: &[String], opts: &DiffOptions) -> Vec<AlignRow
     let keys_a = line_keys(a, opts);
     let keys_b = line_keys(b, opts);
     let steps = diff_keys(&keys_a, &keys_b);
-    let mut rows: Vec<AlignRow> = pairwise_align(&steps)
-        .into_iter()
-        .map(|op| {
-            let mut row = AlignRow::default();
-            match op {
-                PairOp::Both(i, j) => {
-                    row.a = Some(i);
-                    row.b = Some(j);
+    let mut rows: Vec<AlignRow> =
+        pairwise_align_similar(&steps, &keys_a, &keys_b, opts.smart_line_pairing)
+            .into_iter()
+            .map(|op| {
+                let mut row = AlignRow::default();
+                match op {
+                    PairOp::Both(i, j) => {
+                        row.a = Some(i);
+                        row.b = Some(j);
+                    }
+                    PairOp::LeftOnly(i) => row.a = Some(i),
+                    PairOp::RightOnly(j) => row.b = Some(j),
                 }
-                PairOp::LeftOnly(i) => row.a = Some(i),
-                PairOp::RightOnly(j) => row.b = Some(j),
-            }
-            row
-        })
-        .collect();
+                row
+            })
+            .collect();
     for row in &mut rows {
         finalize_row(row, a, b, None, &keys_a, &keys_b, None);
     }
@@ -88,6 +89,7 @@ pub fn align_rows(
             &keys_a[a0..sa],
             &keys_b[b0..sb],
             keys_c.as_ref().map(|keys| &keys[c0..sc]),
+            opts.smart_line_pairing,
         );
         push_shifted(&mut rows, seg, a0, b0, c0);
 
@@ -118,6 +120,7 @@ pub fn align_rows(
         &keys_a[a0..],
         &keys_b[b0..],
         keys_c.as_ref().map(|keys| &keys[c0..]),
+        opts.smart_line_pairing,
     );
     push_shifted(&mut rows, tail, a0, b0, c0);
 
@@ -129,12 +132,121 @@ pub fn align_rows(
 
 type RawRow = (Option<usize>, Option<usize>, Option<usize>);
 
-fn build_segment(keys_a: &[String], keys_b: &[String], keys_c: Option<&[String]>) -> Vec<RawRow> {
+fn pairwise_align_similar(
+    steps: &[DiffStep],
+    keys_a: &[String],
+    keys_b: &[String],
+    smart: bool,
+) -> Vec<PairOp> {
+    if !smart {
+        return pairwise_align(steps);
+    }
+    let mut out = Vec::new();
+    let (mut left, mut right) = (0usize, 0usize);
+    for step in steps {
+        for _ in 0..step.equal {
+            out.push(PairOp::Both(left, right));
+            left += 1;
+            right += 1;
+        }
+        let removes = step.remove;
+        let adds = step.add;
+        if removes == 0 || adds == 0 || removes.saturating_mul(adds) > 4096 {
+            let paired = removes.min(adds);
+            for _ in 0..paired {
+                out.push(PairOp::Both(left, right));
+                left += 1;
+                right += 1;
+            }
+            for _ in 0..(removes - paired) {
+                out.push(PairOp::LeftOnly(left));
+                left += 1;
+            }
+            for _ in 0..(adds - paired) {
+                out.push(PairOp::RightOnly(right));
+                right += 1;
+            }
+            continue;
+        }
+        // Order-preserving similarity alignment (maximum weight monotonic matching).
+        let mut dp = vec![0u32; (removes + 1) * (adds + 1)];
+        let idx = |i: usize, j: usize| i * (adds + 1) + j;
+        for i in 1..=removes {
+            for j in 1..=adds {
+                let score = line_similarity(&keys_a[left + i - 1], &keys_b[right + j - 1]);
+                let diag = dp[idx(i - 1, j - 1)] + score + 1;
+                let up = dp[idx(i - 1, j)];
+                let left_score = dp[idx(i, j - 1)];
+                dp[idx(i, j)] = diag.max(up).max(left_score);
+            }
+        }
+        let mut rev = Vec::new();
+        let (mut i, mut j) = (removes, adds);
+        while i > 0 || j > 0 {
+            if i > 0 && j > 0 {
+                let score = line_similarity(&keys_a[left + i - 1], &keys_b[right + j - 1]);
+                if dp[idx(i, j)] == dp[idx(i - 1, j - 1)] + score + 1 {
+                    rev.push(PairOp::Both(left + i - 1, right + j - 1));
+                    i -= 1;
+                    j -= 1;
+                    continue;
+                }
+            }
+            if i > 0 && (j == 0 || dp[idx(i, j)] == dp[idx(i - 1, j)]) {
+                rev.push(PairOp::LeftOnly(left + i - 1));
+                i -= 1;
+            } else {
+                rev.push(PairOp::RightOnly(right + j - 1));
+                j -= 1;
+            }
+        }
+        rev.reverse();
+        out.extend(rev);
+        left += removes;
+        right += adds;
+    }
+    out
+}
+
+fn line_similarity(a: &str, b: &str) -> u32 {
+    let a: Vec<char> = a.chars().filter(|c| !c.is_whitespace()).collect();
+    let b: Vec<char> = b.chars().filter(|c| !c.is_whitespace()).collect();
+    if a.is_empty() && b.is_empty() {
+        return 100;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    if a.len() < 2 || b.len() < 2 {
+        return if a == b { 100 } else { 0 };
+    }
+    let mut counts = std::collections::HashMap::new();
+    for pair in b.windows(2) {
+        *counts.entry((pair[0], pair[1])).or_insert(0usize) += 1;
+    }
+    let mut overlap = 0usize;
+    for pair in a.windows(2) {
+        if let Some(count) = counts.get_mut(&(pair[0], pair[1]))
+            && *count > 0
+        {
+            *count -= 1;
+            overlap += 1;
+        }
+    }
+    ((200 * overlap) / (a.len() + b.len() - 2)) as u32
+}
+
+fn build_segment(
+    keys_a: &[String],
+    keys_b: &[String],
+    keys_c: Option<&[String]>,
+    smart_pairing: bool,
+) -> Vec<RawRow> {
     if let Some(keys_c) = keys_c {
         core_three(keys_a, keys_b, keys_c)
     } else {
         let steps = diff_keys(keys_a, keys_b);
-        pairwise_align(&steps)
+        pairwise_align_similar(&steps, keys_a, keys_b, smart_pairing)
             .into_iter()
             .map(|op| match op {
                 PairOp::Both(i, j) => (Some(i), Some(j), None),
@@ -532,6 +644,36 @@ mod tests {
             c: None,
         }];
         assert!(validate_anchors(&missing_c, 5, 5, Some(5)).is_err());
+    }
+
+    #[test]
+    fn smart_pairing_aligns_shifted_similar_lines() {
+        let a = vec![
+            "let alpha_one = 1;".to_owned(),
+            "let alpha_two = 2;".to_owned(),
+        ];
+        let b = vec![
+            "let alpha_one = 10;".to_owned(),
+            "let intro = 0;".to_owned(),
+            "let alpha_two = 20;".to_owned(),
+        ];
+        let plain = align_two(&a, &b, &DiffOptions::default());
+        assert_eq!(plain[1].a, Some(1));
+        assert_eq!(plain[1].b, Some(1));
+        let smart = align_two(
+            &a,
+            &b,
+            &DiffOptions {
+                smart_line_pairing: true,
+                ..Default::default()
+            },
+        );
+        let pairs: Vec<(Option<usize>, Option<usize>)> =
+            smart.iter().map(|row| (row.a, row.b)).collect();
+        assert_eq!(
+            pairs,
+            vec![(Some(0), Some(0)), (None, Some(1)), (Some(1), Some(2))]
+        );
     }
 
     #[test]

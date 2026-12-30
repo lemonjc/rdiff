@@ -371,6 +371,8 @@ pub struct DiffOptions {
     /// Strip C/C++ comments before line matching (`//`, `/* ... */`,
     /// string/char literals respected).
     pub ignore_comments: bool,
+    /// Pair similar lines inside 2-way change blocks instead of index-wise.
+    pub smart_line_pairing: bool,
 }
 
 impl Default for DiffOptions {
@@ -380,6 +382,7 @@ impl Default for DiffOptions {
             ignore_case: false,
             ignore_numbers: false,
             ignore_comments: false,
+            smart_line_pairing: false,
         }
     }
 }
@@ -391,6 +394,7 @@ impl DiffOptions {
             ignore_case: false,
             ignore_numbers: false,
             ignore_comments: false,
+            smart_line_pairing: false,
         }
     }
 }
