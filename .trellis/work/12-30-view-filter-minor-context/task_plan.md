@@ -2,9 +2,9 @@
 
 ## 当前状态与下一步
 
-- 状态：计划完成，等待实施授权
+- 状态：已完成（提交 `f082da2c1c`）
 - 用户目标：类似 Beyond Compare 的「显示全部内容 / 只显示差异」、「忽略次要差异」，并在只显示差异时可调上下文行数（有默认值，可增减）
-- 当前下一步：确认后从阶段 1 开始实现纯逻辑视图过滤模型与测试
+- 当前下一步：无；后续可选：为仅差异模式增加折叠分隔条/快捷键
 - 关联前置：
   - `.trellis/work/12-30-diff-block-navigation/task_plan.md`（差异块导航，已完成）
   - `.trellis/work/12-30-diff-kind-backgrounds/task_plan.md`（语义行背景与 `whitespace_only`/`row_kinds`，已完成）
@@ -108,6 +108,16 @@
 | R6 | 合并模式保留 Split/Join/冲突选择语义；仅差异上下文、次要忽略、未解决冲突导航均正常 | 合并 UI 测试 + 真实窗口合并截图 |
 | R7 | 设置 JSON/`--cs` 键向后兼容并规范夹取；旧配置无新字段时使用默认值 | `config`/`settings` 单测 + CLI 子进程测试 |
 | R8 | 回归验证全部现有功能通过 | `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` |
+
+## 验收记录（2026-12-30）
+
+- R1/R2：`view_filter` 7 项单测与 View 弹出层无头测试通过；真实窗口验证 `show_only_differences=true, context_lines=2` 只显示差异块 ±2 行（隐藏行直接从行号跳转可见），View 弹出层可切换全部/仅差异并显示上下文 stepper。
+- R3：真实窗口验证 `ignore_minor_differences=true, context_lines=2` 时空白差异行被隐藏，顶部差异计数变为 `0/2`、状态栏「差异行」从 3 变为 2；`view_filter` 单测覆盖未解决冲突保留。
+- R4：键盘上下/Home/End 跳隐藏行、复制仅输出可见行、查找过滤隐藏行均有 UI 断言通过；真实窗口确认原始行号保持。
+- R5：差异计数/导航/概览使用有效差异块与 `significant` 行；现有 1000×640 现代界面无头测试保持通过。
+- R6：合并模式仅显示差异测试覆盖 Split 后 `delta_blocks` 保持拆分且冲突行仍可见。
+- R7：`settings` 默认值/规范化（0–50）/JSON 往返/重置及 `config` 新键赋值/非法值拒绝测试通过。
+- R8：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（164 + 8 + 60 通过）。
 
 ## 实施阶段
 
