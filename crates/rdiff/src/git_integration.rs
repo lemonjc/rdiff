@@ -18,7 +18,9 @@ fn git_command(program: &str) -> Command {
 pub const TOOL_NAME: &str = "rdiff";
 
 const KEY_DIFF_TOOL: &str = "diff.tool";
+const KEY_DIFF_GUI_TOOL: &str = "diff.guitool";
 const KEY_MERGE_TOOL: &str = "merge.tool";
+const KEY_MERGE_GUI_TOOL: &str = "merge.guitool";
 const KEY_DIFFTOOL_CMD: &str = "difftool.rdiff.cmd";
 const KEY_MERGETOOL_CMD: &str = "mergetool.rdiff.cmd";
 const KEY_MERGETOOL_TRUST_EXIT_CODE: &str = "mergetool.rdiff.trustExitCode";
@@ -55,7 +57,9 @@ pub struct GitIntegrationStatus {
     pub git_available: bool,
     pub git_version: Option<String>,
     pub default_diff_tool: Option<String>,
+    pub default_gui_diff_tool: Option<String>,
     pub default_merge_tool: Option<String>,
+    pub default_gui_merge_tool: Option<String>,
     pub diff_cmd: Option<String>,
     pub merge_cmd: Option<String>,
     pub trust_exit_code: bool,
@@ -64,11 +68,14 @@ pub struct GitIntegrationStatus {
 
 impl GitIntegrationStatus {
     pub fn diff_ready(&self) -> bool {
-        self.default_diff_tool.as_deref() == Some(TOOL_NAME) && self.diff_cmd.is_some()
+        self.default_diff_tool.as_deref() == Some(TOOL_NAME)
+            && self.default_gui_diff_tool.as_deref() == Some(TOOL_NAME)
+            && self.diff_cmd.is_some()
     }
 
     pub fn merge_ready(&self) -> bool {
         self.default_merge_tool.as_deref() == Some(TOOL_NAME)
+            && self.default_gui_merge_tool.as_deref() == Some(TOOL_NAME)
             && self.merge_cmd.is_some()
             && self.trust_exit_code
     }
@@ -103,7 +110,9 @@ impl GitConfigBackend {
         }
         let result = (|| -> Result<(), String> {
             status.default_diff_tool = self.get_key(KEY_DIFF_TOOL)?;
+            status.default_gui_diff_tool = self.get_key(KEY_DIFF_GUI_TOOL)?;
             status.default_merge_tool = self.get_key(KEY_MERGE_TOOL)?;
+            status.default_gui_merge_tool = self.get_key(KEY_MERGE_GUI_TOOL)?;
             status.diff_cmd = self.get_key(KEY_DIFFTOOL_CMD)?;
             status.merge_cmd = self.get_key(KEY_MERGETOOL_CMD)?;
             status.trust_exit_code = self
@@ -124,6 +133,7 @@ impl GitConfigBackend {
         // the user's default diff tool to a missing command.
         self.set_key(KEY_DIFFTOOL_CMD, &diff_cmd)?;
         self.set_key(KEY_DIFF_TOOL, TOOL_NAME)?;
+        self.set_key(KEY_DIFF_GUI_TOOL, TOOL_NAME)?;
         Ok(())
     }
 
@@ -134,6 +144,7 @@ impl GitConfigBackend {
         self.set_key(KEY_MERGETOOL_CMD, &merge_cmd)?;
         self.set_key(KEY_MERGETOOL_TRUST_EXIT_CODE, "true")?;
         self.set_key(KEY_MERGE_TOOL, TOOL_NAME)?;
+        self.set_key(KEY_MERGE_GUI_TOOL, TOOL_NAME)?;
         Ok(())
     }
 
@@ -145,19 +156,27 @@ impl GitConfigBackend {
 
     pub fn uninstall_diff(&self) -> Result<(), String> {
         let diff_tool = self.get_key(KEY_DIFF_TOOL)?;
+        let diff_gui_tool = self.get_key(KEY_DIFF_GUI_TOOL)?;
         self.unset_key(KEY_DIFFTOOL_CMD)?;
         if diff_tool.as_deref() == Some(TOOL_NAME) {
             self.unset_key(KEY_DIFF_TOOL)?;
+        }
+        if diff_gui_tool.as_deref() == Some(TOOL_NAME) {
+            self.unset_key(KEY_DIFF_GUI_TOOL)?;
         }
         Ok(())
     }
 
     pub fn uninstall_merge(&self) -> Result<(), String> {
         let merge_tool = self.get_key(KEY_MERGE_TOOL)?;
+        let merge_gui_tool = self.get_key(KEY_MERGE_GUI_TOOL)?;
         self.unset_key(KEY_MERGETOOL_CMD)?;
         self.unset_key(KEY_MERGETOOL_TRUST_EXIT_CODE)?;
         if merge_tool.as_deref() == Some(TOOL_NAME) {
             self.unset_key(KEY_MERGE_TOOL)?;
+        }
+        if merge_gui_tool.as_deref() == Some(TOOL_NAME) {
+            self.unset_key(KEY_MERGE_GUI_TOOL)?;
         }
         Ok(())
     }
@@ -411,7 +430,9 @@ mod tests {
         let status = backend.inspect();
         assert!(status.git_available);
         assert_eq!(status.default_diff_tool.as_deref(), Some("rdiff"));
+        assert_eq!(status.default_gui_diff_tool.as_deref(), Some("rdiff"));
         assert_eq!(status.default_merge_tool.as_deref(), Some("rdiff"));
+        assert_eq!(status.default_gui_merge_tool.as_deref(), Some("rdiff"));
         assert_eq!(
             status.diff_cmd.as_deref(),
             Some(diff_tool_command(exe).as_str())
@@ -434,7 +455,9 @@ mod tests {
         backend.uninstall().unwrap();
         let status = backend.inspect();
         assert_eq!(status.default_diff_tool, None);
+        assert_eq!(status.default_gui_diff_tool, None);
         assert_eq!(status.default_merge_tool, None);
+        assert_eq!(status.default_gui_merge_tool, None);
         assert_eq!(status.diff_cmd, None);
         assert_eq!(status.merge_cmd, None);
         assert!(!status.trust_exit_code);
@@ -459,8 +482,10 @@ mod tests {
         backend.install_diff(exe).unwrap();
         let status = backend.inspect();
         assert!(status.diff_ready());
+        assert_eq!(status.default_gui_diff_tool.as_deref(), Some("rdiff"));
         assert!(!status.merge_ready());
         assert_eq!(status.default_merge_tool, None);
+        assert_eq!(status.default_gui_merge_tool, None);
         assert_eq!(status.merge_cmd, None);
         assert!(!status.trust_exit_code);
 
@@ -473,6 +498,7 @@ mod tests {
         let status = backend.inspect();
         assert!(!status.diff_ready());
         assert_eq!(status.default_diff_tool, None);
+        assert_eq!(status.default_gui_diff_tool, None);
         assert_eq!(status.diff_cmd, None);
         assert!(status.merge_ready());
 
@@ -481,6 +507,7 @@ mod tests {
         assert!(!status.diff_ready());
         assert!(!status.merge_ready());
         assert_eq!(status.default_merge_tool, None);
+        assert_eq!(status.default_gui_merge_tool, None);
         assert_eq!(status.merge_cmd, None);
         assert!(!status.trust_exit_code);
     }
@@ -492,12 +519,15 @@ mod tests {
         let exe = Path::new("C:/Tools/rdiff/rdiff.exe");
         backend.install(exe).unwrap();
         set_file_key(&temp.path, "diff.tool", "meld");
+        set_file_key(&temp.path, "diff.guitool", "bcompare");
         set_file_key(&temp.path, "merge.tool", "kdiff3");
-
+        set_file_key(&temp.path, "merge.guitool", "bcompare");
         backend.uninstall().unwrap();
         let status = backend.inspect();
         assert_eq!(status.default_diff_tool.as_deref(), Some("meld"));
+        assert_eq!(status.default_gui_diff_tool.as_deref(), Some("bcompare"));
         assert_eq!(status.default_merge_tool.as_deref(), Some("kdiff3"));
+        assert_eq!(status.default_gui_merge_tool.as_deref(), Some("bcompare"));
         assert_eq!(status.diff_cmd, None);
         assert_eq!(status.merge_cmd, None);
         assert!(!status.trust_exit_code);

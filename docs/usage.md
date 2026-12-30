@@ -54,8 +54,8 @@ rdiff --merge base.txt local.txt remote.txt -o merged.txt
 
 diff 与 merge 可以分别安装和移除：
 
-- 「Git diff 工具」写入 `diff.tool=rdiff`、`difftool.rdiff.cmd`；「移除 diff 配置」只清理这两项，且仅在默认 diff 工具仍为 `rdiff` 时移除 `diff.tool`。
-- 「Git merge 工具」写入 `merge.tool=rdiff`、`mergetool.rdiff.cmd`、`mergetool.rdiff.trustExitCode=true`；「移除 merge 配置」只清理这三项，且仅在默认 merge 工具仍为 `rdiff` 时移除 `merge.tool`。
+- 「Git diff 工具」写入 `diff.tool=rdiff`、`diff.guitool=rdiff`、`difftool.rdiff.cmd`；「移除 diff 配置」只清理这些 rdiff 项，且仅在对应默认工具仍为 `rdiff` 时移除 `diff.tool` / `diff.guitool`。
+- 「Git merge 工具」写入 `merge.tool=rdiff`、`merge.guitool=rdiff`、`mergetool.rdiff.cmd`、`mergetool.rdiff.trustExitCode=true`；「移除 merge 配置」只清理这些 rdiff 项，且仅在对应默认工具仍为 `rdiff` 时移除 `merge.tool` / `merge.guitool`。
 
 不会修改 `difftool.prompt` / `mergetool.prompt` 或其他工具配置。
 
@@ -65,12 +65,14 @@ diff 与 merge 可以分别安装和移除：
 
 ```powershell
 # 把 C:/Tools/rdiff/rdiff.exe 换成实际路径
+git config --global diff.guitool rdiff
 git config --global difftool.rdiff.cmd '"C:/Tools/rdiff/rdiff.exe" --L1 "$MERGED (A)" --L2 "$MERGED (B)" "$LOCAL" "$REMOTE"'
+git config --global merge.guitool rdiff
 git config --global mergetool.rdiff.cmd '"C:/Tools/rdiff/rdiff.exe" --auto --L1 "$MERGED (Base)" --L2 "$MERGED (Local)" --L3 "$MERGED (Remote)" -o "$MERGED" "$BASE" "$LOCAL" "$REMOTE"'
 git config --global mergetool.rdiff.trustExitCode true
 
-git difftool --tool=rdiff
-git mergetool --tool=rdiff
+git difftool --gui --tool=rdiff
+git mergetool --gui --tool=rdiff
 ```
 
 也可以直接复用/替换现有的 kdiff3 配置（`difftool.kdiff3.cmd` / `mergetool.kdiff3.cmd`）。无共同祖先的两文件合并由 Git 自动使用 `--L1/--L2 -o "$MERGED" "$LOCAL" "$REMOTE"` 形态。

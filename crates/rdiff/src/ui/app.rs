@@ -9098,7 +9098,7 @@ impl RdiffApp {
                 .text_color(cx.theme().muted_foreground)
                 .child(translate(
                     language,
-                    "独立配置 diff 与 merge；只写入所选工具的 rdiff 相关键。",
+                    "独立配置 diff 与 merge；只写入所选工具的 rdiff 与 GUI 相关键。",
                 )),
         );
 
@@ -9177,12 +9177,29 @@ impl RdiffApp {
         } else {
             not_checked.clone()
         };
+        let tool_pair = |normal: Option<&str>, gui: Option<&str>| {
+            format!(
+                "{} / {}",
+                normal.unwrap_or(not_set.as_str()),
+                gui.unwrap_or(not_set.as_str())
+            )
+        };
         let diff_tool = status
-            .and_then(|item| item.default_diff_tool.clone())
-            .unwrap_or_else(|| not_set.clone());
+            .map(|item| {
+                tool_pair(
+                    item.default_diff_tool.as_deref(),
+                    item.default_gui_diff_tool.as_deref(),
+                )
+            })
+            .unwrap_or_else(|| tool_pair(None, None));
         let merge_tool = status
-            .and_then(|item| item.default_merge_tool.clone())
-            .unwrap_or_else(|| not_set.clone());
+            .map(|item| {
+                tool_pair(
+                    item.default_merge_tool.as_deref(),
+                    item.default_gui_merge_tool.as_deref(),
+                )
+            })
+            .unwrap_or_else(|| tool_pair(None, None));
         let diff_cmd = if status.map(|item| item.diff_cmd.is_some()).unwrap_or(false) {
             configured.clone()
         } else {
@@ -9258,6 +9275,8 @@ impl RdiffApp {
                 item.diff_ready()
                     || item.diff_cmd.is_some()
                     || item.default_diff_tool.as_deref() == Some(crate::git_integration::TOOL_NAME)
+                    || item.default_gui_diff_tool.as_deref()
+                        == Some(crate::git_integration::TOOL_NAME)
             })
             .unwrap_or(false);
         let has_merge = status
@@ -9266,6 +9285,8 @@ impl RdiffApp {
                     || item.merge_cmd.is_some()
                     || item.trust_exit_code
                     || item.default_merge_tool.as_deref() == Some(crate::git_integration::TOOL_NAME)
+                    || item.default_gui_merge_tool.as_deref()
+                        == Some(crate::git_integration::TOOL_NAME)
             })
             .unwrap_or(false);
 
@@ -9288,7 +9309,7 @@ impl RdiffApp {
                     .font_medium()
                     .child(translate(language, "Git diff 工具")),
             )
-            .child(tool_row(translate(language, "默认 diff 工具"), diff_tool))
+            .child(tool_row("diff.tool / diff.guitool".to_owned(), diff_tool))
             .child(tool_row(translate(language, "rdiff diff 命令"), diff_cmd))
             .child(
                 h_flex()
@@ -9336,7 +9357,10 @@ impl RdiffApp {
                     .font_medium()
                     .child(translate(language, "Git merge 工具")),
             )
-            .child(tool_row(translate(language, "默认 merge 工具"), merge_tool))
+            .child(tool_row(
+                "merge.tool / merge.guitool".to_owned(),
+                merge_tool,
+            ))
             .child(tool_row(translate(language, "rdiff merge 命令"), merge_cmd))
             .child(tool_row(
                 "mergetool.rdiff.trustExitCode".to_owned(),
@@ -9406,7 +9430,7 @@ impl RdiffApp {
         panel = panel.child(actions);
         panel = panel.child(div().text_xs().text_color(label_color).child(translate(
             language,
-            "仅管理 rdiff 相关 Git 键；不修改其他工具或提示设置。",
+            "仅管理 rdiff 相关 Git 键（含 GUI 工具配置）；不修改其他工具或提示设置。",
         )));
         panel.into_any_element()
     }
@@ -12988,7 +13012,9 @@ mod tests {
                 let status = app.git_status.as_ref().expect("status loaded");
                 assert!(status.git_available);
                 assert_eq!(status.default_diff_tool, None);
+                assert_eq!(status.default_gui_diff_tool, None);
                 assert_eq!(status.default_merge_tool, None);
+                assert_eq!(status.default_gui_merge_tool, None);
                 assert!(app.git_repo_root.is_some());
             });
             assert_ne!(
@@ -13027,7 +13053,9 @@ mod tests {
                 assert!(status.diff_ready());
                 assert!(!status.merge_ready());
                 assert_eq!(status.default_diff_tool.as_deref(), Some("rdiff"));
+                assert_eq!(status.default_gui_diff_tool.as_deref(), Some("rdiff"));
                 assert_eq!(status.default_merge_tool, None);
+                assert_eq!(status.default_gui_merge_tool, None);
                 assert!(
                     app.toast
                         .as_deref()
@@ -13072,6 +13100,7 @@ mod tests {
                 let status = app.git_status.as_ref().expect("status loaded");
                 assert!(!status.diff_ready());
                 assert_eq!(status.default_diff_tool, None);
+                assert_eq!(status.default_gui_diff_tool, None);
                 assert_eq!(status.diff_cmd, None);
                 assert!(status.merge_ready());
                 assert!(
@@ -13091,7 +13120,9 @@ mod tests {
                 assert!(!app.git_pending);
                 let status = app.git_status.as_ref().expect("status loaded");
                 assert_eq!(status.default_diff_tool, None);
+                assert_eq!(status.default_gui_diff_tool, None);
                 assert_eq!(status.default_merge_tool, None);
+                assert_eq!(status.default_gui_merge_tool, None);
                 assert_eq!(status.diff_cmd, None);
                 assert_eq!(status.merge_cmd, None);
                 assert!(
