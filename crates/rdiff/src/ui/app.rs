@@ -1260,6 +1260,21 @@ impl RdiffApp {
             return;
         }
         cache.pending = true;
+        if background_only {
+            let task = cx.background_spawn(async move {
+                syntax::highlight_lines(&language, &lines).map(Arc::new)
+            });
+            cx.spawn(async move |weak, cx| {
+                let spans = task.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.output_syntax.accept(generation, spans) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         let executor = cx.background_executor().clone();
         let timer = cx
             .background_executor()
@@ -12061,6 +12076,49 @@ mod tests {
             app.read_with(cx, |app, _| {
                 assert_eq!(app.session.input_language(0), None);
                 assert!(app.input_syntax_lines(0).is_none());
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn language_picker_closes_immediately_and_highlights_in_background(cx: &mut TestAppContext) {
+        let mut session =
+            file_session(&[("a.txt", "fn main() {\n}\n"), ("b.txt", "fn main() {\n}\n")]);
+        session.merge = true;
+        session.output = Some(PathBuf::from("merged.txt"));
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        let handle: gpui_kit::AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("pane-language-0", cx);
+            window.render_frame(cx);
+            app.update(cx, |app, cx| {
+                app.language_filter_input.update(cx, |state, cx| {
+                    state.set_value("rust", window, cx);
+                });
+            });
+            window.render_frame(cx);
+            window.click("pane-language-0-option-rust", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.picker, None);
+                assert_eq!(app.session.input_language(0).as_deref(), Some("Rust"));
+                assert!(app.input_syntax[0].pending);
+                assert!(app.output_syntax.pending);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("pane-language-0-auto").is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.input_syntax[0].pending);
+                assert!(!app.output_syntax.pending);
+                assert!(app.input_syntax_lines(0).is_some());
+                assert!(app.output_syntax_lines().is_some());
             });
         })
         .unwrap();
