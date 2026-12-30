@@ -435,15 +435,29 @@ fn encoding_label_id(prefix: &str, label: &str) -> String {
 }
 
 fn language_slug(name: &str) -> String {
+    fn push_word(slug: &mut String, word: &str, last_dash: &mut bool) {
+        if !*last_dash && !slug.is_empty() {
+            slug.push('-');
+        }
+        slug.push_str(word);
+        *last_dash = false;
+    }
+
     let mut slug = String::new();
     let mut last_dash = false;
     for ch in name.to_ascii_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch);
-            last_dash = false;
-        } else if !last_dash && !slug.is_empty() {
-            slug.push('-');
-            last_dash = true;
+        match ch {
+            'a'..='z' | '0'..='9' => {
+                slug.push(ch);
+                last_dash = false;
+            }
+            '#' => push_word(&mut slug, "sharp", &mut last_dash),
+            '+' => push_word(&mut slug, "plus", &mut last_dash),
+            _ if !last_dash && !slug.is_empty() => {
+                slug.push('-');
+                last_dash = true;
+            }
+            _ => {}
         }
     }
     while slug.ends_with('-') {
@@ -4354,27 +4368,42 @@ impl RdiffApp {
         let selected_fg = cx.theme().primary_foreground;
         let muted = cx.theme().muted_foreground;
         let dark = cx.theme().is_dark();
-        let active_glyph = match override_choice.as_deref() {
+        let (active_glyph, active_label) = match override_choice.as_deref() {
             Some(choice) if choice.eq_ignore_ascii_case(syntax::PLAIN_LANGUAGE) => {
-                language_icon::for_plain()
+                (language_icon::for_plain(), self.tr("纯文本"))
             }
-            Some(choice) => language_icon::for_language(choice),
+            Some(choice) => (language_icon::for_language(choice), choice.to_owned()),
             None => match detected.as_deref() {
-                Some(name) => language_icon::for_language(name),
-                None => language_icon::for_unknown(),
+                Some(name) => (language_icon::for_language(name), name.to_owned()),
+                None => (language_icon::for_unknown(), self.tr("纯文本")),
             },
         };
         let trigger = Button::new(trigger_id)
             .small()
             .ghost()
-            .size(px(28.))
-            .child(language_icon::render(
-                active_glyph,
-                false,
-                dark,
-                selected_fg,
-                muted,
-            ))
+            .h(px(22.))
+            .px_1()
+            .flex_none()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(language_icon::render(
+                        active_glyph,
+                        false,
+                        dark,
+                        selected_fg,
+                        muted,
+                    ))
+                    .child(
+                        div()
+                            .max_w(px(48.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(fg)
+                            .child(active_label),
+                    ),
+            )
             .accessibility_label(tooltip.clone())
             .tooltip(tooltip);
         let entity = cx.entity();
@@ -4702,11 +4731,7 @@ impl RdiffApp {
         let entity = cx.entity();
         let open_entity = entity.clone();
         let input_entity = self.encoding_input.clone();
-        let trigger_label = format!(
-            "{} {}",
-            self.tr("编码"),
-            self.session.output_settings.encoding.label()
-        );
+        let trigger_label = self.session.output_settings.encoding.label().to_owned();
         let heading = self.tr("输出编码");
         let auto_label = self.tr("自动（沿用 A）");
         let from_labels = [self.tr("来自 A"), self.tr("来自 B"), self.tr("来自 C")];
@@ -4735,7 +4760,8 @@ impl RdiffApp {
                     .ghost()
                     .h(px(24.))
                     .label(trigger_label)
-                    .dropdown_caret(true),
+                    .dropdown_caret(true)
+                    .tooltip(heading.clone()),
             )
             .content(move |_state, _window, cx| {
                 let mut menu = v_flex()
@@ -4820,14 +4846,13 @@ impl RdiffApp {
         let choice = self.session.output_line_ending_choice;
         let entity = cx.entity();
         let open_entity = entity.clone();
-        let line_ending_word = self.tr("行尾");
         let auto_word = self.tr("自动");
         let trigger_label = match choice {
             LineEndingChoice::Auto => format!(
-                "{line_ending_word} {auto_word}({})",
+                "{auto_word}({})",
                 self.session.output_settings.line_ending.label()
             ),
-            explicit => format!("{line_ending_word} {}", explicit.label()),
+            explicit => explicit.label().to_owned(),
         };
         let heading = self.tr("输出行尾");
         let auto_by_input = self.tr("自动（按输入）");
@@ -4853,7 +4878,8 @@ impl RdiffApp {
                     .ghost()
                     .h(px(24.))
                     .label(trigger_label)
-                    .dropdown_caret(true),
+                    .dropdown_caret(true)
+                    .tooltip(heading.clone()),
             )
             .content(move |_state, _window, _cx| {
                 let mut menu = v_flex()
@@ -6097,14 +6123,16 @@ impl RdiffApp {
         let mut header = h_flex()
             .h(px(style::PANE_HEADER_HEIGHT))
             .flex_none()
-            .px_3()
-            .gap_2()
+            .px_2()
+            .gap_1()
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().muted)
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
                     .gap_1()
                     .items_center()
                     .child(style::icon(
@@ -6112,16 +6140,15 @@ impl RdiffApp {
                         cx.theme().muted_foreground,
                         13.,
                     ))
-                    .child(div().text_xs().font_medium().child(self.tr("合并输出"))),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(path_label),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(path_label),
+                    ),
             );
         if let Some(chip) = line_ending_chip {
             header = header.child(
@@ -11951,6 +11978,41 @@ mod tests {
                     .contains("Rust")
             );
 
+            // `C`, `C#`, and `C++` used to collapse to the same picker id.
+            window.click("pane-language-0", cx);
+            window.render_frame(cx);
+            app.update(cx, |app, cx| {
+                app.language_filter_input.update(cx, |state, cx| {
+                    state.set_value("c", window, cx);
+                });
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("pane-language-0-option-c").is_some());
+            assert!(window.try_find("pane-language-0-option-c-sharp").is_some());
+            assert!(
+                window
+                    .try_find("pane-language-0-option-c-plus-plus")
+                    .is_some()
+            );
+            app.update(cx, |app, cx| {
+                app.language_filter_input.update(cx, |state, cx| {
+                    state.set_value("c++", window, cx);
+                });
+            });
+            window.render_frame(cx);
+            window.click("pane-language-0-option-c-plus-plus", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.session.input_language(0).as_deref(), Some("C++"));
+            });
+            assert!(
+                window
+                    .find("pane-language-0")
+                    .label()
+                    .unwrap_or_default()
+                    .contains("C++")
+            );
+
             window.click("output-language-btn", cx);
             window.render_frame(cx);
             assert!(window.try_find("output-language-plain").is_some());
@@ -11965,7 +12027,7 @@ mod tests {
             window.click("output-language-auto", cx);
             window.render_frame(cx);
             app.read_with(cx, |app, _| {
-                assert_eq!(app.session.output_language().as_deref(), Some("Rust"));
+                assert_eq!(app.session.output_language().as_deref(), Some("C++"));
                 assert!(app.output_syntax_lines().is_some());
             });
 
