@@ -12,7 +12,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
     AnyElement, App, BorderStyle, Bounds, ContentMask, Font, FontFeatures, FontStyle, FontWeight,
     Hsla, IndentAdjustment, IntoElement, LineFragment, LineWrapperHandle, Pixels, Point,
-    SharedString, Styled as _, TextAlign, TextRun, Window, canvas, px, quad, size,
+    SharedString, Styled as _, TextAlign, TextRun, UnderlineStyle, Window, canvas, px, quad, size,
     transparent_black,
 };
 use rdiff_core::{GroupKind, Side};
@@ -23,7 +23,8 @@ use crate::search::{OutputRowMatches, SideRowMatches};
 use crate::syntax::{SyntaxKind, SyntaxSpan};
 use crate::view_filter::RowViewState;
 use crate::view_model::{
-    InputModel, InputTextSelection, OutputModel, RowDiffKind, highlight_ranges, row_line,
+    InputModel, InputTextSelection, OutputModel, RowDiffKind, highlight_markers, highlight_ranges,
+    row_line,
 };
 
 pub use crate::row_metrics::ROW_HEIGHT;
@@ -48,6 +49,24 @@ pub struct DiffKindPalette {
     pub modified: DiffKindTint,
     pub moved: DiffKindTint,
     pub whitespace: DiffKindTint,
+}
+
+/// High-contrast styling for the changed character spans inside a diff row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FineHighlight {
+    pub bg: Hsla,
+    pub underline: Hsla,
+    pub fg: Hsla,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FineHighlightPalette {
+    pub added: FineHighlight,
+    pub removed: FineHighlight,
+    pub modified: FineHighlight,
+    pub moved: FineHighlight,
+    pub whitespace: FineHighlight,
+    pub conflict: FineHighlight,
 }
 
 impl DiffKindPalette {
@@ -103,7 +122,6 @@ pub struct Palette {
     pub a_bg: Hsla,
     pub b_bg: Hsla,
     pub c_bg: Hsla,
-    pub fine_bg: Hsla,
     pub filler_bg: Hsla,
     pub output_bg: Hsla,
     pub edited_bg: Hsla,
@@ -113,6 +131,7 @@ pub struct Palette {
     pub find_bg: Hsla,
     pub syntax: SyntaxPalette,
     pub diff_kinds: DiffKindPalette,
+    pub fine_highlights: FineHighlightPalette,
     pub uniform_diff_bg: Option<Hsla>,
 }
 
@@ -198,6 +217,55 @@ fn diff_tint(hex: u32, alpha: f32) -> DiffKindTint {
     DiffKindTint {
         accent,
         bg: tint(accent, alpha),
+    }
+}
+
+fn fine_highlight(hex: u32, alpha: f32, fg: Hsla) -> FineHighlight {
+    let mut accent: Hsla = gpui_kit::rgb(hex).into();
+    accent.a = 1.0;
+    FineHighlight {
+        bg: tint(accent, alpha),
+        underline: accent,
+        fg,
+    }
+}
+
+impl FineHighlightPalette {
+    pub fn for_mode(dark: bool) -> Self {
+        if dark {
+            let fg: Hsla = gpui_kit::rgb(0xffffff).into();
+            Self {
+                added: fine_highlight(0x56d364, 0.48, fg),
+                removed: fine_highlight(0xff7b72, 0.48, fg),
+                modified: fine_highlight(0xffd166, 0.45, fg),
+                moved: fine_highlight(0xd2a8ff, 0.45, fg),
+                whitespace: fine_highlight(0xf2cc60, 0.48, fg),
+                conflict: fine_highlight(0xffe066, 0.50, fg),
+            }
+        } else {
+            let fg: Hsla = gpui_kit::rgb(0x111827).into();
+            Self {
+                added: fine_highlight(0x1a7f37, 0.30, fg),
+                removed: fine_highlight(0xcf222e, 0.28, fg),
+                modified: fine_highlight(0xd97706, 0.30, fg),
+                moved: fine_highlight(0x8250df, 0.28, fg),
+                whitespace: fine_highlight(0xb45309, 0.28, fg),
+                conflict: fine_highlight(0xb45309, 0.30, fg),
+            }
+        }
+    }
+
+    pub fn for_row(&self, kind: RowDiffKind, conflict: bool) -> FineHighlight {
+        if conflict {
+            return self.conflict;
+        }
+        match kind {
+            RowDiffKind::Added => self.added,
+            RowDiffKind::Removed => self.removed,
+            RowDiffKind::Modified | RowDiffKind::Unchanged => self.modified,
+            RowDiffKind::Moved => self.moved,
+            RowDiffKind::Whitespace => self.whitespace,
+        }
     }
 }
 
@@ -289,6 +357,7 @@ pub fn palette(cx: &App, custom: &BTreeMap<String, String>) -> Palette {
     let side_b = theme.primary;
     let side_c = theme.success;
     let diff_kinds = DiffKindPalette::for_mode(theme.mode.is_dark());
+    let fine_highlights = FineHighlightPalette::for_mode(theme.mode.is_dark());
     let mut palette = Palette {
         bg: theme.background,
         fg: theme.foreground,
@@ -308,7 +377,6 @@ pub fn palette(cx: &App, custom: &BTreeMap<String, String>) -> Palette {
         a_bg: tint(side_a, 0.12),
         b_bg: tint(side_b, 0.12),
         c_bg: tint(side_c, 0.12),
-        fine_bg: tint(theme.warning, 0.38),
         filler_bg: tint(theme.muted_foreground, 0.07),
         output_bg: theme.background,
         edited_bg: tint(theme.warning, 0.12),
@@ -318,6 +386,7 @@ pub fn palette(cx: &App, custom: &BTreeMap<String, String>) -> Palette {
         find_bg: tint(theme.warning, 0.55),
         syntax: SyntaxPalette::for_mode(theme.mode.is_dark()),
         diff_kinds,
+        fine_highlights,
         uniform_diff_bg: None,
     };
     apply_color_overrides(&mut palette, custom);
@@ -335,6 +404,10 @@ impl Palette {
 
     pub fn diff_kind_tint(&self, kind: RowDiffKind) -> Option<DiffKindTint> {
         self.diff_kinds.tint(kind)
+    }
+
+    pub fn fine_highlight(&self, kind: RowDiffKind, conflict: bool) -> FineHighlight {
+        self.fine_highlights.for_row(kind, conflict)
     }
 
     pub fn side_bg(&self, side: usize) -> Hsla {
@@ -357,12 +430,22 @@ fn mono_font(family: &SharedString) -> Font {
 }
 
 fn run(len: usize, font: &Font, color: Hsla, background: Option<Hsla>) -> TextRun {
+    run_styled(len, font, color, background, None)
+}
+
+fn run_styled(
+    len: usize,
+    font: &Font,
+    color: Hsla,
+    background: Option<Hsla>,
+    underline: Option<UnderlineStyle>,
+) -> TextRun {
     TextRun {
         len,
         font: font.clone(),
         color,
         background_color: background,
-        underline: None,
+        underline,
         strikethrough: None,
     }
 }
@@ -431,7 +514,7 @@ fn build_styled_runs(
     font: &Font,
     base_fg: Hsla,
     syntax: &SyntaxPalette,
-    fine_bg: Hsla,
+    fine: FineHighlight,
 ) -> Vec<TextRun> {
     let mut offsets: Vec<usize> = display.char_indices().map(|(idx, _)| idx).collect();
     offsets.push(display.len());
@@ -487,18 +570,27 @@ fn build_styled_runs(
         while syntax_idx < syntax_spans.len() && syntax_spans[syntax_idx].end <= start {
             syntax_idx += 1;
         }
-        let fg = syntax_spans
-            .get(syntax_idx)
-            .filter(|span| span.start <= start && end <= span.end)
-            .map(|span| syntax.color(span.kind))
-            .unwrap_or(base_fg);
         while fine_idx < fine_ranges.len() && fine_ranges[fine_idx].1 <= start {
             fine_idx += 1;
         }
-        let bg = fine_ranges
+        let is_fine = fine_ranges
             .get(fine_idx)
-            .filter(|&&(range_start, range_end)| range_start <= start && end <= range_end)
-            .map(|_| fine_bg);
+            .is_some_and(|&(range_start, range_end)| range_start <= start && end <= range_end);
+        let fg = if is_fine {
+            fine.fg
+        } else {
+            syntax_spans
+                .get(syntax_idx)
+                .filter(|span| span.start <= start && end <= span.end)
+                .map(|span| syntax.color(span.kind))
+                .unwrap_or(base_fg)
+        };
+        let bg = is_fine.then_some(fine.bg);
+        let underline = is_fine.then_some(UnderlineStyle {
+            thickness: px(2.),
+            color: Some(fine.underline),
+            wavy: false,
+        });
         let len = offsets[end] - offsets[start];
         if len == 0 {
             continue;
@@ -506,10 +598,11 @@ fn build_styled_runs(
         if let Some(last) = runs.last_mut()
             && last.color == fg
             && last.background_color == bg
+            && last.underline == underline
         {
             last.len += len;
         } else {
-            runs.push(run(len, font, fg, bg));
+            runs.push(run_styled(len, font, fg, bg, underline));
         }
     }
     if runs.is_empty() {
@@ -1100,6 +1193,26 @@ fn paint_input(
                     (start_col, end_col)
                 })
             });
+            let conflict = pane.model.conflict[row];
+            let row_kind = pane
+                .model
+                .row_kinds
+                .get(row)
+                .copied()
+                .unwrap_or(RowDiffKind::Unchanged);
+            let minor_ignored = pane.ignore_minor && pane.model.whitespace_only[row] && !conflict;
+            let effective_kind =
+                if row_kind == RowDiffKind::Whitespace && !pane.highlight_whitespace_delta {
+                    RowDiffKind::Modified
+                } else {
+                    row_kind
+                };
+            let fine = pane.palette.fine_highlight(effective_kind, conflict);
+            let markers = if minor_ignored {
+                Vec::new()
+            } else {
+                highlight_markers(&pane.model.rows[row], pane.side)
+            };
             if line.is_empty() {
                 if selection_bounds.is_some_and(|(start, end)| row >= start.row && row <= end.row) {
                     window.paint_quad(quad(
@@ -1117,9 +1230,30 @@ fn paint_input(
                         BorderStyle::default(),
                     ));
                 }
+                paint_fine_markers(
+                    window,
+                    FineMarkers {
+                        font: &font,
+                        font_size: pane.font_size,
+                        text: line,
+                        markers: &markers,
+                        base_char: 0,
+                        seg_chars: 0,
+                        line_chars: 0,
+                        is_last_segment: true,
+                        x: text_x,
+                        y,
+                        height: ROW_HEIGHT,
+                        color: fine.underline,
+                    },
+                );
                 continue;
             }
-            let ranges = highlight_ranges(&pane.model.rows[row], pane.side);
+            let ranges = if minor_ignored {
+                Vec::new()
+            } else {
+                highlight_ranges(&pane.model.rows[row], pane.side)
+            };
             let row_syntax: &[SyntaxSpan] = pane
                 .syntax_lines
                 .as_deref()
@@ -1194,7 +1328,7 @@ fn paint_input(
                         &font,
                         pane.palette.fg,
                         &pane.palette.syntax,
-                        pane.palette.fine_bg,
+                        fine,
                     );
                     let shaped = window.text_system().shape_line(
                         SharedString::from(display),
@@ -1212,6 +1346,23 @@ fn paint_input(
                         None,
                         window,
                         cx,
+                    );
+                    paint_fine_markers(
+                        window,
+                        FineMarkers {
+                            font: &font,
+                            font_size: pane.font_size,
+                            text: seg_text,
+                            markers: &markers,
+                            base_char: base_chars,
+                            seg_chars,
+                            line_chars,
+                            is_last_segment: seg_idx + 1 == segments.len(),
+                            x: text_x,
+                            y: seg_y,
+                            height: ROW_HEIGHT,
+                            color: fine.underline,
+                        },
                     );
                 }
             } else {
@@ -1258,7 +1409,7 @@ fn paint_input(
                     &font,
                     pane.palette.fg,
                     &pane.palette.syntax,
-                    pane.palette.fine_bg,
+                    fine,
                 );
                 let shaped = window.text_system().shape_line(
                     SharedString::from(display),
@@ -1273,6 +1424,23 @@ fn paint_input(
                     None,
                     window,
                     cx,
+                );
+                paint_fine_markers(
+                    window,
+                    FineMarkers {
+                        font: &font,
+                        font_size: pane.font_size,
+                        text: line,
+                        markers: &markers,
+                        base_char: 0,
+                        seg_chars: line_chars,
+                        line_chars,
+                        is_last_segment: true,
+                        x: text_x,
+                        y,
+                        height: ROW_HEIGHT,
+                        color: fine.underline,
+                    },
                 );
             }
         }
@@ -1466,6 +1634,81 @@ fn paint_char_highlights(window: &mut Window, highlight: CharHighlights<'_>) {
                     y: y + px(2.),
                 },
                 size: size((x1 - x0).max(px(2.)), px((height - 4.).max(2.))),
+            },
+            px(1.),
+            color,
+            px(0.),
+            transparent_black(),
+            BorderStyle::default(),
+        ));
+    }
+}
+
+struct FineMarkers<'a> {
+    font: &'a Font,
+    font_size: f32,
+    text: &'a str,
+    markers: &'a [usize],
+    base_char: usize,
+    seg_chars: usize,
+    line_chars: usize,
+    is_last_segment: bool,
+    x: Pixels,
+    y: Pixels,
+    height: f32,
+    color: Hsla,
+}
+
+fn marker_in_segment(
+    marker: usize,
+    base_char: usize,
+    seg_chars: usize,
+    line_chars: usize,
+    is_last_segment: bool,
+) -> bool {
+    let seg_end = base_char + seg_chars;
+    marker >= base_char
+        && marker <= seg_end
+        && (marker < seg_end || (is_last_segment && marker == line_chars))
+}
+
+fn paint_fine_markers(window: &mut Window, markers: FineMarkers<'_>) {
+    let FineMarkers {
+        font,
+        font_size,
+        text,
+        markers,
+        base_char,
+        seg_chars,
+        line_chars,
+        is_last_segment,
+        x,
+        y,
+        height,
+        color,
+    } = markers;
+    if markers.is_empty() {
+        return;
+    }
+    let offsets: Vec<usize> = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    for &marker in markers {
+        if !marker_in_segment(marker, base_char, seg_chars, line_chars, is_last_segment) {
+            continue;
+        }
+        let local = marker - base_char;
+        let byte = offsets.get(local).copied().unwrap_or(text.len());
+        let x0 = prefix_width(window, font, font_size, text, byte);
+        window.paint_quad(quad(
+            Bounds {
+                origin: Point {
+                    x: x + x0 - px(1.),
+                    y: y + px(3.),
+                },
+                size: size(px(2.), px((height - 6.).max(2.))),
             },
             px(1.),
             color,
@@ -1840,7 +2083,7 @@ fn paint_output(
                     &font,
                     color,
                     &palette.syntax,
-                    palette.fine_bg,
+                    palette.fine_highlight(RowDiffKind::Modified, row.conflict),
                 );
                 let shaped = window.text_system().shape_line(
                     SharedString::from(display),
@@ -1943,7 +2186,6 @@ mod tests {
             a_bg: c,
             b_bg: c,
             c_bg: c,
-            fine_bg: c,
             filler_bg: c,
             output_bg: c,
             edited_bg: c,
@@ -1953,6 +2195,7 @@ mod tests {
             find_bg: c,
             syntax: SyntaxPalette::for_mode(true),
             diff_kinds: DiffKindPalette::for_mode(true),
+            fine_highlights: FineHighlightPalette::for_mode(true),
             uniform_diff_bg: None,
         }
     }
@@ -1962,7 +2205,11 @@ mod tests {
         let palette = solid_palette();
         let font = mono_font(&SharedString::from("monospace"));
         let base_fg = parse_hex_color("#111111").unwrap();
-        let fine_bg = parse_hex_color("#222222").unwrap();
+        let fine = FineHighlight {
+            bg: parse_hex_color("#222222").unwrap(),
+            underline: parse_hex_color("#333333").unwrap(),
+            fg: parse_hex_color("#444444").unwrap(),
+        };
         let text = "let 变量 = \"值\";";
         let syntax = vec![
             SyntaxSpan {
@@ -1988,30 +2235,39 @@ mod tests {
             &font,
             base_fg,
             &palette.syntax,
-            fine_bg,
+            fine,
         );
         assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), text.len());
+        let expected_underline = UnderlineStyle {
+            thickness: px(2.),
+            color: Some(fine.underline),
+            wavy: false,
+        };
         assert!(runs.iter().any(|run| {
             run.color == palette.syntax.keyword
-                && run.background_color == Some(fine_bg)
-                && run.len == 2
+                && run.background_color.is_none()
+                && run.underline.is_none()
+        }));
+        assert!(runs.iter().any(|run| {
+            run.color == fine.fg
+                && run.background_color == Some(fine.bg)
+                && run.underline == Some(expected_underline)
+                && run.len == "et 变".len()
         }));
         assert!(runs.iter().any(|run| {
             run.color == palette.syntax.type_name
-                && run.background_color == Some(fine_bg)
-                && run.len == "变".len()
-        }));
-        assert!(runs.iter().any(|run| {
-            run.color == palette.syntax.type_name && run.background_color.is_none()
-        }));
-        assert!(runs.iter().any(|run| {
-            run.color == base_fg && run.background_color == Some(fine_bg) && run.len == " ".len()
+                && run.background_color.is_none()
+                && run.len == "量".len()
         }));
         assert!(
             runs.iter().any(|run| {
                 run.color == palette.syntax.string && run.background_color.is_none()
             })
         );
+        assert!(runs.iter().all(|run| {
+            run.background_color != Some(fine.bg)
+                || (run.color == fine.fg && run.underline == Some(expected_underline))
+        }));
     }
 
     #[test]
@@ -2059,10 +2315,50 @@ mod tests {
             &font,
             palette.fg,
             &palette.syntax,
-            palette.fine_bg,
+            palette.fine_highlight(RowDiffKind::Modified, false),
         );
         assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), display.len());
         assert!(runs.iter().any(|run| run.color == palette.syntax.keyword));
+    }
+
+    #[test]
+    fn fine_highlight_palette_is_strong_and_maps_row_kinds() {
+        for dark in [false, true] {
+            let p = FineHighlightPalette::for_mode(dark);
+            let all = [
+                p.added,
+                p.removed,
+                p.modified,
+                p.moved,
+                p.whitespace,
+                p.conflict,
+            ];
+            for item in all {
+                assert!(item.bg.a >= 0.25 && item.bg.a <= 0.60);
+                assert_eq!(item.underline.a, 1.0);
+                assert_eq!(item.fg.a, 1.0);
+            }
+            assert_ne!(p.added.bg, p.removed.bg);
+            assert_ne!(p.added.bg, p.modified.bg);
+            assert_ne!(p.modified.bg, p.moved.bg);
+            assert_ne!(p.modified.bg, p.conflict.bg);
+            assert_eq!(p.for_row(RowDiffKind::Added, false), p.added);
+            assert_eq!(p.for_row(RowDiffKind::Removed, false), p.removed);
+            assert_eq!(p.for_row(RowDiffKind::Modified, false), p.modified);
+            assert_eq!(p.for_row(RowDiffKind::Moved, false), p.moved);
+            assert_eq!(p.for_row(RowDiffKind::Whitespace, false), p.whitespace);
+            assert_eq!(p.for_row(RowDiffKind::Modified, true), p.conflict);
+        }
+    }
+
+    #[test]
+    fn fine_marker_segments_assign_boundaries_once() {
+        assert!(marker_in_segment(0, 0, 4, 8, false));
+        assert!(!marker_in_segment(4, 0, 4, 8, false));
+        assert!(marker_in_segment(4, 4, 4, 8, false));
+        assert!(marker_in_segment(8, 4, 4, 8, true));
+        assert!(!marker_in_segment(8, 4, 4, 8, false));
+        assert!(!marker_in_segment(9, 4, 4, 8, true));
     }
 
     #[test]

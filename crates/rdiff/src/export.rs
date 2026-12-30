@@ -212,7 +212,6 @@ table{border-collapse:collapse;width:100%;table-layout:fixed;font-family:ui-mono
 th,td{border:1px solid #d0d7de;padding:2px 6px;vertical-align:top;white-space:pre-wrap;word-break:break-word}\
 th{background:#f6f8fa;text-align:left;font-family:system-ui,sans-serif}\
 .ln{color:#8c959f;text-align:right;width:5ch;user-select:none}\
-.fine{background:#ffe082}\
 .added{background:#e6f4ea}\
 .removed{background:#fdecea}\
 .modified{background:#e8f0fe}\
@@ -235,6 +234,7 @@ th{background:#f6f8fa;text-align:left;font-family:system-ui,sans-serif}\
 .syn.attribute{color:#9a6700}\
 .syn.operator{color:#0550ae}\
 .syn.invalid{color:#cf222e}\
+.fine,.syn.fine{background:#ffd166;color:#111827;box-shadow:inset 0 -2px 0 #b45309}\
 .marker{display:inline-block;width:2ch;font-weight:600}\
 </style></head><body>",
     );
@@ -528,6 +528,9 @@ mod tests {
         assert!(!html.contains("合并输出"));
         assert!(html.contains("class=\"modified\""));
         assert!(html.contains("class=\"fine\""));
+        assert!(html.contains(
+            ".fine,.syn.fine{background:#ffd166;color:#111827;box-shadow:inset 0 -2px 0 #b45309}"
+        ));
 
         let s3 = session(
             &[

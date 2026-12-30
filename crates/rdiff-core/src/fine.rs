@@ -136,6 +136,29 @@ pub fn changed_ranges(steps: &FineDiff) -> (CharRanges, CharRanges) {
     (ranges_a, ranges_b)
 }
 
+/// Zero-width insertion/deletion boundaries for each side: on the left line
+/// pure insertions are marked at the insertion column; on the right line pure
+/// deletions are marked at the deletion column.
+pub fn changed_boundaries(steps: &FineDiff) -> (Vec<usize>, Vec<usize>) {
+    let mut pos_a = 0usize;
+    let mut pos_b = 0usize;
+    let mut markers_a = Vec::new();
+    let mut markers_b = Vec::new();
+    for step in steps {
+        pos_a += step.equal;
+        pos_b += step.equal;
+        if step.remove > 0 && step.add == 0 {
+            markers_b.push(pos_b);
+        }
+        if step.add > 0 && step.remove == 0 {
+            markers_a.push(pos_a);
+        }
+        pos_a += step.remove;
+        pos_b += step.add;
+    }
+    (markers_a, markers_b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +166,24 @@ mod tests {
     #[test]
     fn equal_lines_have_no_fine_diff() {
         assert_eq!(fine_diff("abc", "abc"), None);
+    }
+
+    #[test]
+    fn pure_insert_and_delete_report_zero_width_boundaries() {
+        let insert = fine_diff("hello world", "hello brave world").unwrap();
+        let (ma, mb) = changed_boundaries(&insert);
+        assert_eq!(ma, vec![6]);
+        assert!(mb.is_empty());
+
+        let delete = fine_diff("hello brave world", "hello world").unwrap();
+        let (ma, mb) = changed_boundaries(&delete);
+        assert!(ma.is_empty());
+        assert_eq!(mb, vec![6]);
+
+        let replace = fine_diff("prefix old suffix", "prefix new suffix").unwrap();
+        let (ma, mb) = changed_boundaries(&replace);
+        assert!(ma.is_empty());
+        assert!(mb.is_empty());
     }
 
     #[test]

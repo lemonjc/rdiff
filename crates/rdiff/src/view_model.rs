@@ -3,7 +3,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
-use rdiff_core::{AlignRow, FineDiff, GroupKind, MergeDoc, Side, changed_ranges};
+use rdiff_core::{
+    AlignRow, FineDiff, GroupKind, MergeDoc, Side, changed_boundaries, changed_ranges,
+};
 
 /// Line index of `side` (0=A, 1=B, 2=C) at an alignment row.
 pub fn row_line(row: &AlignRow, side: usize) -> Option<usize> {
@@ -40,6 +42,36 @@ pub fn highlight_ranges(row: &AlignRow, side: usize) -> Vec<(usize, usize)> {
         _ => {}
     }
     out.sort_unstable();
+    out
+}
+
+/// Zero-width fine-diff boundary markers for one pane side (pure insertions on
+/// the left line, pure deletions on the right line), sorted and deduplicated.
+pub fn highlight_markers(row: &AlignRow, side: usize) -> Vec<usize> {
+    fn push(out: &mut Vec<usize>, diff: &Option<FineDiff>, left: bool) {
+        if let Some(diff) = diff {
+            let (l, r) = changed_boundaries(diff);
+            out.extend(if left { l } else { r });
+        }
+    }
+    let mut out = Vec::new();
+    match side {
+        0 => {
+            push(&mut out, &row.fine_ab, true);
+            push(&mut out, &row.fine_ac, true);
+        }
+        1 => {
+            push(&mut out, &row.fine_ab, false);
+            push(&mut out, &row.fine_bc, true);
+        }
+        2 => {
+            push(&mut out, &row.fine_bc, false);
+            push(&mut out, &row.fine_ac, false);
+        }
+        _ => {}
+    }
+    out.sort_unstable();
+    out.dedup();
     out
 }
 
@@ -575,6 +607,31 @@ mod tests {
         let (a, b, c) = (lines(a), lines(b), lines(c));
         let rows = align_rows(&a, &b, Some(&c), &DiffOptions::default(), &[]).unwrap();
         MergeDoc::new(a, b, Some(c), rows)
+    }
+
+    #[test]
+    fn fine_markers_merge_pair_boundaries_and_dedup() {
+        let row = AlignRow {
+            a: Some(0),
+            b: Some(0),
+            c: Some(0),
+            fine_ab: rdiff_core::fine_diff("hello world", "hello brave world"),
+            fine_ac: rdiff_core::fine_diff("hello world", "hello"),
+            fine_bc: None,
+            ..Default::default()
+        };
+        assert_eq!(highlight_markers(&row, 0), vec![6]);
+        assert!(highlight_markers(&row, 1).is_empty());
+        assert_eq!(highlight_markers(&row, 2), vec![5]);
+
+        let delete_row = AlignRow {
+            a: Some(0),
+            b: Some(0),
+            fine_ab: rdiff_core::fine_diff("hello brave world", "hello world"),
+            ..Default::default()
+        };
+        assert_eq!(highlight_markers(&delete_row, 1), vec![6]);
+        assert!(highlight_markers(&delete_row, 0).is_empty());
     }
 
     #[test]
