@@ -2,9 +2,9 @@
 
 ## 当前状态与下一步
 
-- 状态：计划完成，等待实施授权（尚未修改代码）
-- 首个交付入口：设置弹窗新增 `Git` 标签页，写入全局或当前仓库的 Git 配置
-- 下一步：获得授权后先实现 `git_integration` 模块与临时配置测试，再接入设置页
+- 状态：已完成（提交 `2a7deb924d`）
+- 首个交付入口：设置弹窗新增 `Git` 标签页，支持全局/当前仓库 Git 配置
+- 下一步：无
 
 ## 用户请求
 
@@ -96,6 +96,17 @@
 | R5 | 后台执行期间界面不卡顿，完成/失败有 toast 与状态刷新 | 无头 UI 测试（`run_until_parked`） |
 | R6 | 英文 1000×640 六标签布局、Git 页全部控件可见；中英文文案齐全 | 现有布局测试扩展 + 词典测试 + 截图 |
 | R7 | README 不膨胀，详细说明位于 `docs/usage.md` / `docs/features.md` | 文档检查 |
+
+## 验收记录（2026-12-30）
+
+- R1：设置弹窗新增 `Git` 标签；作用域可切换全局/当前仓库，当前仓库由输入文件路径检测；本地作用域无仓库时禁用并显示原因。证据：`settings_git_tab_installs_and_removes_rdiff_config`、`local_target_writes_repository_config`。
+- R2：安装写入 5 个键，重复安装幂等，保留无关 Git 配置。证据：`install_inspect_uninstall_round_trip_preserves_other_config`。
+- R3：移除清理 rdiff 专用键，默认工具被改为其他值时保留。证据：`uninstall_keeps_defaults_changed_to_another_tool`。
+- R4：缺失 Git 时显示错误并禁用安装，不崩溃、不误写。证据：`missing_git_reports_error_without_panicking`、UI 错误态断言。
+- R5：检测/安装/移除在后台执行，完成后刷新状态并显示 toast；真实窗口使用隔离 `GIT_CONFIG_GLOBAL` 点击安装成功写入并能读回。
+- R6：`modern_chrome_renders_at_minimum_size_light_dark_english` 扩展检查六标签与 Git 页控件在 1000×640 英文下可见；词典测试覆盖新增英文翻译。
+- R7：更新 `docs/usage.md` 与 `docs/features.md`，README 保持精简。
+- 验证：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（172 + 8 + 60）全部通过。
 
 ## 非目标
 
