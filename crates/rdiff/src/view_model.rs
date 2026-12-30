@@ -69,6 +69,10 @@ pub struct InputModel {
     /// Per row: merge group index (merge mode only; `usize::MAX` otherwise).
     pub row_group: Vec<usize>,
     pub groups: Vec<GroupMeta>,
+    /// Contiguous diff blocks (hunks) used by delta navigation and counting.
+    /// In merge mode these are the non-stable merge groups so Split/Join is
+    /// respected; otherwise contiguous changed/conflict rows are grouped.
+    pub delta_blocks: Vec<Range<usize>>,
 }
 
 /// Overview mark mode: normal (changes + conflicts), or pairwise diffs.
@@ -110,6 +114,27 @@ impl InputModel {
             }
         }
         let _ = three_way;
+        let delta_blocks = if merge && !groups.is_empty() {
+            groups
+                .iter()
+                .filter(|group| group.kind != GroupKind::Stable)
+                .map(|group| group.rows.clone())
+                .collect()
+        } else {
+            let mut blocks = Vec::new();
+            let mut start: Option<usize> = None;
+            for row in 0..rows.len() {
+                if changed[row] || conflict[row] {
+                    start.get_or_insert(row);
+                } else if let Some(block_start) = start.take() {
+                    blocks.push(block_start..row);
+                }
+            }
+            if let Some(block_start) = start {
+                blocks.push(block_start..rows.len());
+            }
+            blocks
+        };
         InputModel {
             rows: rows.to_vec(),
             merge,
@@ -118,6 +143,7 @@ impl InputModel {
             whitespace_only,
             row_group,
             groups,
+            delta_blocks,
         }
     }
 
@@ -420,6 +446,34 @@ mod tests {
         assert_eq!(model.group_of_row(1), Some(1));
         assert_eq!(model.groups.len(), 3);
         assert_eq!(model.overview_marks(), vec![(1, 2)]);
+    }
+
+    #[test]
+    fn delta_blocks_group_contiguous_changed_rows_in_diff_mode() {
+        let a = lines(&["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"]);
+        let b = lines(&["r0", "R1", "R2", "R3", "r4", "r5", "R6", "R7"]);
+        let rows = align_rows(&a, &b, None, &DiffOptions::default(), &[]).unwrap();
+        let model = InputModel::build(&rows, false, false, None);
+        assert_eq!(model.delta_blocks, vec![1..4, 6..8]);
+    }
+
+    #[test]
+    fn delta_blocks_follow_merge_groups_and_split_join() {
+        let base = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"];
+        let local = ["r0", "R1", "R2", "R3", "r4", "r5", "R6", "R7"];
+        let doc = doc3(&base, &local, &base);
+        let model = InputModel::build(&doc.rows, true, true, Some(&doc));
+        assert_eq!(model.delta_blocks, vec![1..4, 6..8]);
+
+        let mut split = doc3(&base, &local, &base);
+        split.split_at_row_bounds(2, 2);
+        let split_model = InputModel::build(&split.rows, true, true, Some(&split));
+        assert_eq!(split_model.delta_blocks, vec![1..2, 2..3, 3..4, 6..8]);
+
+        let mut joined = doc3(&base, &local, &base);
+        assert!(joined.join_groups(1, 7));
+        let joined_model = InputModel::build(&joined.rows, true, true, Some(&joined));
+        assert_eq!(joined_model.delta_blocks, vec![1..8]);
     }
 
     #[test]

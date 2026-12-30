@@ -72,7 +72,7 @@ docs/architecture.md
 
 - 点击输入行 → 选中行并同步当前合并组与输出窗格位置（焦点回到根容器，避免误编辑输出）；点击/拖动输出行 → 聚焦输出编辑器、设置选区/光标，同时同步当前组与输入窗格。
 - 输出编辑器（`F2` 或点击输出区聚焦）：键入、`Enter` 插行/拆分、`Backspace`/`Delete` 删除或合并行、方向键/Home/End（+Shift 选区）、鼠标拖选；`OutputEditor` context 绑定 `Ctrl+A/C/X/V/Z/Shift+Z/Y/Enter/D`（覆盖全局 `Ctrl+V` 粘贴输入）；冲突占位行只读并提示先采用 A/B/C；`Esc` 收起选区并交还根焦点。编辑经 `after_editor_change` 标记未保存并重建 `OutputModel`；采用 A/B/C、全局选择、自动解决、正则、选项、手动对齐、重载/换文件等外部重建调用 `editor.reset` 清理撤销栈并同步光标。
-- 导航：`Ctrl+Space` 当前差异（合并模式取当前组起始对齐行，否则当前/下一个差异）、`Ctrl+Home`/`Ctrl+End` 首个/末个差异；输入区聚焦时 `↑/↓/PgUp/PgDn/Home/End` 移动当前行并同步输入/输出滚动与选中（输出编辑器聚焦时由编辑器的方向键逻辑消费）。
+- 导航：`InputModel::delta_blocks` 预计算差异块——合并模式取 `GroupKind != Stable` 的 `MergeGroup`（尊重 Split/Join），普通 diff 把连续 `changed || conflict` 行合并为块；`F8`/`Shift+F8`、命令栏上一/下一差异与差异下拉 `当前/总数` 均按块计数，下一/上一差异跳到相邻块起始行，`Ctrl+Space` 当前差异在块内回到当前块起始行否则跳到下一块起始行，`Ctrl+Home`/`Ctrl+End` 跳到首/末块起始行。状态栏「差异行」仍统计行数；输入区聚焦时 `↑/↓/PgUp/PgDn/Home/End` 仍按行移动并同步输入/输出滚动与选中（输出编辑器聚焦时由编辑器的方向键逻辑消费）。
 - 查找与 Diff 段落：`Ctrl+F` 打开查找条（`InputState` 值变化经 `cx.observe` 同步，支持 IME 与 `set_value`），`F3`/`Shift+F3` 在输入与输出命中间循环定位并高亮；关闭清除高亮。合并操作栏「拆分差异」/「合并差异」调用 `MergeDoc::split_at_row_bounds` / `join_groups`，走统一确认并标记未保存。
 - 布局操作：选项弹层中可切换自动换行、行号、并排/上下、各输入窗格显示、概览模式（标准 / A↔B / A↔C / B↔C）、保存备份与自动复制开关，并「恢复默认布局」（重置比例/隐藏/方向/窗口尺寸并从比例重建滚动位置）；分隔条、概览条与滚动条按 `RowMetrics` 几何交互，拖动在鼠标释放时保存设置。
 - 保存/导出/统计：保存覆盖既有输出前按 `create_backup_files` 写 `<输出>.orig`；状态栏「导出 HTML」与 `Ctrl+P` 生成临时 HTML 并交给默认浏览器；「统计」打开 `Modal::Stats` 展示 `stats::compute_stats` 结果（文本或二进制）。

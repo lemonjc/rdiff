@@ -2305,20 +2305,28 @@ impl RdiffApp {
     fn nav_delta(&mut self, direction: i32, cx: &mut Context<Self>) {
         self.cancel_pending_advance();
         self.toast = None;
-        let len = self.model.rows.len();
-        if len == 0 {
+        if self.model.rows.is_empty() {
             return;
         }
-        let mut cursor = self.current_row as i64 + direction as i64;
-        while cursor >= 0 && (cursor as usize) < len {
-            let row = cursor as usize;
-            if self.model.changed[row] {
-                self.select_row(row, false, cx);
-                self.scroll_to_row(row);
-                cx.notify();
-                return;
-            }
-            cursor += direction as i64;
+        let target = if direction > 0 {
+            self.model
+                .delta_blocks
+                .iter()
+                .find(|block| block.start > self.current_row)
+                .map(|block| block.start)
+        } else {
+            self.model
+                .delta_blocks
+                .iter()
+                .rev()
+                .find(|block| block.end <= self.current_row)
+                .map(|block| block.start)
+        };
+        if let Some(row) = target {
+            self.select_row(row, false, cx);
+            self.scroll_to_row(row);
+            cx.notify();
+            return;
         }
         self.toast = Some(if direction > 0 {
             self.tr("已到最后一个差异")
@@ -3179,9 +3187,7 @@ impl RdiffApp {
     }
 
     fn jump_first_delta(&mut self, cx: &mut Context<Self>) {
-        let Some(row) = (0..self.model.rows.len())
-            .find(|row| self.model.changed[*row] || self.model.conflict[*row])
-        else {
+        let Some(row) = self.model.delta_blocks.first().map(|block| block.start) else {
             self.toast = Some(self.tr("没有差异"));
             cx.notify();
             return;
@@ -3192,10 +3198,7 @@ impl RdiffApp {
     }
 
     fn jump_last_delta(&mut self, cx: &mut Context<Self>) {
-        let Some(row) = (0..self.model.rows.len())
-            .rev()
-            .find(|row| self.model.changed[*row] || self.model.conflict[*row])
-        else {
+        let Some(row) = self.model.delta_blocks.last().map(|block| block.start) else {
             self.toast = Some(self.tr("没有差异"));
             cx.notify();
             return;
@@ -3209,19 +3212,18 @@ impl RdiffApp {
         if self.model.rows.is_empty() {
             return;
         }
-        let target = if self.model.merge
-            && let Some(group) = self.current_group
-            && let Some(meta) = self.model.groups.get(group)
-        {
-            Some(meta.rows.start)
-        } else if self.current_row < self.model.rows.len()
-            && (self.model.changed[self.current_row] || self.model.conflict[self.current_row])
-        {
-            Some(self.current_row)
-        } else {
-            (self.current_row..self.model.rows.len())
-                .find(|row| self.model.changed[*row] || self.model.conflict[*row])
-        };
+        let target = self
+            .model
+            .delta_blocks
+            .iter()
+            .find(|block| block.start <= self.current_row && self.current_row < block.end)
+            .or_else(|| {
+                self.model
+                    .delta_blocks
+                    .iter()
+                    .find(|block| block.start > self.current_row)
+            })
+            .map(|block| block.start);
         let Some(row) = target else {
             self.toast = Some(self.tr("当前没有差异"));
             cx.notify();
@@ -5088,24 +5090,13 @@ impl RdiffApp {
 
     fn render_delta_menu(&self, cx: &mut Context<Self>) -> Popover {
         let is_open = self.picker == Some(Picker::DeltaMenu);
-        let has_diff_rows = self.model.changed.iter().any(|changed| *changed)
-            || self.model.conflict.iter().any(|conflict| *conflict);
-        let total = self
-            .model
-            .changed
-            .iter()
-            .zip(self.model.conflict.iter())
-            .filter(|(changed, conflict)| **changed || **conflict)
-            .count();
+        let has_diff_rows = !self.model.delta_blocks.is_empty();
+        let total = self.model.delta_blocks.len();
         let current = self
             .model
-            .changed
+            .delta_blocks
             .iter()
-            .zip(self.model.conflict.iter())
-            .enumerate()
-            .filter(|(row, (changed, conflict))| {
-                (**changed || **conflict) && *row <= self.current_row
-            })
+            .filter(|block| block.start <= self.current_row)
             .count();
         let delta_label = format!("{current}/{total}");
         let delta_tooltip = self.tr("差异跳转");
@@ -10963,6 +10954,138 @@ mod tests {
             window.click("current-delta-btn", cx);
             window.render_frame(cx);
             app.read_with(cx, |app, _| assert_eq!(app.current_row, 5));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn delta_navigation_groups_contiguous_rows_into_blocks(cx: &mut TestAppContext) {
+        let base = "r0\nr1\nr2\nr3\nr4\nr5\nr6\nr7\n";
+        let local = "r0\nR1\nR2\nR3\nr4\nr5\nR6\nR7\n";
+        let mut session = file_session(&[("base.txt", base), ("local.txt", local)]);
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.is_merge());
+                assert_eq!(app.model.delta_blocks, vec![1..4, 6..8]);
+                assert_eq!(app.current_row, 0);
+            });
+            assert!(
+                window
+                    .find("delta-menu-btn")
+                    .label()
+                    .unwrap_or_default()
+                    .contains("0/2")
+            );
+            window.press("f8", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 1));
+            assert!(
+                window
+                    .find("delta-menu-btn")
+                    .label()
+                    .unwrap_or_default()
+                    .contains("1/2")
+            );
+            // Repeated next moves over the whole 1..4 block, not row by row.
+            window.press("f8", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 6));
+            assert!(
+                window
+                    .find("delta-menu-btn")
+                    .label()
+                    .unwrap_or_default()
+                    .contains("2/2")
+            );
+            window.press("f8", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.current_row, 6);
+                assert_eq!(app.toast.as_deref(), Some("已到最后一个差异"));
+            });
+            window.click("prev-delta-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 1));
+            window.click("prev-delta-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.current_row, 1);
+                assert_eq!(app.toast.as_deref(), Some("已到第一个差异"));
+            });
+            // Current diff from inside a block returns to its first row.
+            app.update(cx, |app, cx| app.select_row(2, false, cx));
+            window.click("delta-menu-btn", cx);
+            window.render_frame(cx);
+            window.click("current-delta-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 1));
+            // Last diff selects the last block start (row 6, not row 7).
+            window.click("delta-menu-btn", cx);
+            window.render_frame(cx);
+            window.click("last-delta-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 6));
+            window.click("delta-menu-btn", cx);
+            window.render_frame(cx);
+            window.click("first-delta-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 1));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn merge_delta_navigation_tracks_split_and_join_groups(cx: &mut TestAppContext) {
+        let base = "r0\nr1\nr2\nr3\nr4\nr5\nr6\nr7\n";
+        let local = "r0\nL1\nL2\nL3\nr4\nr5\nL6\nL7\n";
+        let remote = "r0\nT1\nT2\nT3\nr4\nr5\nT6\nT7\n";
+        let mut session = file_session(&[
+            ("base.txt", base),
+            ("local.txt", local),
+            ("remote.txt", remote),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.model.delta_blocks, vec![1..4, 6..8]);
+                assert_eq!(app.current_row, 1);
+            });
+            window.press("f8", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 6));
+            window.click("prev-delta-btn", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 1));
+
+            // Split the first conflict group at row 2: three separate blocks.
+            app.update(cx, |app, cx| app.select_row(2, false, cx));
+            window.click("split-diff-btn", cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.model.delta_blocks, vec![1..2, 2..3, 3..4, 6..8]);
+            });
+            app.update(cx, |app, cx| app.select_row(1, false, cx));
+            window.press("f8", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 2));
+            window.press("f8", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 3));
+            window.press("f8", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 6));
+
+            // Joining across the split blocks and gap collapses to one block.
+            app.update(cx, |app, cx| {
+                app.select_row(1, false, cx);
+                app.select_row(7, true, cx);
+            });
+            window.click("join-diff-btn", cx);
+            window.render_frame(cx);
+            if window.try_find("confirm-continue-btn").is_some() {
+                window.click("confirm-continue-btn", cx);
+                window.render_frame(cx);
+            }
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.model.delta_blocks, vec![1..8]);
+            });
         })
         .unwrap();
     }
