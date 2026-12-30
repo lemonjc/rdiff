@@ -1,5 +1,6 @@
 //! Render-ready projections of the core engine state (no GPUI dependency).
 
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
 use rdiff_core::{AlignRow, FineDiff, GroupKind, MergeDoc, Side, changed_ranges};
@@ -56,6 +57,17 @@ impl GroupMeta {
     }
 }
 
+/// Visual classification of an aligned row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowDiffKind {
+    Unchanged,
+    Added,
+    Removed,
+    Modified,
+    Moved,
+    Whitespace,
+}
+
 /// Projection of the aligned input panes.
 pub struct InputModel {
     pub rows: Vec<AlignRow>,
@@ -73,6 +85,8 @@ pub struct InputModel {
     /// In merge mode these are the non-stable merge groups so Split/Join is
     /// respected; otherwise contiguous changed/conflict rows are grouped.
     pub delta_blocks: Vec<Range<usize>>,
+    /// Per-row semantic classification used for diff backgrounds and legends.
+    pub row_kinds: Vec<RowDiffKind>,
 }
 
 /// Overview mark mode: normal (changes + conflicts), or pairwise diffs.
@@ -86,7 +100,18 @@ pub enum OverviewMode {
 }
 
 impl InputModel {
+    #[cfg(test)]
     pub fn build(rows: &[AlignRow], three_way: bool, merge: bool, doc: Option<&MergeDoc>) -> Self {
+        Self::build_with_lines(rows, three_way, merge, doc, None)
+    }
+
+    pub fn build_with_lines(
+        rows: &[AlignRow],
+        three_way: bool,
+        merge: bool,
+        doc: Option<&MergeDoc>,
+        lines: Option<&[&[String]; 3]>,
+    ) -> Self {
         let changed: Vec<bool> = rows.iter().map(|row| row_changed(row, three_way)).collect();
         let whitespace_only: Vec<bool> = rows
             .iter()
@@ -135,6 +160,7 @@ impl InputModel {
             }
             blocks
         };
+        let row_kinds = classify_row_kinds(rows, three_way, &changed, &whitespace_only, lines);
         InputModel {
             rows: rows.to_vec(),
             merge,
@@ -144,6 +170,7 @@ impl InputModel {
             row_group,
             groups,
             delta_blocks,
+            row_kinds,
         }
     }
 
@@ -203,6 +230,122 @@ impl InputModel {
         }
         marks
     }
+}
+
+fn classify_row_kinds(
+    rows: &[AlignRow],
+    three_way: bool,
+    changed: &[bool],
+    whitespace_only: &[bool],
+    lines: Option<&[&[String]; 3]>,
+) -> Vec<RowDiffKind> {
+    let mut kinds: Vec<RowDiffKind> = rows
+        .iter()
+        .enumerate()
+        .map(|(row_idx, row)| {
+            if !changed[row_idx] {
+                return RowDiffKind::Unchanged;
+            }
+            if whitespace_only[row_idx] {
+                return RowDiffKind::Whitespace;
+            }
+            let has_a = row.a.is_some();
+            let has_b = row.b.is_some();
+            let has_c = row.c.is_some();
+            if three_way {
+                if !has_a && (has_b || has_c) {
+                    RowDiffKind::Added
+                } else if has_a && !(has_b && has_c) {
+                    RowDiffKind::Removed
+                } else if has_a && has_b && has_c {
+                    RowDiffKind::Modified
+                } else {
+                    RowDiffKind::Unchanged
+                }
+            } else {
+                match (has_a, has_b) {
+                    (true, false) => RowDiffKind::Removed,
+                    (false, true) => RowDiffKind::Added,
+                    (true, true) => RowDiffKind::Modified,
+                    (false, false) => RowDiffKind::Unchanged,
+                }
+            }
+        })
+        .collect();
+    if let Some(lines) = lines {
+        let branches: &[usize] = if three_way { &[1, 2] } else { &[1] };
+        for &branch in branches {
+            mark_moved_blocks(rows, lines, branch, &mut kinds);
+        }
+    }
+    kinds
+}
+
+fn mark_moved_blocks(
+    rows: &[AlignRow],
+    lines: &[&[String]; 3],
+    branch: usize,
+    kinds: &mut [RowDiffKind],
+) {
+    let source_runs = collect_move_runs(rows, lines, 0, |row| {
+        row.a.is_some() && row_line(row, branch).is_none()
+    });
+    if source_runs.is_empty() {
+        return;
+    }
+    let dest_runs = collect_move_runs(rows, lines, branch, |row| {
+        row.a.is_none() && row_line(row, branch).is_some()
+    });
+    if dest_runs.is_empty() {
+        return;
+    }
+    let mut destinations: HashMap<Vec<&str>, VecDeque<Range<usize>>> = HashMap::new();
+    for (range, content) in dest_runs {
+        destinations.entry(content).or_default().push_back(range);
+    }
+    for (source_range, content) in source_runs {
+        let Some(queue) = destinations.get_mut(&content) else {
+            continue;
+        };
+        let Some(destination_range) = queue.pop_front() else {
+            continue;
+        };
+        for row in source_range.chain(destination_range) {
+            if let Some(kind) = kinds.get_mut(row) {
+                *kind = RowDiffKind::Moved;
+            }
+        }
+    }
+}
+
+fn collect_move_runs<'a>(
+    rows: &[AlignRow],
+    lines: &'a [&'a [String]; 3],
+    content_side: usize,
+    predicate: impl Fn(&AlignRow) -> bool,
+) -> Vec<(Range<usize>, Vec<&'a str>)> {
+    let mut runs = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut content: Vec<&'a str> = Vec::new();
+    for (row_idx, row) in rows.iter().enumerate() {
+        let line = if predicate(row) {
+            row_line(row, content_side)
+                .and_then(|idx| lines.get(content_side)?.get(idx))
+                .map(String::as_str)
+        } else {
+            None
+        };
+        if let Some(line) = line {
+            start.get_or_insert(row_idx);
+            content.push(line);
+        } else if let Some(run_start) = start.take() {
+            runs.push((run_start..row_idx, std::mem::take(&mut content)));
+        }
+    }
+    if let Some(run_start) = start {
+        runs.push((run_start..rows.len(), content));
+    }
+    runs
 }
 
 fn row_whitespace_only(row: &AlignRow, three_way: bool) -> bool {
@@ -474,6 +617,173 @@ mod tests {
         assert!(joined.join_groups(1, 7));
         let joined_model = InputModel::build(&joined.rows, true, true, Some(&joined));
         assert_eq!(joined_model.delta_blocks, vec![1..8]);
+    }
+
+    #[test]
+    fn row_kinds_classify_two_way_diff() {
+        let a = lines(&["same", "gone", "old", "ws ", "tail"]);
+        let b = lines(&["same", "new", "ws", "tail", "added"]);
+        let rows = vec![
+            AlignRow {
+                a: Some(0),
+                b: Some(0),
+                ..Default::default()
+            },
+            AlignRow {
+                a: Some(1),
+                ..Default::default()
+            },
+            AlignRow {
+                a: Some(2),
+                b: Some(1),
+                fine_ab: Some(Vec::new()),
+                ..Default::default()
+            },
+            AlignRow {
+                a: Some(3),
+                b: Some(2),
+                eq_ab: true,
+                fine_ab: Some(Vec::new()),
+                ..Default::default()
+            },
+            AlignRow {
+                a: Some(4),
+                b: Some(3),
+                eq_ab: true,
+                ..Default::default()
+            },
+            AlignRow {
+                b: Some(4),
+                ..Default::default()
+            },
+        ];
+        let refs = [a.as_slice(), b.as_slice(), &[]];
+        let model = InputModel::build_with_lines(&rows, false, false, None, Some(&refs));
+        assert_eq!(
+            model.row_kinds,
+            vec![
+                RowDiffKind::Unchanged,
+                RowDiffKind::Removed,
+                RowDiffKind::Modified,
+                RowDiffKind::Whitespace,
+                RowDiffKind::Unchanged,
+                RowDiffKind::Added,
+            ]
+        );
+    }
+
+    #[test]
+    fn row_kinds_pair_exact_moved_blocks_but_not_modified_blocks() {
+        let a = lines(&["h0", "moved1", "moved2", "h1", "keep"]);
+        let b = lines(&["h0", "h1", "keep", "moved1", "moved2"]);
+        let mut rows = vec![
+            AlignRow {
+                a: Some(0),
+                b: Some(0),
+                ..Default::default()
+            },
+            AlignRow {
+                a: Some(1),
+                ..Default::default()
+            },
+            AlignRow {
+                a: Some(2),
+                ..Default::default()
+            },
+            AlignRow {
+                a: Some(3),
+                b: Some(1),
+                ..Default::default()
+            },
+            AlignRow {
+                a: Some(4),
+                b: Some(2),
+                ..Default::default()
+            },
+            AlignRow {
+                b: Some(3),
+                ..Default::default()
+            },
+            AlignRow {
+                b: Some(4),
+                ..Default::default()
+            },
+        ];
+        let refs = [a.as_slice(), b.as_slice(), &[]];
+        let model = InputModel::build_with_lines(&rows, false, false, None, Some(&refs));
+        assert_eq!(
+            model.row_kinds,
+            vec![
+                RowDiffKind::Unchanged,
+                RowDiffKind::Moved,
+                RowDiffKind::Moved,
+                RowDiffKind::Unchanged,
+                RowDiffKind::Unchanged,
+                RowDiffKind::Moved,
+                RowDiffKind::Moved,
+            ]
+        );
+        // A single changed line means this is an add/remove, not a move.
+        rows[6].b = Some(4);
+        let modified_b = lines(&["h0", "h1", "keep", "moved1", "movedX"]);
+        let refs = [a.as_slice(), modified_b.as_slice(), &[]];
+        let model = InputModel::build_with_lines(&rows, false, false, None, Some(&refs));
+        assert_eq!(model.row_kinds[1], RowDiffKind::Removed);
+        assert_eq!(model.row_kinds[2], RowDiffKind::Removed);
+        assert_eq!(model.row_kinds[5], RowDiffKind::Added);
+        assert_eq!(model.row_kinds[6], RowDiffKind::Added);
+    }
+
+    #[test]
+    fn row_kinds_three_way_and_branch_moves() {
+        let base = lines(&["h", "m1", "m2", "x"]);
+        let local = lines(&["h", "x", "m1", "m2"]);
+        let remote = lines(&["h", "m1", "m2", "x"]);
+        let rows = vec![
+            AlignRow {
+                a: Some(0),
+                b: Some(0),
+                c: Some(0),
+                ..Default::default()
+            },
+            AlignRow {
+                a: Some(1),
+                c: Some(1),
+                ..Default::default()
+            },
+            AlignRow {
+                a: Some(2),
+                c: Some(2),
+                ..Default::default()
+            },
+            AlignRow {
+                a: Some(3),
+                b: Some(1),
+                c: Some(3),
+                ..Default::default()
+            },
+            AlignRow {
+                b: Some(2),
+                ..Default::default()
+            },
+            AlignRow {
+                b: Some(3),
+                ..Default::default()
+            },
+        ];
+        let refs = [base.as_slice(), local.as_slice(), remote.as_slice()];
+        let model = InputModel::build_with_lines(&rows, true, true, None, Some(&refs));
+        assert_eq!(
+            model.row_kinds,
+            vec![
+                RowDiffKind::Unchanged,
+                RowDiffKind::Moved,
+                RowDiffKind::Moved,
+                RowDiffKind::Unchanged,
+                RowDiffKind::Moved,
+                RowDiffKind::Moved,
+            ]
+        );
     }
 
     #[test]

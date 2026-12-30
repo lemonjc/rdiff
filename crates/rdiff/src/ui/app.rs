@@ -634,11 +634,17 @@ impl RdiffApp {
         let show_line_numbers = settings.show_line_numbers;
         let syntax_highlight = settings.syntax_highlight;
         let lines = lines_from_session(&session);
-        let model = Rc::new(InputModel::build(
+        let line_refs = [
+            lines[0].as_slice(),
+            lines[1].as_slice(),
+            lines[2].as_slice(),
+        ];
+        let model = Rc::new(InputModel::build_with_lines(
             &session.rows,
             session.three_way(),
             session.merge_active(),
             session.doc.as_ref(),
+            Some(&line_refs),
         ));
         let conflict_label = translate(&settings.language, "«合并冲突»");
         let output_model = if session.merge_active() {
@@ -1365,11 +1371,17 @@ impl RdiffApp {
     }
 
     fn sync_models(&mut self, cx: &mut Context<Self>) {
-        self.model = Rc::new(InputModel::build(
+        let line_refs = [
+            self.lines[0].as_slice(),
+            self.lines[1].as_slice(),
+            self.lines[2].as_slice(),
+        ];
+        self.model = Rc::new(InputModel::build_with_lines(
             &self.session.rows,
             self.session.three_way(),
             self.session.merge_active(),
             self.session.doc.as_ref(),
+            Some(&line_refs),
         ));
         let conflict_label = self.tr("«合并冲突»");
         self.output_model = if self.session.merge_active() {
@@ -5106,6 +5118,12 @@ impl RdiffApp {
         let first_key = self.key_hint("first_delta");
         let current_key = self.key_hint("current_delta");
         let last_key = self.key_hint("last_delta");
+        let legend_title = self.tr("差异颜色");
+        let legend_added = self.tr("新增");
+        let legend_removed = self.tr("减少");
+        let legend_modified = self.tr("更改");
+        let legend_moved = self.tr("移动");
+        let legend_whitespace = self.tr("空白差异");
         let entity = cx.entity();
         let open_entity = entity.clone();
         let first_entity = entity.clone();
@@ -5201,12 +5219,45 @@ impl RdiffApp {
                 } else {
                     last_row
                 };
+                let kinds = crate::ui::paint::DiffKindPalette::for_mode(cx.theme().mode.is_dark());
+                let chip = |label: String, tint: crate::ui::paint::DiffKindTint| {
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .size(px(10.))
+                                .rounded(px(2.))
+                                .bg(tint.bg)
+                                .border_1()
+                                .border_color(tint.accent),
+                        )
+                        .child(div().text_xs().text_color(muted).child(label))
+                        .into_any_element()
+                };
+                let legend = v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(legend_title.clone()),
+                    )
+                    .child(h_flex().flex_wrap().gap_x_2().gap_y_1().children([
+                        chip(legend_added.clone(), kinds.added),
+                        chip(legend_removed.clone(), kinds.removed),
+                        chip(legend_modified.clone(), kinds.modified),
+                        chip(legend_moved.clone(), kinds.moved),
+                        chip(legend_whitespace.clone(), kinds.whitespace),
+                    ]));
                 v_flex()
                     .w(px(196.))
                     .gap_1()
                     .child(first_row)
                     .child(current_row)
                     .child(last_row)
+                    .child(div().h(px(1.)).my(px(2.)).bg(cx.theme().border))
+                    .child(legend)
             })
     }
 

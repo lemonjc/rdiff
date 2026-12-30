@@ -165,11 +165,19 @@ pub fn render_html_for(session: &Session, locale: &str) -> String {
     let conflict_label = translate(locale, "«合并冲突»");
     let output_model =
         merge_output.map(|doc| OutputModel::build_with_placeholder(doc, &conflict_label));
-    let input_model = InputModel::build(
+    let line_refs: [&[String]; 3] = std::array::from_fn(|side| {
+        session
+            .inputs
+            .get(side)
+            .map(|slot| slot.source.lines.as_slice())
+            .unwrap_or(&[])
+    });
+    let input_model = InputModel::build_with_lines(
         &session.rows,
         session.three_way(),
         session.merge_active(),
         session.doc.as_ref(),
+        Some(&line_refs),
     );
     let input_syntax: Vec<Option<Vec<Vec<SyntaxSpan>>>> = (0..side_count)
         .map(|side| {
@@ -205,9 +213,12 @@ th,td{border:1px solid #d0d7de;padding:2px 6px;vertical-align:top;white-space:pr
 th{background:#f6f8fa;text-align:left;font-family:system-ui,sans-serif}\
 .ln{color:#8c959f;text-align:right;width:5ch;user-select:none}\
 .fine{background:#ffe082}\
-.changed{background:#eaf5ff}\
+.added{background:#e6f4ea}\
+.removed{background:#fdecea}\
+.modified{background:#e8f0fe}\
+.moved{background:#f3e8ff}\
+.whitespace{background:#fff8c5}\
 .conflict{background:#ffebe9}\
-.ws{background:#fff8c5}\
 .missing{color:#8c959f;font-style:italic}\
 .output-cell{background:#f6f8fa}\
 .output-line{display:block}\
@@ -267,12 +278,20 @@ th{background:#f6f8fa;text-align:left;font-family:system-ui,sans-serif}\
         html.push_str("<tr>");
         let row_class = if input_model.conflict[row_idx] {
             "conflict"
-        } else if input_model.whitespace_only[row_idx] {
-            "ws"
-        } else if input_model.changed[row_idx] {
-            "changed"
         } else {
-            ""
+            match input_model
+                .row_kinds
+                .get(row_idx)
+                .copied()
+                .unwrap_or(crate::view_model::RowDiffKind::Unchanged)
+            {
+                crate::view_model::RowDiffKind::Added => "added",
+                crate::view_model::RowDiffKind::Removed => "removed",
+                crate::view_model::RowDiffKind::Modified => "modified",
+                crate::view_model::RowDiffKind::Moved => "moved",
+                crate::view_model::RowDiffKind::Whitespace => "whitespace",
+                crate::view_model::RowDiffKind::Unchanged => "",
+            }
         };
         let _ = write!(html, "<td class=\"ln\">{}</td>", row_idx + 1);
         for side in 0..side_count {
@@ -507,7 +526,7 @@ mod tests {
         assert!(html.contains("B: b.html"));
         assert!(!html.contains("C:"));
         assert!(!html.contains("合并输出"));
-        assert!(html.contains("class=\"changed\""));
+        assert!(html.contains("class=\"modified\""));
         assert!(html.contains("class=\"fine\""));
 
         let s3 = session(
@@ -524,6 +543,28 @@ mod tests {
 
         let s_missing = session(&[("a", "x\ny\n"), ("b", "x\n")], false);
         assert!(render_html(&s_missing).contains("class=\"missing\""));
+    }
+
+    #[test]
+    fn html_uses_semantic_diff_row_classes() {
+        let added_removed = session(
+            &[("a.txt", "h\ngone\nx\n"), ("b.txt", "h\nx\nnew\n")],
+            false,
+        );
+        let html = render_html(&added_removed);
+        assert!(html.contains("class=\"added\""));
+        assert!(html.contains("class=\"removed\""));
+
+        let moved = session(
+            &[("a.txt", "h\nm1\nm2\nx\n"), ("b.txt", "h\nx\nm1\nm2\n")],
+            false,
+        );
+        let html = render_html(&moved);
+        assert!(html.contains("class=\"moved\""));
+
+        let whitespace = session(&[("a.txt", "x = 1;\n"), ("b.txt", "x  =  1;\n")], false);
+        let html = render_html(&whitespace);
+        assert!(html.contains("class=\"whitespace\""));
     }
 
     #[test]

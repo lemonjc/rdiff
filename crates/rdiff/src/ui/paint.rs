@@ -21,7 +21,9 @@ use crate::editor::{EditorPos, clamp_col};
 use crate::row_metrics::{InputWrapStore, OutputWrapStore};
 use crate::search::{OutputRowMatches, SideRowMatches};
 use crate::syntax::{SyntaxKind, SyntaxSpan};
-use crate::view_model::{InputModel, InputTextSelection, OutputModel, highlight_ranges, row_line};
+use crate::view_model::{
+    InputModel, InputTextSelection, OutputModel, RowDiffKind, highlight_ranges, row_line,
+};
 
 pub use crate::row_metrics::ROW_HEIGHT;
 const SCROLLBAR_THICKNESS: f32 = 8.0;
@@ -31,6 +33,54 @@ pub const SUMMARY_WIDTH: f32 = 18.0;
 pub const GUTTER_WIDTH: f32 = 46.0;
 pub const TEXT_PAD: f32 = 8.0;
 pub const OVERVIEW_WIDTH: f32 = 22.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiffKindTint {
+    pub accent: Hsla,
+    pub bg: Hsla,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiffKindPalette {
+    pub added: DiffKindTint,
+    pub removed: DiffKindTint,
+    pub modified: DiffKindTint,
+    pub moved: DiffKindTint,
+    pub whitespace: DiffKindTint,
+}
+
+impl DiffKindPalette {
+    pub fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                added: diff_tint(0x3fb950, 0.22),
+                removed: diff_tint(0xf47067, 0.18),
+                modified: diff_tint(0x58a6ff, 0.18),
+                moved: diff_tint(0xbc8cff, 0.20),
+                whitespace: diff_tint(0xd29922, 0.15),
+            }
+        } else {
+            Self {
+                added: diff_tint(0x1a7f37, 0.20),
+                removed: diff_tint(0xcf222e, 0.16),
+                modified: diff_tint(0x0969da, 0.15),
+                moved: diff_tint(0x8250df, 0.18),
+                whitespace: diff_tint(0x9a6700, 0.17),
+            }
+        }
+    }
+
+    pub fn tint(&self, kind: RowDiffKind) -> Option<DiffKindTint> {
+        match kind {
+            RowDiffKind::Added => Some(self.added),
+            RowDiffKind::Removed => Some(self.removed),
+            RowDiffKind::Modified => Some(self.modified),
+            RowDiffKind::Moved => Some(self.moved),
+            RowDiffKind::Whitespace => Some(self.whitespace),
+            RowDiffKind::Unchanged => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -56,12 +106,13 @@ pub struct Palette {
     pub filler_bg: Hsla,
     pub output_bg: Hsla,
     pub edited_bg: Hsla,
-    pub ws_marker: Hsla,
     pub ws_delta_bg: Hsla,
     pub editor_selection: Hsla,
     pub caret: Hsla,
     pub find_bg: Hsla,
     pub syntax: SyntaxPalette,
+    pub diff_kinds: DiffKindPalette,
+    pub uniform_diff_bg: Option<Hsla>,
 }
 
 /// Theme-matched colors for semantic syntax tokens (light and dark palettes
@@ -140,6 +191,15 @@ fn tint(mut color: Hsla, alpha: f32) -> Hsla {
     color
 }
 
+fn diff_tint(hex: u32, alpha: f32) -> DiffKindTint {
+    let mut accent: Hsla = gpui_kit::rgb(hex).into();
+    accent.a = 1.0;
+    DiffKindTint {
+        accent,
+        bg: tint(accent, alpha),
+    }
+}
+
 /// Parse `#RRGGBB` or `#RRGGBBAA` into an HSLA color.
 pub fn parse_hex_color(value: &str) -> Option<Hsla> {
     let hex = value.trim().strip_prefix('#')?;
@@ -199,6 +259,7 @@ fn apply_color_overrides(palette: &mut Palette, custom: &BTreeMap<String, String
         palette.a_bg = color;
         palette.b_bg = color;
         palette.c_bg = color;
+        palette.uniform_diff_bg = Some(color);
     }
     if let Some(color) = custom
         .get("conflict_bg")
@@ -217,6 +278,7 @@ fn apply_color_overrides(palette: &mut Palette, custom: &BTreeMap<String, String
         .and_then(|value| parse_hex_color(value))
     {
         palette.ws_delta_bg = color;
+        palette.diff_kinds.whitespace.bg = color;
     }
 }
 
@@ -225,6 +287,7 @@ pub fn palette(cx: &App, custom: &BTreeMap<String, String>) -> Palette {
     let side_a = theme.muted_foreground;
     let side_b = theme.primary;
     let side_c = theme.success;
+    let diff_kinds = DiffKindPalette::for_mode(theme.mode.is_dark());
     let mut palette = Palette {
         bg: theme.background,
         fg: theme.foreground,
@@ -248,12 +311,13 @@ pub fn palette(cx: &App, custom: &BTreeMap<String, String>) -> Palette {
         filler_bg: tint(theme.muted_foreground, 0.07),
         output_bg: theme.background,
         edited_bg: tint(theme.warning, 0.12),
-        ws_marker: tint(theme.warning, 0.95),
-        ws_delta_bg: tint(theme.warning, 0.15),
+        ws_delta_bg: diff_kinds.whitespace.bg,
         editor_selection: tint(theme.primary, 0.35),
         caret: theme.foreground,
         find_bg: tint(theme.warning, 0.55),
         syntax: SyntaxPalette::for_mode(theme.mode.is_dark()),
+        diff_kinds,
+        uniform_diff_bg: None,
     };
     apply_color_overrides(&mut palette, custom);
     palette
@@ -266,6 +330,10 @@ impl Palette {
             1 => self.side_b,
             _ => self.side_c,
         }
+    }
+
+    pub fn diff_kind_tint(&self, kind: RowDiffKind) -> Option<DiffKindTint> {
+        self.diff_kinds.tint(kind)
     }
 
     pub fn side_bg(&self, side: usize) -> Hsla {
@@ -830,21 +898,30 @@ fn paint_input(
             let in_selection = pane
                 .selection
                 .is_some_and(|(start, end)| row >= start && row < end);
+            let row_kind = pane
+                .model
+                .row_kinds
+                .get(row)
+                .copied()
+                .unwrap_or(RowDiffKind::Unchanged);
+            let effective_kind =
+                if pane.model.whitespace_only[row] && !pane.highlight_whitespace_delta {
+                    RowDiffKind::Modified
+                } else {
+                    row_kind
+                };
+            let kind_tint = pane.palette.diff_kind_tint(effective_kind);
             let mut bg = pane.palette.bg;
             if pane.model.conflict[row] {
                 bg = pane.palette.conflict_bg;
             } else if pane.model.changed[row] {
-                if pane.highlight_whitespace_delta && pane.model.whitespace_only[row] {
-                    bg = pane.palette.ws_delta_bg;
+                if let Some(uniform) = pane.palette.uniform_diff_bg {
+                    bg = uniform;
+                } else if let Some(tint) = kind_tint {
+                    bg = tint.bg;
                 } else {
                     bg = pane.palette.side_bg(pane.side);
                 }
-            }
-            if in_selection {
-                bg = pane.palette.selection_bg;
-            }
-            if pane.current_row == Some(row) {
-                bg = pane.palette.current_bg;
             }
             window.paint_quad(quad(
                 row_bounds,
@@ -855,7 +932,8 @@ fn paint_input(
                 BorderStyle::default(),
             ));
 
-            let Some(line_idx) = row_line(&pane.model.rows[row], pane.side) else {
+            let line_idx = row_line(&pane.model.rows[row], pane.side);
+            if line_idx.is_none() {
                 window.paint_quad(quad(
                     row_bounds,
                     px(0.),
@@ -864,6 +942,28 @@ fn paint_input(
                     transparent_black(),
                     BorderStyle::default(),
                 ));
+            }
+            if in_selection {
+                window.paint_quad(quad(
+                    row_bounds,
+                    px(0.),
+                    pane.palette.selection_bg,
+                    px(0.),
+                    transparent_black(),
+                    BorderStyle::default(),
+                ));
+            }
+            if pane.current_row == Some(row) {
+                window.paint_quad(quad(
+                    row_bounds,
+                    px(0.),
+                    pane.palette.current_bg,
+                    px(0.),
+                    transparent_black(),
+                    BorderStyle::default(),
+                ));
+            }
+            let Some(line_idx) = line_idx else {
                 continue;
             };
 
@@ -898,7 +998,7 @@ fn paint_input(
                 window.paint_quad(quad(
                     first,
                     px(0.),
-                    pane.palette.ws_marker,
+                    pane.palette.diff_kinds.whitespace.accent,
                     px(0.),
                     transparent_black(),
                     BorderStyle::default(),
@@ -913,7 +1013,7 @@ fn paint_input(
                 window.paint_quad(quad(
                     second,
                     px(0.),
-                    pane.palette.ws_marker,
+                    pane.palette.diff_kinds.whitespace.accent,
                     px(0.),
                     transparent_black(),
                     BorderStyle::default(),
@@ -926,10 +1026,13 @@ fn paint_input(
                     },
                     size: size(px(3.), (row_height - px(8.)).max(px(4.))),
                 };
+                let accent = kind_tint
+                    .map(|tint| tint.accent)
+                    .unwrap_or_else(|| pane.palette.side_color(pane.side));
                 window.paint_quad(quad(
                     mark,
                     px(1.),
-                    pane.palette.side_color(pane.side),
+                    accent,
                     px(0.),
                     transparent_black(),
                     BorderStyle::default(),
@@ -1829,12 +1932,13 @@ mod tests {
             filler_bg: c,
             output_bg: c,
             edited_bg: c,
-            ws_marker: c,
             ws_delta_bg: c,
             editor_selection: c,
             caret: c,
             find_bg: c,
             syntax: SyntaxPalette::for_mode(true),
+            diff_kinds: DiffKindPalette::for_mode(true),
+            uniform_diff_bg: None,
         }
     }
 
@@ -1968,13 +2072,47 @@ mod tests {
         assert_eq!(palette.a_bg, parse_hex_color("#00ff00").unwrap());
         assert_eq!(palette.b_bg, parse_hex_color("#00ff00").unwrap());
         assert_eq!(palette.c_bg, parse_hex_color("#00ff00").unwrap());
+        assert_eq!(
+            palette.uniform_diff_bg,
+            Some(parse_hex_color("#00ff00").unwrap())
+        );
         assert_eq!(palette.conflict_bg, parse_hex_color("#0000ffcc").unwrap());
         assert_eq!(palette.current_bg, parse_hex_color("#112233").unwrap());
         assert_eq!(palette.ws_delta_bg, parse_hex_color("#445566").unwrap());
+        assert_eq!(
+            palette.diff_kinds.whitespace.bg,
+            parse_hex_color("#445566").unwrap()
+        );
         // Invalid values leave the palette untouched.
         let mut invalid = BTreeMap::new();
         invalid.insert("side_a".to_owned(), "not-a-color".to_owned());
         apply_color_overrides(&mut palette, &invalid);
         assert_eq!(palette.side_a, parse_hex_color("#010203").unwrap());
+    }
+
+    #[test]
+    fn diff_kind_palette_has_distinct_light_and_dark_tints() {
+        for dark in [false, true] {
+            let palette = DiffKindPalette::for_mode(dark);
+            let tints = [
+                palette.added,
+                palette.removed,
+                palette.modified,
+                palette.moved,
+                palette.whitespace,
+            ];
+            for (idx, tint) in tints.iter().enumerate() {
+                assert!(tint.bg.a > 0.05 && tint.bg.a < 0.35);
+                for other in tints.iter().skip(idx + 1) {
+                    assert_ne!(tint.accent, other.accent);
+                }
+            }
+        }
+        let palette = solid_palette();
+        assert_eq!(
+            palette.diff_kind_tint(RowDiffKind::Added),
+            Some(palette.diff_kinds.added)
+        );
+        assert!(palette.diff_kind_tint(RowDiffKind::Unchanged).is_none());
     }
 }
