@@ -2,6 +2,19 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn git_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 pub const TOOL_NAME: &str = "rdiff";
 
 const KEY_DIFF_TOOL: &str = "diff.tool";
@@ -134,7 +147,7 @@ impl GitConfigBackend {
     }
 
     pub fn detect_repo_root(program: &str, start_dir: &Path) -> Result<PathBuf, String> {
-        let output = Command::new(program)
+        let output = git_command(program)
             .arg("-C")
             .arg(start_dir)
             .args(["rev-parse", "--show-toplevel"])
@@ -156,7 +169,7 @@ impl GitConfigBackend {
     }
 
     fn git_version(&self) -> Result<String, String> {
-        let output = Command::new(&self.program)
+        let output = git_command(&self.program)
             .arg("--version")
             .output()
             .map_err(|error| format!("无法执行 {}：{error}", self.program))?;
@@ -199,7 +212,7 @@ impl GitConfigBackend {
     }
 
     fn run(&self, args: &[OsString]) -> Result<Output, String> {
-        Command::new(&self.program)
+        git_command(&self.program)
             .args(args)
             .output()
             .map_err(|error| format!("无法执行 {}：{error}", self.program))
