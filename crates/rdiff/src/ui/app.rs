@@ -40,7 +40,8 @@ use crate::ui::paint::{self, Palette, ROW_HEIGHT};
 use crate::ui::style;
 use crate::view_filter::{DiffDisplayMode, MAX_CONTEXT_LINES, RowViewState};
 use crate::view_model::{
-    InputModel, InputPos, InputTextSelection, OutputModel, OutputRowView, OverviewMode, row_line,
+    InputModel, InputPos, InputTextSelection, OutputModel, OutputRowView, OverviewMode, RowBranch,
+    row_line,
 };
 
 mod actions {
@@ -5301,7 +5302,7 @@ impl RdiffApp {
             .filter(|block| block.start <= self.current_row)
             .count();
         let delta_label = format!("{current}/{total}");
-        let delta_tooltip = self.tr("差异跳转");
+        let delta_tooltip = self.tr("差异跳转与颜色图例");
         let first_label = self.tr("首个差异");
         let current_label = self.tr("当前差异");
         let last_label = self.tr("末个差异");
@@ -5314,6 +5315,11 @@ impl RdiffApp {
         let legend_modified = self.tr("更改");
         let legend_moved = self.tr("移动");
         let legend_whitespace = self.tr("空白差异");
+        let legend_conflict = self.tr("未解决冲突");
+        let legend_inline = self.tr("行内变化：强背景 + 下划线");
+        let legend_marker = self.tr("竖线：纯插入/删除位置");
+        let legend_priority = self.tr("冲突色优先于行类型色");
+        let legend_pair = self.tr("移动块配对行同步高亮，概览条显示连线");
         let entity = cx.entity();
         let open_entity = entity.clone();
         let first_entity = entity.clone();
@@ -5409,7 +5415,10 @@ impl RdiffApp {
                 } else {
                     last_row
                 };
-                let kinds = crate::ui::paint::DiffKindPalette::for_mode(cx.theme().mode.is_dark());
+                let dark = cx.theme().mode.is_dark();
+                let kinds = crate::ui::paint::DiffKindPalette::for_mode(dark);
+                let fine = crate::ui::paint::FineHighlightPalette::for_mode(dark).modified;
+                let danger = cx.theme().danger;
                 let chip = |label: String, tint: crate::ui::paint::DiffKindTint| {
                     h_flex()
                         .gap_1()
@@ -5439,9 +5448,67 @@ impl RdiffApp {
                         chip(legend_modified.clone(), kinds.modified),
                         chip(legend_moved.clone(), kinds.moved),
                         chip(legend_whitespace.clone(), kinds.whitespace),
-                    ]));
+                        chip(
+                            legend_conflict.clone(),
+                            crate::ui::paint::DiffKindTint {
+                                accent: danger,
+                                bg: style::tint(danger, 0.16),
+                            },
+                        ),
+                    ]))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(2.))
+                                    .bg(fine.bg)
+                                    .border_b_2()
+                                    .border_color(fine.underline)
+                                    .child(div().text_xs().text_color(fine.fg).child("abc")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(legend_inline.clone()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(2.))
+                                    .h(px(12.))
+                                    .rounded(px(1.))
+                                    .bg(fine.underline),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(legend_marker.clone()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().w(px(8.)).h(px(8.)).rounded(px(4.)).bg(danger))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(legend_priority.clone()),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(muted).child(legend_pair.clone()));
                 v_flex()
-                    .w(px(196.))
+                    .w(px(248.))
                     .gap_1()
                     .child(first_row)
                     .child(current_row)
@@ -6408,6 +6475,15 @@ impl RdiffApp {
             .into_any_element()
     }
 
+    fn moved_partner_row_for_current(&self) -> Option<usize> {
+        self.model
+            .moved_partner
+            .get(self.current_row)
+            .copied()
+            .flatten()
+            .filter(|row| self.view_state.display_of(*row).is_some())
+    }
+
     fn render_input_pane(
         &mut self,
         side: usize,
@@ -6416,6 +6492,7 @@ impl RdiffApp {
         inline_actions: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let moved_partner_row = self.moved_partner_row_for_current();
         let paint_data = paint::InputPaint {
             model: self.model.clone(),
             view: self.view_state.clone(),
@@ -6424,6 +6501,7 @@ impl RdiffApp {
             scroll_y: self.input_scroll_y,
             h_offset: self.h_offset,
             current_row: Some(self.current_row),
+            moved_partner_row,
             selection: self.selection,
             text_selection: self.text_selection,
             show_whitespace: self.show_whitespace_chars,
@@ -6573,8 +6651,25 @@ impl RdiffApp {
                     .map(|display| (display, kind))
             })
             .collect();
+        let links = self
+            .model
+            .moved_partner
+            .iter()
+            .enumerate()
+            .filter_map(|(source, partner)| {
+                let partner = (*partner)?;
+                if source >= partner {
+                    return None;
+                }
+                Some((
+                    self.view_state.display_of(source)?,
+                    self.view_state.display_of(partner)?,
+                ))
+            })
+            .collect();
         let paint_data = paint::OverviewPaint {
             marks,
+            links,
             metrics,
             scroll_y: self.input_scroll_y,
             viewport_height: self.input_viewport_height(),
@@ -7329,6 +7424,53 @@ impl RdiffApp {
                     ("total", &total.to_string()),
                 ],
             )));
+        }
+        if !self.session.inputs.is_empty() && !self.session.is_binary && total > 0 {
+            if self.session.three_way()
+                && let Some(branch) = self
+                    .model
+                    .row_branches
+                    .get(self.current_row)
+                    .copied()
+                    .flatten()
+            {
+                let (label, fg, bg) = match branch {
+                    RowBranch::B => (self.tr("变更来源 B（Local）"), font, muted_bg),
+                    RowBranch::C => (self.tr("变更来源 C（Remote）"), font, muted_bg),
+                    RowBranch::BothEqual => (self.tr("B=C 相同修改"), font, muted_bg),
+                    RowBranch::BothConflict => {
+                        (self.tr("B≠C 冲突"), danger, style::tint(danger, 0.12))
+                    }
+                };
+                left = left.child(style::pill(label, fg, bg).id("status-branch-pill"));
+            }
+            if let Some(partner) = self
+                .model
+                .moved_partner
+                .get(self.current_row)
+                .copied()
+                .flatten()
+            {
+                let moved = crate::ui::paint::DiffKindPalette::for_mode(cx.theme().mode.is_dark())
+                    .moved
+                    .accent;
+                let partner_row = self
+                    .view_state
+                    .display_of(partner)
+                    .map(|display| display + 1)
+                    .unwrap_or(partner + 1);
+                left = left.child(
+                    style::pill(
+                        self.trf(
+                            "移动配对：第 %{row} 行",
+                            &[("row", &partner_row.to_string())],
+                        ),
+                        moved,
+                        style::tint(moved, 0.14),
+                    )
+                    .id("status-moved-pair"),
+                );
+            }
         }
 
         let mut right = h_flex().items_center().gap_1();
@@ -10146,6 +10288,77 @@ mod tests {
             window.press("ctrl-s", cx);
             assert!(saved_ok.get());
             assert_eq!(std::fs::read_to_string(&out).unwrap(), "remote\n");
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn moved_pair_and_branch_status_pills_appear(cx: &mut TestAppContext) {
+        let session = file_session(&[
+            (
+                "a.txt",
+                "h0\nmove1\nmove2\nfixed_a\nfixed_b\nfixed_c\ntail\n",
+            ),
+            (
+                "b.txt",
+                "h0\nfixed_a\nfixed_b\nfixed_c\nmove1\nmove2\ntail\n",
+            ),
+        ]);
+        let (handle, app, _) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let (source, partner) = app.read_with(cx, |app, _| {
+                let source = app
+                    .model
+                    .moved_partner
+                    .iter()
+                    .position(|partner| partner.is_some())
+                    .expect("moved source row");
+                let partner = app.model.moved_partner[source].expect("moved target row");
+                (source, partner)
+            });
+            app.update(cx, |app, cx| app.select_row(source, false, cx));
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.moved_partner_row_for_current(), Some(partner));
+                assert_eq!(
+                    app.model.row_kinds[source],
+                    crate::view_model::RowDiffKind::Moved
+                );
+            });
+        })
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("rdiff-branch-ui-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("merged.txt");
+        let mut session = file_session(&[
+            ("base.txt", "keep\nb-base\nc-base\nshared\nconflict\ntail\n"),
+            ("local.txt", "keep\nb-local\nc-base\nsame\nlocal-c\ntail\n"),
+            (
+                "remote.txt",
+                "keep\nb-base\nc-remote\nsame\nremote-c\ntail\n",
+            ),
+        ]);
+        session.merge = true;
+        session.output = Some(out);
+        session.compute(&[]).unwrap();
+        let (handle, app, _) = open_app(cx, session, Settings::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let b_row = app.read_with(cx, |app, _| {
+                app.model
+                    .row_branches
+                    .iter()
+                    .position(|branch| *branch == Some(RowBranch::B))
+                    .expect("B branch row")
+            });
+            app.update(cx, |app, cx| app.select_row(b_row, false, cx));
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.model.row_branches[b_row], Some(RowBranch::B));
+            });
         })
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);

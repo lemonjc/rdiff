@@ -172,6 +172,8 @@ mod tests {
             groups: Vec::new(),
             delta_blocks,
             row_kinds: Vec::new(),
+            row_branches: Vec::new(),
+            moved_partner: Vec::new(),
         }
     }
 

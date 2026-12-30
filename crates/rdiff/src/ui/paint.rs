@@ -921,6 +921,8 @@ pub struct InputPaint {
     pub scroll_y: f32,
     pub h_offset: f32,
     pub current_row: Option<usize>,
+    /// Visible counterpart row of a moved block, highlighted to show pairing.
+    pub moved_partner_row: Option<usize>,
     pub selection: Option<(usize, usize)>,
     pub text_selection: Option<InputTextSelection>,
     pub show_whitespace: bool,
@@ -1067,6 +1069,35 @@ fn paint_input(
                     transparent_black(),
                     BorderStyle::default(),
                 ));
+            } else if pane.moved_partner_row == Some(row) {
+                let accent = pane.palette.diff_kinds.moved.accent;
+                window.paint_quad(quad(
+                    row_bounds,
+                    px(0.),
+                    tint(accent, 0.18),
+                    px(0.),
+                    transparent_black(),
+                    BorderStyle::default(),
+                ));
+                for top in [
+                    row_bounds.origin.y,
+                    row_bounds.origin.y + row_bounds.size.height - px(2.),
+                ] {
+                    window.paint_quad(quad(
+                        Bounds {
+                            origin: Point {
+                                x: row_bounds.origin.x,
+                                y: top,
+                            },
+                            size: size(row_bounds.size.width, px(2.)),
+                        },
+                        px(0.),
+                        accent,
+                        px(0.),
+                        transparent_black(),
+                        BorderStyle::default(),
+                    ));
+                }
             }
             let Some(line_idx) = line_idx else {
                 continue;
@@ -1459,6 +1490,8 @@ fn paint_input(
 
 pub struct OverviewPaint {
     pub marks: Vec<(usize, u8)>,
+    /// Visible moved block pairs (display row indexes) connected in the overview.
+    pub links: Vec<(usize, usize)>,
     pub metrics: crate::row_metrics::RowMetrics,
     pub scroll_y: f32,
     pub viewport_height: f32,
@@ -1488,6 +1521,30 @@ fn paint_overview(overview: &OverviewPaint, bounds: Bounds<Pixels>, window: &mut
         transparent_black(),
         BorderStyle::default(),
     ));
+
+    // Moved block pairing links across the overview gutter.
+    let link_color = tint(overview.palette.diff_kinds.moved.accent, 0.5);
+    for (source, dest) in &overview.links {
+        let y1 = top + px((overview.metrics.row_top(*source) / total) * height.as_f32());
+        let y2 = top + px((overview.metrics.row_top(*dest) / total) * height.as_f32());
+        let link_top = y1.min(y2);
+        let link_height = (y1.max(y2) - link_top).max(px(2.));
+        let link = Bounds {
+            origin: Point {
+                x: bounds.origin.x + bounds.size.width * 0.5 - px(1.),
+                y: link_top,
+            },
+            size: size(px(2.), link_height),
+        };
+        window.paint_quad(quad(
+            link,
+            px(1.),
+            link_color,
+            px(0.),
+            transparent_black(),
+            BorderStyle::default(),
+        ));
+    }
 
     // Changed/conflict ticks (sampled down for very large files).
     let mark_count = overview.marks.len();

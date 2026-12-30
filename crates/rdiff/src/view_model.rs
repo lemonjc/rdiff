@@ -100,6 +100,19 @@ pub enum RowDiffKind {
     Whitespace,
 }
 
+/// Which non-base input(s) changed in a three-way row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowBranch {
+    /// Local (B) differs from base.
+    B,
+    /// Remote (C) differs from base.
+    C,
+    /// Both changed identically (or both deleted/added identically).
+    BothEqual,
+    /// Both changed differently: conflict or three-way unequal.
+    BothConflict,
+}
+
 /// Projection of the aligned input panes.
 pub struct InputModel {
     pub rows: Vec<AlignRow>,
@@ -119,6 +132,10 @@ pub struct InputModel {
     pub delta_blocks: Vec<Range<usize>>,
     /// Per-row semantic classification used for diff backgrounds and legends.
     pub row_kinds: Vec<RowDiffKind>,
+    /// Per-row branch attribution in three-way mode (None for unchanged/two-way).
+    pub row_branches: Vec<Option<RowBranch>>,
+    /// Per-row counterpart alignment row for exact moved-block pairs.
+    pub moved_partner: Vec<Option<usize>>,
 }
 
 /// Overview mark mode: normal (changes + conflicts), or pairwise diffs.
@@ -192,7 +209,15 @@ impl InputModel {
             }
             blocks
         };
-        let row_kinds = classify_row_kinds(rows, three_way, &changed, &whitespace_only, lines);
+        let (row_kinds, moved_partner) =
+            classify_row_kinds(rows, three_way, &changed, &whitespace_only, lines);
+        let row_branches = if three_way {
+            rows.iter()
+                .map(|row| row_branch(row, true))
+                .collect::<Vec<_>>()
+        } else {
+            vec![None; rows.len()]
+        };
         InputModel {
             rows: rows.to_vec(),
             merge,
@@ -203,6 +228,8 @@ impl InputModel {
             groups,
             delta_blocks,
             row_kinds,
+            row_branches,
+            moved_partner,
         }
     }
 
@@ -270,7 +297,7 @@ fn classify_row_kinds(
     changed: &[bool],
     whitespace_only: &[bool],
     lines: Option<&[&[String]; 3]>,
-) -> Vec<RowDiffKind> {
+) -> (Vec<RowDiffKind>, Vec<Option<usize>>) {
     let mut kinds: Vec<RowDiffKind> = rows
         .iter()
         .enumerate()
@@ -304,13 +331,33 @@ fn classify_row_kinds(
             }
         })
         .collect();
+    let mut partners = vec![None; rows.len()];
     if let Some(lines) = lines {
         let branches: &[usize] = if three_way { &[1, 2] } else { &[1] };
         for &branch in branches {
-            mark_moved_blocks(rows, lines, branch, &mut kinds);
+            mark_moved_blocks(rows, lines, branch, &mut kinds, &mut partners);
         }
     }
-    kinds
+    (kinds, partners)
+}
+
+fn row_branch(row: &AlignRow, three_way: bool) -> Option<RowBranch> {
+    if !three_way {
+        return None;
+    }
+    use rdiff_core::MergeClass;
+    match rdiff_core::classify_row(row, true).class {
+        MergeClass::NoChange => None,
+        MergeClass::BChanged | MergeClass::BDeleted | MergeClass::BAdded => Some(RowBranch::B),
+        MergeClass::CChanged | MergeClass::CDeleted | MergeClass::CAdded => Some(RowBranch::C),
+        MergeClass::BCChangedEqual | MergeClass::BCAddedEqual | MergeClass::BCDeleted => {
+            Some(RowBranch::BothEqual)
+        }
+        MergeClass::BCChangedConflict
+        | MergeClass::BChangedCDeleted
+        | MergeClass::CChangedBDeleted
+        | MergeClass::BCAdded => Some(RowBranch::BothConflict),
+    }
 }
 
 fn mark_moved_blocks(
@@ -318,6 +365,7 @@ fn mark_moved_blocks(
     lines: &[&[String]; 3],
     branch: usize,
     kinds: &mut [RowDiffKind],
+    partners: &mut [Option<usize>],
 ) {
     let source_runs = collect_move_runs(rows, lines, 0, |row| {
         row.a.is_some() && row_line(row, branch).is_none()
@@ -342,9 +390,30 @@ fn mark_moved_blocks(
         let Some(destination_range) = queue.pop_front() else {
             continue;
         };
-        for row in source_range.chain(destination_range) {
+        let source_start = source_range.start;
+        let dest_start = destination_range.start;
+        for row in source_range.clone() {
             if let Some(kind) = kinds.get_mut(row) {
                 *kind = RowDiffKind::Moved;
+            }
+        }
+        for row in destination_range.clone() {
+            if let Some(kind) = kinds.get_mut(row) {
+                *kind = RowDiffKind::Moved;
+            }
+        }
+        for (offset, row) in source_range.enumerate() {
+            if let Some(entry) = partners.get_mut(row)
+                && entry.is_none()
+            {
+                *entry = Some(dest_start + offset);
+            }
+        }
+        for (offset, row) in destination_range.enumerate() {
+            if let Some(entry) = partners.get_mut(row)
+                && entry.is_none()
+            {
+                *entry = Some(source_start + offset);
             }
         }
     }
@@ -783,6 +852,10 @@ mod tests {
                 RowDiffKind::Moved,
             ]
         );
+        assert_eq!(
+            model.moved_partner,
+            vec![None, Some(5), Some(6), None, None, Some(1), Some(2)]
+        );
         // A single changed line means this is an add/remove, not a move.
         rows[6].b = Some(4);
         let modified_b = lines(&["h0", "h1", "keep", "moved1", "movedX"]);
@@ -792,6 +865,28 @@ mod tests {
         assert_eq!(model.row_kinds[2], RowDiffKind::Removed);
         assert_eq!(model.row_kinds[5], RowDiffKind::Added);
         assert_eq!(model.row_kinds[6], RowDiffKind::Added);
+        assert!(model.moved_partner.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn row_branches_identify_b_c_equal_and_conflict() {
+        let doc = doc3(
+            &["keep", "b-base", "c-base", "shared", "conflict", "tail"],
+            &["keep", "b-local", "c-base", "same", "local-c", "tail"],
+            &["keep", "b-base", "c-remote", "same", "remote-c", "tail"],
+        );
+        let model = InputModel::build(&doc.rows, true, true, Some(&doc));
+        assert_eq!(
+            model.row_branches,
+            vec![
+                None,
+                Some(RowBranch::B),
+                Some(RowBranch::C),
+                Some(RowBranch::BothEqual),
+                Some(RowBranch::BothConflict),
+                None,
+            ]
+        );
     }
 
     #[test]
@@ -844,6 +939,12 @@ mod tests {
                 RowDiffKind::Moved,
             ]
         );
+        assert_eq!(model.moved_partner[1], Some(4));
+        assert_eq!(model.moved_partner[2], Some(5));
+        assert_eq!(model.moved_partner[4], Some(1));
+        assert_eq!(model.moved_partner[5], Some(2));
+        assert_eq!(model.row_branches[1], Some(RowBranch::B));
+        assert_eq!(model.row_branches[4], Some(RowBranch::B));
     }
 
     #[test]
