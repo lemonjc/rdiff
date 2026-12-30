@@ -17,6 +17,7 @@ mod shortcuts;
 mod stats;
 mod syntax;
 mod ui;
+mod view_filter;
 mod view_model;
 
 use settings::Settings;

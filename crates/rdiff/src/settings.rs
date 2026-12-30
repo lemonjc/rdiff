@@ -34,6 +34,12 @@ pub struct Settings {
     pub show_whitespace_chars: bool,
     /// Highlight whitespace-only differences in the summary column/rows.
     pub highlight_whitespace_delta: bool,
+    /// Show only difference blocks (plus context) instead of all rows.
+    pub show_only_differences: bool,
+    /// Context rows shown before/after each block in differences-only mode.
+    pub context_lines: u8,
+    /// Treat minor (whitespace / ignored-aspect) rows as unchanged.
+    pub ignore_minor_differences: bool,
     pub auto_advance: bool,
     /// Delay before auto-advance jumps to the next unsolved conflict (ms).
     pub auto_advance_delay_ms: u64,
@@ -103,6 +109,9 @@ impl Default for Settings {
             theme: ThemePref::System,
             show_whitespace_chars: false,
             highlight_whitespace_delta: false,
+            show_only_differences: false,
+            context_lines: crate::view_filter::DEFAULT_CONTEXT_LINES as u8,
+            ignore_minor_differences: false,
             auto_advance: false,
             auto_advance_delay_ms: 500,
             ignore_numbers: false,
@@ -195,6 +204,9 @@ impl Settings {
         self.auto_advance_delay_ms = self.auto_advance_delay_ms.min(2000);
         self.white_space_2file_default = self.white_space_2file_default.min(3);
         self.white_space_3file_default = self.white_space_3file_default.min(3);
+        self.context_lines = self
+            .context_lines
+            .min(crate::view_filter::MAX_CONTEXT_LINES as u8);
         if !self.layout_output_ratio.is_finite() || self.layout_output_ratio <= 0.0 {
             self.layout_output_ratio = 0.28;
         }
@@ -598,6 +610,32 @@ mod tests {
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert!(back.word_wrap);
         assert!(!back.show_line_numbers);
+    }
+
+    #[test]
+    fn view_filter_settings_defaults_normalize_and_round_trip() {
+        let parsed: Settings = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
+        assert!(!parsed.show_only_differences);
+        assert_eq!(parsed.context_lines, 3);
+        assert!(!parsed.ignore_minor_differences);
+
+        let mut settings = Settings {
+            show_only_differences: true,
+            context_lines: 99,
+            ignore_minor_differences: true,
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.context_lines, 50);
+        let back: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(back.show_only_differences);
+        assert_eq!(back.context_lines, 50);
+        assert!(back.ignore_minor_differences);
+        settings.reset_defaults();
+        assert!(!settings.show_only_differences);
+        assert_eq!(settings.context_lines, 3);
+        assert!(!settings.ignore_minor_differences);
     }
 
     #[test]

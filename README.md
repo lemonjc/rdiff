@@ -14,6 +14,7 @@
 - 编码与行尾控制：每个输入窗格头可下拉选择编码（自动检测 / 常见编码列表 / 输入标签，手动覆盖重新解码并保留原始字节，`F5` 重载保持覆盖）；输出栏可选输出编码（自动沿用 A / 来自 A/B/C / 指定编码）与行尾（自动 / LF / CRLF / CR），立即作用于保存字节。
 - 显示与导航：自动换行（跨 2/3 窗格同步行高，按 GPUI `LineWrapper` 排版并缓存）、行号开关、可拖动垂直/水平滚动条（滚轮/Shift+滚轮保留）；差异跳转按连续差异块（hunk）进行（合并模式尊重拆分/合并差异组），当前差异、首个/末个差异跳转与窗格键盘行导航。
 - 差异语义色：新增（绿）、减少（红）、更改（蓝）、移动（紫）、空白差异（琥珀）用主题匹配的低透明度背景区分，摘要条与差异下拉图例同步；未解决冲突保持危险红优先。
+- 视图过滤：命令栏「视图」弹出层可切换「全部内容 / 仅差异」、调节仅差异模式的上下文行数（默认 3，范围 0–50）和「忽略次要差异」（空白及已启用忽略选项下的差异；未解决冲突永不忽略）；仅差异模式下导航、查找与复制只作用于可见行，行号仍显示原文件行号。
 - 查找：`Ctrl+F` 查找条（区分大小写、命中计数、上一个/下一个），`F3`/`Shift+F3` 跨输入与输出循环跳转并字符级高亮匹配；跳过未解决冲突占位行，关闭查找清除高亮。
 - Diff 段落与保护：拆分/合并差异组（Split/Join Diff），合并多个组为一个未解决冲突占位；会丢失手动选择/编辑的操作先弹确认；覆盖保存既有输出前按设置生成 `<输出>.orig` 备份；可选自动复制选区到剪贴板。
 - 概览与统计：概览条支持 标准 / A↔B / A↔C / B↔C 模式（刻度定位与自动换行行高一致）；统计弹层显示各输入行数/字节/编码/行尾、两两相等性、二进制状态与冲突计数。
@@ -177,6 +178,9 @@ rdiff --confighelp
   "show_whitespace": false,
   "show_whitespace_chars": false,
   "highlight_whitespace_delta": false,
+  "show_only_differences": false,
+  "context_lines": 3,
+  "ignore_minor_differences": false,
   "ignore_case": false,
   "ignore_numbers": false,
   "ignore_comments": false,
@@ -209,6 +213,7 @@ rdiff --confighelp
 ```
 
 - `show_whitespace_chars` 控制空格/Tab 可见字符；`highlight_whitespace_delta` 控制仅空白差异行的底色/摘要标记（旧的 `show_whitespace` 键读取时自动迁移）。
+- 视图过滤：`show_only_differences` 切换仅差异显示，`context_lines` 为仅差异模式上下文行数（0–50，默认 3），`ignore_minor_differences` 将空白及当前忽略选项产生的次要差异视为未更改；对应 CLI 键 `ShowOnlyDifferences` / `ContextLines` / `IgnoreMinorDifferences`。
 - `ignore_case` / `ignore_numbers` / `ignore_comments` 参与行匹配键；`ignore_comments` 按 C/C++ 词法剥离 `//` 与 `/* */`（跳过字符串与字符字面量）。
 - `auto_advance_delay_ms` 范围 0–2000（0 = 立即跳转）；延迟期间任何导航/选择/编辑会取消跳转。
 - `white_space_2file_default` / `white_space_3file_default`：0 关闭、1=A、2=B、3=C；合并开始时对未解决空白冲突应用（`--qall` 关闭）。

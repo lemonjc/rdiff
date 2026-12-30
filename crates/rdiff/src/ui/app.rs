@@ -37,9 +37,9 @@ use crate::syntax::{self, SyntaxSpan};
 use crate::ui::language_icon::{self, LanguageGlyph};
 use crate::ui::paint::{self, Palette, ROW_HEIGHT};
 use crate::ui::style;
+use crate::view_filter::{DiffDisplayMode, MAX_CONTEXT_LINES, RowViewState};
 use crate::view_model::{
-    InputModel, InputPos, InputTextSelection, OutputModel, OutputRowView, OverviewMode,
-    input_rows_text, input_selection_text, row_line,
+    InputModel, InputPos, InputTextSelection, OutputModel, OutputRowView, OverviewMode, row_line,
 };
 
 mod actions {
@@ -266,6 +266,7 @@ enum Picker {
     LanguageOutput,
     DeltaMenu,
     MoreMenu,
+    ViewMenu,
 }
 
 #[derive(Clone, Copy)]
@@ -529,6 +530,10 @@ pub struct RdiffApp {
     settings: Settings,
     lines: Rc<[Vec<String>; 3]>,
     model: Rc<InputModel>,
+    view_state: Rc<RowViewState>,
+    view_mode: DiffDisplayMode,
+    context_lines: u8,
+    ignore_minor: bool,
     output_model: Option<Rc<OutputModel>>,
     input_visible: Rc<Cell<usize>>,
     output_visible: Rc<Cell<usize>>,
@@ -645,6 +650,19 @@ impl RdiffApp {
             session.merge_active(),
             session.doc.as_ref(),
             Some(&line_refs),
+        ));
+        let view_mode = if settings.show_only_differences {
+            DiffDisplayMode::ChangesOnly
+        } else {
+            DiffDisplayMode::All
+        };
+        let context_lines = settings.context_lines.min(MAX_CONTEXT_LINES as u8);
+        let ignore_minor = settings.ignore_minor_differences;
+        let view_state = Rc::new(RowViewState::build(
+            &model,
+            view_mode,
+            usize::from(context_lines),
+            ignore_minor,
         ));
         let conflict_label = translate(&settings.language, "«合并冲突»");
         let output_model = if session.merge_active() {
@@ -808,6 +826,10 @@ impl RdiffApp {
             settings,
             lines,
             model,
+            view_state,
+            view_mode,
+            context_lines,
+            ignore_minor,
             output_model,
             input_visible: Rc::new(Cell::new(20)),
             output_visible: Rc::new(Cell::new(10)),
@@ -1319,6 +1341,48 @@ impl RdiffApp {
         store.data_version = store.data_version.wrapping_add(1);
     }
 
+    fn refresh_input_metrics(&self) -> crate::row_metrics::RowMetrics {
+        let rows = self.model.rows.len();
+        let visible = self.visible_input_sides();
+        let view = self.view_state.clone();
+        let mut store = self.input_metrics.borrow_mut();
+        store.set_visible(visible, rows, &view.visible_rows);
+        store.recompute_combined(rows, &view.visible_rows);
+        store.metrics.clone()
+    }
+
+    fn display_of_nearest(&self, model_row: usize) -> Option<usize> {
+        self.view_state.display_of(model_row).or_else(|| {
+            self.view_state
+                .nearest_visible_row(model_row)
+                .and_then(|row| self.view_state.display_of(row))
+        })
+    }
+
+    fn model_row_at_display(&self, display_row: usize) -> Option<usize> {
+        self.view_state.model_row(display_row)
+    }
+
+    fn visible_target_for_row(&self, model_row: usize) -> Option<usize> {
+        if self.view_state.display_of(model_row).is_some() {
+            return Some(model_row);
+        }
+        self.view_state
+            .delta_blocks
+            .iter()
+            .find(|block| block.start > model_row)
+            .map(|block| block.start)
+            .or_else(|| {
+                self.view_state
+                    .delta_blocks
+                    .iter()
+                    .rev()
+                    .find(|block| block.end <= model_row)
+                    .map(|block| block.start)
+            })
+            .or_else(|| self.view_state.visible_rows.first().copied())
+    }
+
     fn visible_input_sides(&self) -> [bool; 3] {
         let mut visible = [false; 3];
         let count = self.session.inputs.len().min(3);
@@ -1383,6 +1447,13 @@ impl RdiffApp {
             self.session.doc.as_ref(),
             Some(&line_refs),
         ));
+        self.view_state = Rc::new(RowViewState::build(
+            &self.model,
+            self.view_mode,
+            usize::from(self.context_lines),
+            self.ignore_minor,
+        ));
+        let view = self.view_state.clone();
         let conflict_label = self.tr("«合并冲突»");
         self.output_model = if self.session.merge_active() {
             self.session
@@ -1400,11 +1471,19 @@ impl RdiffApp {
         } else if self.current_row >= rows {
             self.current_row = rows - 1;
         }
+        if rows == 0 || view.visible_rows.is_empty() {
+            self.input_scroll_y = 0.0;
+            self.first_row = 0;
+        } else if view.display_of(self.current_row).is_none()
+            && let Some(row) = self.visible_target_for_row(self.current_row)
+        {
+            self.current_row = row;
+        }
         let visible = self.visible_input_sides();
         let input_metrics = {
             let mut store = self.input_metrics.borrow_mut();
-            store.set_visible(visible, rows);
-            store.recompute_combined(rows);
+            store.set_visible(visible, rows, &view.visible_rows);
+            store.recompute_combined(rows, &view.visible_rows);
             store.metrics.clone()
         };
         let input_viewport = self.input_viewport_height();
@@ -1492,6 +1571,12 @@ impl RdiffApp {
                 .start
                 .min(self.model.rows.len().saturating_sub(1));
             self.current_output_row = Some(model.group_first_row(group));
+        }
+        if self.view_state.has_visible_rows()
+            && self.view_state.display_of(self.current_row).is_none()
+            && let Some(row) = self.visible_target_for_row(self.current_row)
+        {
+            self.current_row = row;
         }
     }
 
@@ -1882,16 +1967,14 @@ impl RdiffApp {
     }
 
     fn scroll_to_row(&mut self, row: usize) {
-        let total = self.model.rows.len();
-        if total == 0 {
+        let Some(display_row) = self.display_of_nearest(row) else {
             return;
-        }
-        let row = row.min(total - 1);
+        };
         let viewport = self.input_viewport_height();
         let store = self.input_metrics.borrow();
         let next = store
             .metrics
-            .scroll_to_show(self.input_scroll_y, viewport, row);
+            .scroll_to_show(self.input_scroll_y, viewport, display_row);
         self.input_scroll_y = next;
         self.first_row = store.metrics.row_at_y(next).unwrap_or(0);
     }
@@ -1989,7 +2072,15 @@ impl RdiffApp {
         self.toast = None;
         self.text_selection = None;
         self.input_drag = None;
-        let row = row.min(self.model.rows.len() - 1);
+        let mut row = row.min(self.model.rows.len() - 1);
+        if let Some(visible_row) = self
+            .view_state
+            .has_visible_rows()
+            .then(|| self.view_state.nearest_visible_row(row))
+            .flatten()
+        {
+            row = visible_row;
+        }
         if shift {
             if let Some(anchor) = self.selection_anchor {
                 let (start, end) = if anchor <= row {
@@ -2035,7 +2126,8 @@ impl RdiffApp {
         self.text_selection = None;
         self.input_drag = None;
         self.current_group = Some(group);
-        self.current_row = row.min(self.model.rows.len().saturating_sub(1));
+        let row = row.min(self.model.rows.len().saturating_sub(1));
+        self.current_row = self.visible_target_for_row(row).unwrap_or(row);
         self.current_output_row = Some(out_row);
         self.sync_editor_to_current_output_row();
         self.scroll_to_row(self.current_row);
@@ -2095,10 +2187,13 @@ impl RdiffApp {
         } else {
             let content_y = (event.position.y - bounds.origin.y).as_f32() + self.input_scroll_y;
             let metrics = self.input_metrics.borrow().metrics.clone();
-            let Some(row) = metrics.row_at_y(content_y) else {
+            let Some(display_row) = metrics.row_at_y(content_y) else {
                 return;
             };
-            row.min(self.model.rows.len() - 1)
+            let Some(row) = self.model_row_at_display(display_row) else {
+                return;
+            };
+            row
         };
         self.select_row(row, event.modifiers.shift, cx);
         self.input_drag = pos.map(|anchor| InputDrag {
@@ -2122,12 +2217,13 @@ impl RdiffApp {
             return None;
         }
         let rows = self.model.rows.len();
-        if rows == 0 {
+        if rows == 0 || !self.view_state.has_visible_rows() {
             return None;
         }
         let metrics = self.input_metrics.borrow().metrics.clone();
         let content_y = (position.y - bounds.origin.y).as_f32() + self.input_scroll_y;
-        let row = metrics.row_at_y(content_y)?.min(rows - 1);
+        let display_row = metrics.row_at_y(content_y)?;
+        let row = self.model_row_at_display(display_row)?;
         let line_idx = row_line(&self.model.rows[row], side)?;
         let line = self.lines[side].get(line_idx)?;
         let text_x = bounds.origin.x + px(paint::input_text_offset(self.show_line_numbers))
@@ -2138,7 +2234,7 @@ impl RdiffApp {
         let byte_col = if self.word_wrap {
             let wrap_width =
                 paint::input_wrap_width(bounds.size.width.as_f32(), self.show_line_numbers);
-            let rel_y = (content_y - metrics.row_top(row)).max(0.0);
+            let rel_y = (content_y - metrics.row_top(display_row)).max(0.0);
             paint::wrapped_col_for_point(
                 &family,
                 font_size,
@@ -2248,8 +2344,8 @@ impl RdiffApp {
                     .rows
                     .start
                     .min(self.model.rows.len().saturating_sub(1));
-                self.current_row = input_row;
-                self.scroll_to_row(input_row);
+                self.current_row = self.visible_target_for_row(input_row).unwrap_or(input_row);
+                self.scroll_to_row(self.current_row);
             }
         }
         self.scroll_output_to_row(pos.row);
@@ -2294,18 +2390,23 @@ impl RdiffApp {
         let Some(bounds) = *self.overview_bounds.borrow() else {
             return;
         };
-        let total = self.model.rows.len();
-        if total == 0 {
-            return;
-        }
         let ratio = ((event.position.y - bounds.origin.y) / bounds.size.height).clamp(0.0, 1.0);
-        let row = {
+        let display_row = {
             let store = self.input_metrics.borrow();
-            store
-                .metrics
-                .row_at_y(ratio * store.metrics.total_height())
-                .unwrap_or(0)
-                .min(total - 1)
+            if store.metrics.row_count() == 0 {
+                None
+            } else {
+                store
+                    .metrics
+                    .row_at_y(ratio * store.metrics.total_height())
+                    .or(Some(0))
+            }
+        };
+        let Some(display_row) = display_row else {
+            return;
+        };
+        let Some(row) = self.model_row_at_display(display_row) else {
+            return;
         };
         self.select_row(row, false, cx);
         self.scroll_to_row(row);
@@ -2321,13 +2422,13 @@ impl RdiffApp {
             return;
         }
         let target = if direction > 0 {
-            self.model
+            self.view_state
                 .delta_blocks
                 .iter()
                 .find(|block| block.start > self.current_row)
                 .map(|block| block.start)
         } else {
-            self.model
+            self.view_state
                 .delta_blocks
                 .iter()
                 .rev()
@@ -2669,10 +2770,11 @@ impl RdiffApp {
             self.current_output_row = Some(self.editor.cursor.row);
             self.current_group = Some(row.group);
             if let Some(group) = model.groups.get(row.group) {
-                self.current_row = group
+                let input_row = group
                     .rows
                     .start
                     .min(self.model.rows.len().saturating_sub(1));
+                self.current_row = self.visible_target_for_row(input_row).unwrap_or(input_row);
             }
         }
     }
@@ -2713,13 +2815,11 @@ impl RdiffApp {
             let mut store = self.input_metrics.borrow_mut();
             store.wrap = self.word_wrap;
             store.invalidate_widths();
-            let rows = self.model.rows.len();
-            store.recompute_combined(rows);
-            let metrics = store.metrics.clone();
-            let top = input_top.min(metrics.row_count().saturating_sub(1));
-            self.input_scroll_y = metrics.row_top(top);
-            self.first_row = top;
         }
+        let metrics = self.refresh_input_metrics();
+        let top = input_top.min(metrics.row_count().saturating_sub(1));
+        self.input_scroll_y = metrics.row_top(top);
+        self.first_row = top;
         {
             let mut store = self.output_metrics.borrow_mut();
             store.wrap = self.word_wrap;
@@ -2772,17 +2872,10 @@ impl RdiffApp {
             .unwrap_or(0);
         self.settings.toggle_pane_hidden(side);
         self.settings.save();
-        let visible = self.visible_input_sides();
-        let rows = self.model.rows.len();
-        {
-            let mut store = self.input_metrics.borrow_mut();
-            store.set_visible(visible, rows);
-            store.recompute_combined(rows);
-            let metrics = store.metrics.clone();
-            let top = top.min(metrics.row_count().saturating_sub(1));
-            self.input_scroll_y = metrics.row_top(top);
-            self.first_row = top;
-        }
+        let metrics = self.refresh_input_metrics();
+        let top = top.min(metrics.row_count().saturating_sub(1));
+        self.input_scroll_y = metrics.row_top(top);
+        self.first_row = top;
         if self.settings.pane_is_hidden(self.active_pane)
             && let Some(next) =
                 (0..self.session.inputs.len()).find(|side| !self.settings.pane_is_hidden(*side))
@@ -3177,20 +3270,31 @@ impl RdiffApp {
         if modifiers.control || modifiers.platform || modifiers.alt {
             return;
         }
-        let total = self.model.rows.len();
-        if total == 0 {
+        if self.view_state.visible_rows.is_empty() {
             return;
         }
+        let last_display = self.view_state.visible_rows.len() - 1;
+        let current_display = self
+            .view_state
+            .display_of(self.current_row)
+            .unwrap_or_else(|| {
+                self.view_state
+                    .nearest_visible_row(self.current_row)
+                    .and_then(|row| self.view_state.display_of(row))
+                    .unwrap_or(0)
+            }) as i64;
         let visible = self.input_visible_rows().max(1) as i64;
-        let current = self.current_row.min(total - 1) as i64;
-        let target = match key {
-            "up" => (current - 1).max(0) as usize,
-            "down" => (current + 1).min(total as i64 - 1) as usize,
-            "pageup" => (current - visible).max(0) as usize,
-            "pagedown" => (current + visible).min(total as i64 - 1) as usize,
+        let target_display = match key {
+            "up" => (current_display - 1).max(0) as usize,
+            "down" => (current_display + 1).min(last_display as i64) as usize,
+            "pageup" => (current_display - visible).max(0) as usize,
+            "pagedown" => (current_display + visible).min(last_display as i64) as usize,
             "home" => 0,
-            "end" => total - 1,
+            "end" => last_display,
             _ => return,
+        };
+        let Some(target) = self.model_row_at_display(target_display) else {
+            return;
         };
         self.select_row(target, false, cx);
         self.scroll_to_row(target);
@@ -3199,7 +3303,12 @@ impl RdiffApp {
     }
 
     fn jump_first_delta(&mut self, cx: &mut Context<Self>) {
-        let Some(row) = self.model.delta_blocks.first().map(|block| block.start) else {
+        let Some(row) = self
+            .view_state
+            .delta_blocks
+            .first()
+            .map(|block| block.start)
+        else {
             self.toast = Some(self.tr("没有差异"));
             cx.notify();
             return;
@@ -3210,7 +3319,7 @@ impl RdiffApp {
     }
 
     fn jump_last_delta(&mut self, cx: &mut Context<Self>) {
-        let Some(row) = self.model.delta_blocks.last().map(|block| block.start) else {
+        let Some(row) = self.view_state.delta_blocks.last().map(|block| block.start) else {
             self.toast = Some(self.tr("没有差异"));
             cx.notify();
             return;
@@ -3225,12 +3334,12 @@ impl RdiffApp {
             return;
         }
         let target = self
-            .model
+            .view_state
             .delta_blocks
             .iter()
             .find(|block| block.start <= self.current_row && self.current_row < block.end)
             .or_else(|| {
-                self.model
+                self.view_state
                     .delta_blocks
                     .iter()
                     .find(|block| block.start > self.current_row)
@@ -3262,7 +3371,7 @@ impl RdiffApp {
             .as_ref()
             .map(|model| model.rows.len())
             .unwrap_or(0);
-        let hits = crate::search::find_all(
+        let mut hits = crate::search::find_all(
             &self.find_pattern,
             self.find_case,
             side_lines,
@@ -3270,6 +3379,10 @@ impl RdiffApp {
             &self.model.rows,
             self.output_model.as_deref(),
         );
+        hits.retain(|hit| {
+            matches!(hit.target, SearchTarget::Output)
+                || self.view_state.display_of(hit.input_row).is_some()
+        });
         let (mut side_hl, output_hl) =
             crate::search::collect_highlights(&hits, self.model.rows.len(), output_rows);
         self.find_side_matches = [
@@ -3536,6 +3649,22 @@ impl RdiffApp {
         self.word_wrap = settings.word_wrap;
         self.show_line_numbers = settings.show_line_numbers;
         self.syntax_highlight = settings.syntax_highlight;
+        self.view_mode = if settings.show_only_differences {
+            DiffDisplayMode::ChangesOnly
+        } else {
+            DiffDisplayMode::All
+        };
+        self.context_lines = settings.context_lines.min(MAX_CONTEXT_LINES as u8);
+        self.ignore_minor = settings.ignore_minor_differences;
+        self.view_state = Rc::new(RowViewState::build(
+            &self.model,
+            self.view_mode,
+            usize::from(self.context_lines),
+            self.ignore_minor,
+        ));
+        if let Some(row) = self.visible_target_for_row(self.current_row) {
+            self.current_row = row;
+        }
         self.refresh_syntax(cx);
         self.capturing_shortcut = None;
         {
@@ -3549,13 +3678,7 @@ impl RdiffApp {
             store.wrap = self.word_wrap;
             store.invalidate();
         }
-        let rows = self.model.rows.len();
-        let visible = self.visible_input_sides();
-        {
-            let mut store = self.input_metrics.borrow_mut();
-            store.set_visible(visible, rows);
-            store.recompute_combined(rows);
-        }
+        let _ = self.refresh_input_metrics();
         let out_rows = self
             .output_model
             .as_ref()
@@ -3736,6 +3859,56 @@ impl RdiffApp {
         );
     }
 
+    fn visible_input_rows_text(&self, side: usize, start: usize, end: usize) -> String {
+        let mut lines = Vec::new();
+        for row in self.view_state.visible_rows_in(start, end) {
+            if let Some(line_idx) = row_line(&self.model.rows[row], side)
+                && let Some(line) = self.lines.get(side).and_then(|lines| lines.get(line_idx))
+            {
+                lines.push(line.as_str());
+            }
+        }
+        lines.join("\n")
+    }
+
+    fn visible_input_selection_text(&self, selection: InputTextSelection) -> String {
+        let side = selection.side;
+        if side >= 3 {
+            return String::new();
+        }
+        let (start, end) = selection.bounds();
+        let mut output = String::new();
+        let mut first = true;
+        for row in self
+            .view_state
+            .visible_rows_in(start.row, end.row.saturating_add(1))
+        {
+            let Some(line_idx) = row_line(&self.model.rows[row], side) else {
+                continue;
+            };
+            let Some(line) = self.lines.get(side).and_then(|lines| lines.get(line_idx)) else {
+                continue;
+            };
+            let chars: Vec<char> = line.chars().collect();
+            let from = if row == start.row {
+                start.col.min(chars.len())
+            } else {
+                0
+            };
+            let to = if row == end.row {
+                end.col.min(chars.len())
+            } else {
+                chars.len()
+            };
+            if !first {
+                output.push('\n');
+            }
+            output.extend(chars[from..to.max(from)].iter());
+            first = false;
+        }
+        output
+    }
+
     fn copy_input(&mut self, cx: &mut Context<Self>) {
         if self.modal_open() || self.session.inputs.is_empty() {
             return;
@@ -3743,25 +3916,16 @@ impl RdiffApp {
         let side = self.active_pane.min(2);
         let text = self
             .text_selection
-            .map(|selection| {
-                input_selection_text(&self.model.rows, self.lines.as_ref(), &selection)
-            })
+            .map(|selection| self.visible_input_selection_text(selection))
             .filter(|text| !text.is_empty())
             .or_else(|| {
                 self.selection
-                    .map(|(start, end)| {
-                        input_rows_text(&self.model.rows, self.lines.as_ref(), side, start, end)
-                    })
+                    .map(|(start, end)| self.visible_input_rows_text(side, start, end))
                     .filter(|text| !text.is_empty())
             })
             .or_else(|| {
-                let rows = self.model.rows.len();
-                if rows == 0 {
-                    return None;
-                }
-                let row = self.current_row.min(rows - 1);
-                let text =
-                    input_rows_text(&self.model.rows, self.lines.as_ref(), side, row, row + 1);
+                let row = self.current_row;
+                let text = self.visible_input_rows_text(side, row, row.saturating_add(1));
                 (!text.is_empty()).then_some(text)
             });
         match text {
@@ -3779,17 +3943,21 @@ impl RdiffApp {
     fn input_selection_clipboard_text(&self, start: usize, end: usize) -> String {
         let roles = ["A", "B", "C"];
         let mut sections = Vec::new();
-        for side in 0..self.session.inputs.len().min(3) {
+        for (side, role) in roles
+            .iter()
+            .enumerate()
+            .take(self.session.inputs.len().min(3))
+        {
             let mut lines = Vec::new();
-            for row in start..end.min(self.model.rows.len()) {
+            for row in self.view_state.visible_rows_in(start, end) {
                 if let Some(line_idx) = row_line(&self.model.rows[row], side)
-                    && let Some(line) = self.lines[side].get(line_idx)
+                    && let Some(line) = self.lines.get(side).and_then(|lines| lines.get(line_idx))
                 {
-                    lines.push(line.clone());
+                    lines.push(line.as_str());
                 }
             }
             if !lines.is_empty() {
-                sections.push(format!("{}:\n{}", roles[side], lines.join("\n")));
+                sections.push(format!("{role}:\n{}", lines.join("\n")));
             }
         }
         sections.join("\n\n")
@@ -5102,10 +5270,10 @@ impl RdiffApp {
 
     fn render_delta_menu(&self, cx: &mut Context<Self>) -> Popover {
         let is_open = self.picker == Some(Picker::DeltaMenu);
-        let has_diff_rows = !self.model.delta_blocks.is_empty();
-        let total = self.model.delta_blocks.len();
+        let has_diff_rows = !self.view_state.delta_blocks.is_empty();
+        let total = self.view_state.delta_blocks.len();
         let current = self
-            .model
+            .view_state
             .delta_blocks
             .iter()
             .filter(|block| block.start <= self.current_row)
@@ -5261,6 +5429,226 @@ impl RdiffApp {
             })
     }
 
+    fn set_view_mode(&mut self, mode: DiffDisplayMode, cx: &mut Context<Self>) {
+        if self.view_mode == mode {
+            return;
+        }
+        self.view_mode = mode;
+        self.settings.show_only_differences = mode == DiffDisplayMode::ChangesOnly;
+        self.settings.save();
+        self.rebuild_view_state(cx);
+    }
+
+    fn adjust_context_lines(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let next = (i16::from(self.context_lines) + i16::from(delta))
+            .clamp(0, MAX_CONTEXT_LINES as i16) as u8;
+        if next == self.context_lines {
+            return;
+        }
+        self.context_lines = next;
+        self.settings.context_lines = next;
+        self.settings.save();
+        self.rebuild_view_state(cx);
+    }
+
+    fn toggle_ignore_minor(&mut self, cx: &mut Context<Self>) {
+        self.ignore_minor = !self.ignore_minor;
+        self.settings.ignore_minor_differences = self.ignore_minor;
+        self.settings.save();
+        self.rebuild_view_state(cx);
+    }
+
+    fn rebuild_view_state(&mut self, cx: &mut Context<Self>) {
+        self.view_state = Rc::new(RowViewState::build(
+            &self.model,
+            self.view_mode,
+            usize::from(self.context_lines),
+            self.ignore_minor,
+        ));
+        self.selection = None;
+        self.selection_anchor = None;
+        self.text_selection = None;
+        self.input_drag = None;
+        if self.view_state.visible_rows.is_empty() {
+            self.current_row = 0;
+            self.input_scroll_y = 0.0;
+            self.first_row = 0;
+            let _ = self.refresh_input_metrics();
+            if !self.find_pattern.is_empty() {
+                self.refresh_find_hits();
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(row) = self.visible_target_for_row(self.current_row) {
+            self.current_row = row;
+        }
+        let metrics = self.refresh_input_metrics();
+        let viewport = self.input_viewport_height();
+        if let Some(display_row) = self.view_state.display_of(self.current_row) {
+            self.input_scroll_y =
+                metrics.scroll_to_show(self.input_scroll_y, viewport, display_row);
+        }
+        self.input_scroll_y = metrics.clamp_scroll(self.input_scroll_y, viewport);
+        self.first_row = metrics.row_at_y(self.input_scroll_y).unwrap_or(0);
+        if !self.find_pattern.is_empty() {
+            self.refresh_find_hits();
+        }
+        cx.notify();
+    }
+
+    fn render_view_menu(&mut self, cx: &mut Context<Self>) -> Popover {
+        let is_open = self.picker == Some(Picker::ViewMenu);
+        let view_tooltip = self.tr("视图");
+        let range_label = self.tr("显示范围");
+        let all_label = self.tr("全部内容");
+        let changes_label = self.tr("仅差异");
+        let context_label = self.tr("上下文行数");
+        let context_hint = self.tr("仅差异模式生效");
+        let minor_label = self.tr("忽略次要差异");
+        let minus_tooltip = self.tr("减少上下文行数");
+        let plus_tooltip = self.tr("增加上下文行数");
+        let context_value = self.trf("%{count} 行", &[("count", &self.context_lines.to_string())]);
+        let view_mode = self.view_mode;
+        let ignore_minor = self.ignore_minor;
+        let context_lines = self.context_lines;
+        let entity = cx.entity();
+        let open_entity = entity.clone();
+        Popover::new("view-menu-popover")
+            .open(is_open)
+            .anchor(Anchor::TopRight)
+            .on_open_change(move |&now_open, window, cx| {
+                open_entity.update(cx, |app, cx| {
+                    if now_open {
+                        app.cancel_pending_advance();
+                        app.picker = Some(Picker::ViewMenu);
+                        app.toast = None;
+                    } else if app.picker == Some(Picker::ViewMenu) {
+                        app.picker = None;
+                        app.focus.focus(window, cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .trigger(style::choice_button(
+                style::icon_button("view-menu-btn", style::icons::VIEW, view_tooltip),
+                view_mode == DiffDisplayMode::ChangesOnly || ignore_minor,
+            ))
+            .content(move |_state, _window, cx| {
+                let fg = cx.theme().foreground;
+                let muted = cx.theme().muted_foreground;
+                let all_entity = entity.clone();
+                let changes_entity = entity.clone();
+                let minus_entity = entity.clone();
+                let plus_entity = entity.clone();
+                let minor_entity = entity.clone();
+                let all_btn = style::choice_button(
+                    Button::new("view-mode-all-btn")
+                        .small()
+                        .ghost()
+                        .h(px(28.))
+                        .label(all_label.clone()),
+                    view_mode == DiffDisplayMode::All,
+                )
+                .on_click(move |_, _, cx| {
+                    all_entity.update(cx, |app, cx| app.set_view_mode(DiffDisplayMode::All, cx))
+                });
+                let changes_btn = style::choice_button(
+                    Button::new("view-mode-changes-btn")
+                        .small()
+                        .ghost()
+                        .h(px(28.))
+                        .label(changes_label.clone()),
+                    view_mode == DiffDisplayMode::ChangesOnly,
+                )
+                .on_click(move |_, _, cx| {
+                    changes_entity.update(cx, |app, cx| {
+                        app.set_view_mode(DiffDisplayMode::ChangesOnly, cx)
+                    })
+                });
+                let minus = style::icon_button(
+                    "view-context-minus-btn",
+                    style::icons::MINUS,
+                    minus_tooltip.clone(),
+                )
+                .disabled(context_lines == 0)
+                .on_click(move |_, _, cx| {
+                    minus_entity.update(cx, |app, cx| app.adjust_context_lines(-1, cx))
+                });
+                let plus = style::icon_button(
+                    "view-context-plus-btn",
+                    style::icons::PLUS,
+                    plus_tooltip.clone(),
+                )
+                .disabled(context_lines >= MAX_CONTEXT_LINES as u8)
+                .on_click(move |_, _, cx| {
+                    plus_entity.update(cx, |app, cx| app.adjust_context_lines(1, cx))
+                });
+                let minor_switch = Switch::new("view-ignore-minor-btn")
+                    .small()
+                    .checked(ignore_minor)
+                    .accessibility_label(minor_label.clone())
+                    .on_click(move |_, _, cx| {
+                        minor_entity.update(cx, |app, cx| app.toggle_ignore_minor(cx))
+                    });
+                let mut content = v_flex()
+                    .w(px(230.))
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted).child(range_label.clone()))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(all_btn.flex_1())
+                                    .child(changes_btn.flex_1()),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(context_label.clone()),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(minus)
+                                    .child(h_flex().flex_1().justify_center().child(
+                                        div().text_xs().text_color(fg).child(context_value.clone()),
+                                    ))
+                                    .child(plus),
+                            ),
+                    );
+                if view_mode == DiffDisplayMode::All {
+                    content = content.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(context_hint.clone()),
+                    );
+                }
+                content.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(fg)
+                                .child(minor_label.clone()),
+                        )
+                        .child(minor_switch),
+                )
+            })
+    }
+
     fn render_more_menu(&self, cx: &mut Context<Self>) -> Popover {
         let is_open = self.picker == Some(Picker::MoreMenu);
         let merge = self.is_merge();
@@ -5410,6 +5798,7 @@ impl RdiffApp {
         let whitespace_tooltip = self.tr("显示空白");
         let options_tooltip = self.tr("选项…");
         let delta_menu = self.render_delta_menu(cx);
+        let view_menu = self.render_view_menu(cx);
         let more_menu = self.render_more_menu(cx);
         let mut bar = h_flex()
             .h(px(style::COMMAND_BAR_HEIGHT))
@@ -5494,6 +5883,7 @@ impl RdiffApp {
                     style::icon_button("find-btn", style::icons::SEARCH, find_tooltip)
                         .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
                 )
+                .child(view_menu)
                 .child(div().flex_1())
                 .child(style::divider_v(cx))
                 .child(
@@ -5574,11 +5964,23 @@ impl RdiffApp {
                 )
             })
         });
+        let mut display_range: Option<(usize, usize)> = None;
+        for model_row in self
+            .view_state
+            .visible_rows_in(meta.rows.start, meta.rows.end)
+        {
+            let display_row = self.view_state.display_of(model_row)?;
+            display_range = Some(match display_range {
+                Some((start, end)) => (start.min(display_row), end.max(display_row + 1)),
+                None => (display_row, display_row + 1),
+            });
+        }
+        let (start, end) = display_range?;
         let metrics = self.input_metrics.borrow().metrics.clone();
         inline_conflict_bar_placement(
             &metrics,
-            &meta.rows,
-            self.model.rows.len(),
+            &(start..end),
+            metrics.row_count(),
             self.input_scroll_y,
             width,
             height,
@@ -5994,6 +6396,7 @@ impl RdiffApp {
     ) -> AnyElement {
         let paint_data = paint::InputPaint {
             model: self.model.clone(),
+            view: self.view_state.clone(),
             lines: self.lines.clone(),
             side,
             scroll_y: self.input_scroll_y,
@@ -6003,6 +6406,7 @@ impl RdiffApp {
             text_selection: self.text_selection,
             show_whitespace: self.show_whitespace_chars,
             highlight_whitespace_delta: self.highlight_whitespace_delta,
+            ignore_minor: self.ignore_minor,
             show_line_numbers: self.show_line_numbers,
             wrap: self.word_wrap,
             wrap_store: self.input_metrics.clone(),
@@ -6128,8 +6532,27 @@ impl RdiffApp {
 
     fn render_overview(&mut self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let metrics = self.input_metrics.borrow().metrics.clone();
+        let marks = self
+            .model
+            .overview_marks_for(self.overview_mode)
+            .into_iter()
+            .filter_map(|(row, kind)| {
+                if !self
+                    .view_state
+                    .significant
+                    .get(row)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+                self.view_state
+                    .display_of(row)
+                    .map(|display| (display, kind))
+            })
+            .collect();
         let paint_data = paint::OverviewPaint {
-            marks: self.model.overview_marks_for(self.overview_mode),
+            marks,
             metrics,
             scroll_y: self.input_scroll_y,
             viewport_height: self.input_viewport_height(),
@@ -6383,14 +6806,34 @@ impl RdiffApp {
         if self.session.is_binary {
             return self.render_binary_notice(cx);
         }
+        if !self.model.rows.is_empty() && self.view_state.visible_rows.is_empty() {
+            return v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(style::icon(
+                    style::icons::VIEW,
+                    cx.theme().muted_foreground,
+                    22.,
+                ))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().foreground)
+                        .child(self.tr("当前视图没有差异")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(self.tr("可切换显示全部内容")),
+                )
+                .into_any_element();
+        }
         let count = self.session.inputs.len();
         let visible_sides = self.visible_input_sides();
-        {
-            let rows = self.model.rows.len();
-            let mut store = self.input_metrics.borrow_mut();
-            store.set_visible(visible_sides, rows);
-            store.recompute_combined(rows);
-        }
+        let _ = self.refresh_input_metrics();
         let orientation = self.settings.split_orientation;
         let mut panes = match orientation {
             SplitOrientation::SideBySide => h_flex().flex_1().min_w_0().min_h_0().items_stretch(),
@@ -6909,12 +7352,7 @@ impl RdiffApp {
                     muted_bg,
                 ));
         } else if !self.session.inputs.is_empty() && !self.session.is_binary {
-            let changed = self
-                .model
-                .changed
-                .iter()
-                .filter(|changed| **changed)
-                .count();
+            let changed = self.view_state.significant_count();
             let first = &self.session.inputs[0].source;
             right = right
                 .child(style::pill(
@@ -11136,6 +11574,226 @@ mod tests {
             }
             app.read_with(cx, |app, _| {
                 assert_eq!(app.model.delta_blocks, vec![1..8]);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn view_menu_switches_changes_only_and_adjusts_context(cx: &mut TestAppContext) {
+        let mut base = String::new();
+        let mut local = String::new();
+        for row in 0..20 {
+            let base_line = format!("row{row}\n");
+            let local_line = if matches!(row, 2 | 3 | 12) {
+                format!("ROW{row}\n")
+            } else {
+                base_line.clone()
+            };
+            base.push_str(&base_line);
+            local.push_str(&local_line);
+        }
+        let session = file_session(&[("base.txt", &base), ("local.txt", &local)]);
+        let (handle, app, _saved) = open_app(cx, session, Settings::default());
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.view_mode, DiffDisplayMode::All);
+                assert_eq!(app.view_state.visible_rows.len(), 20);
+                assert_eq!(app.context_lines, 3);
+            });
+            window.click("view-menu-btn", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("view-mode-all-btn").is_some());
+            window.click("view-mode-changes-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.view_mode, DiffDisplayMode::ChangesOnly);
+                assert!(app.settings.show_only_differences);
+                let expected: Vec<usize> = (0..7).chain(9..16).collect();
+                assert_eq!(app.view_state.visible_rows, expected);
+                assert_eq!(app.input_metrics.borrow().metrics.row_count(), 14);
+            });
+            window.click("view-context-minus-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.context_lines, 2);
+                let expected: Vec<usize> = (0..6).chain(10..15).collect();
+                assert_eq!(app.view_state.visible_rows, expected);
+            });
+            window.click("view-context-plus-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.context_lines, 3);
+                assert_eq!(app.input_metrics.borrow().metrics.row_count(), 14);
+            });
+            window.click("view-ignore-minor-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.ignore_minor);
+                assert!(app.settings.ignore_minor_differences);
+            });
+            window.click("view-ignore-minor-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(!app.ignore_minor);
+                assert!(!app.settings.ignore_minor_differences);
+            });
+            window.click("view-mode-all-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.view_mode, DiffDisplayMode::All);
+                assert_eq!(app.view_state.visible_rows.len(), 20);
+                assert_eq!(app.context_lines, 3);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn changes_only_with_no_differences_renders_empty_state_and_can_switch_back(
+        cx: &mut TestAppContext,
+    ) {
+        let session = file_session(&[("a.txt", "same\n"), ("b.txt", "same\n")]);
+        let settings = Settings {
+            show_only_differences: true,
+            context_lines: 0,
+            ..Settings::default()
+        };
+        let (handle, app, _saved) = open_app(cx, session, settings);
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.view_state.visible_rows.is_empty());
+                assert_eq!(app.input_metrics.borrow().metrics.row_count(), 0);
+                assert_eq!(app.input_metrics.borrow().metrics.total_height(), 0.0);
+            });
+            window.click("view-menu-btn", cx);
+            window.render_frame(cx);
+            window.click("view-mode-all-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.view_mode, DiffDisplayMode::All);
+                assert_eq!(app.view_state.visible_rows.len(), app.model.rows.len());
+                assert_eq!(app.input_metrics.borrow().metrics.row_count(), 1);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn merge_changes_only_keeps_conflicts_visible_across_split(cx: &mut TestAppContext) {
+        let base = "r0\nr1\nr2\nr3\nr4\nr5\n";
+        let local = "r0\nL1\nL2\nr3\nr4\nr5\n";
+        let remote = "r0\nR1\nR2\nr3\nr4\nr5\n";
+        let mut session = file_session(&[
+            ("base.txt", base),
+            ("local.txt", local),
+            ("remote.txt", remote),
+        ]);
+        session.merge = true;
+        session.compute(&[]).unwrap();
+        let settings = Settings {
+            show_only_differences: true,
+            context_lines: 0,
+            ..Settings::default()
+        };
+        let (handle, app, _saved) = open_app(cx, session, settings);
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.is_merge());
+                assert_eq!(app.view_state.visible_rows, vec![1, 2]);
+                assert_eq!(app.current_row, 1);
+                assert!(app.current_group.is_some());
+                assert_eq!(app.input_metrics.borrow().metrics.row_count(), 2);
+            });
+            app.update(cx, |app, cx| app.select_row(1, false, cx));
+            window.click("split-diff-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.view_state.delta_blocks, vec![1..2, 2..3]);
+                assert_eq!(app.view_state.visible_rows, vec![1, 2]);
+                assert_eq!(app.input_metrics.borrow().metrics.row_count(), 2);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn changes_only_skips_hidden_rows_for_keys_find_copy_and_minor_toggle(cx: &mut TestAppContext) {
+        let base = "r0\nr1\ndiff-a\nr3\nr4\nx = 1;\nr6\nr7\ndiff-b\nr9\n";
+        let local = "r0\nr1\nDIFF-A\nr3\nr4\nx  =  1;\nr6\nr7\nDIFF-B\nr9\n";
+        let session = file_session(&[("base.txt", base), ("local.txt", local)]);
+        let settings = Settings {
+            show_only_differences: true,
+            context_lines: 0,
+            ..Settings::default()
+        };
+        let (handle, app, _saved) = open_app(cx, session, settings);
+        let handle: AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.view_state.visible_rows, vec![2, 5, 8]);
+                assert_eq!(app.current_row, 2);
+                assert_eq!(app.input_metrics.borrow().metrics.row_count(), 3);
+            });
+            window.press("down", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 5));
+            app.update(cx, |app, cx| app.toggle_ignore_minor(cx));
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.ignore_minor);
+                assert_eq!(app.view_state.visible_rows, vec![2, 8]);
+                assert_eq!(app.view_state.delta_blocks, vec![2..3, 8..9]);
+                assert_eq!(app.view_state.significant_count(), 2);
+                assert_eq!(app.current_row, 8);
+                assert_eq!(app.input_metrics.borrow().metrics.row_count(), 2);
+            });
+            window.press("up", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 2));
+            window.press("down", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 8));
+            window.press("home", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 2));
+            window.press("end", cx);
+            app.read_with(cx, |app, _| assert_eq!(app.current_row, 8));
+
+            app.update(cx, |app, cx| {
+                app.active_pane = 0;
+                app.select_row(2, false, cx);
+                app.select_row(8, true, cx);
+            });
+            window.press("ctrl-c", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("diff-a\ndiff-b".to_owned())
+            );
+
+            app.update(cx, |app, cx| {
+                app.find_open = true;
+                app.find_pattern = "r3".to_owned();
+                app.refresh_find_hits();
+                cx.notify();
+            });
+            app.read_with(cx, |app, _| {
+                assert!(
+                    app.find_hits.is_empty(),
+                    "hidden input rows must not be returned by find"
+                );
+            });
+            app.update(cx, |app, cx| {
+                app.find_pattern = "diff-a".to_owned();
+                app.refresh_find_hits();
+                cx.notify();
+            });
+            app.read_with(cx, |app, _| {
+                assert!(!app.find_hits.is_empty());
+                assert!(app.find_hits.iter().all(|hit| hit.input_row == 2));
             });
         })
         .unwrap();

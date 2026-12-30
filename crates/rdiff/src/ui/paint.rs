@@ -21,6 +21,7 @@ use crate::editor::{EditorPos, clamp_col};
 use crate::row_metrics::{InputWrapStore, OutputWrapStore};
 use crate::search::{OutputRowMatches, SideRowMatches};
 use crate::syntax::{SyntaxKind, SyntaxSpan};
+use crate::view_filter::RowViewState;
 use crate::view_model::{
     InputModel, InputTextSelection, OutputModel, RowDiffKind, highlight_ranges, row_line,
 };
@@ -755,7 +756,7 @@ fn prepaint_input(
                 + max_chars as f32 * char_w
                 + TEXT_PAD_RIGHT;
         }
-        let changed = store.recompute_combined(rows);
+        let changed = store.recompute_combined(rows, &pane.view.visible_rows);
         needs_refresh = changed || layout_changed;
         store.metrics.clone()
     };
@@ -821,6 +822,7 @@ fn prepaint_output(
 #[derive(Clone)]
 pub struct InputPaint {
     pub model: Rc<InputModel>,
+    pub view: Rc<RowViewState>,
     pub lines: Rc<[Vec<String>; 3]>,
     pub side: usize,
     pub scroll_y: f32,
@@ -830,6 +832,7 @@ pub struct InputPaint {
     pub text_selection: Option<InputTextSelection>,
     pub show_whitespace: bool,
     pub highlight_whitespace_delta: bool,
+    pub ignore_minor: bool,
     pub show_line_numbers: bool,
     pub wrap: bool,
     pub wrap_store: Rc<RefCell<InputWrapStore>>,
@@ -885,9 +888,12 @@ fn paint_input(
             transparent_black(),
             BorderStyle::default(),
         ));
-        for row in visible {
-            let y = bounds.origin.y + px(metrics.row_top(row) - pane.scroll_y);
-            let row_height = px(metrics.row_height(row));
+        for display_row in visible {
+            let Some(row) = pane.view.model_row(display_row) else {
+                continue;
+            };
+            let y = bounds.origin.y + px(metrics.row_top(display_row) - pane.scroll_y);
+            let row_height = px(metrics.row_height(display_row));
             let row_bounds = Bounds {
                 origin: Point {
                     x: bounds.origin.x,
@@ -910,11 +916,17 @@ fn paint_input(
                 } else {
                     row_kind
                 };
-            let kind_tint = pane.palette.diff_kind_tint(effective_kind);
+            let minor_ignored =
+                pane.ignore_minor && pane.model.whitespace_only[row] && !pane.model.conflict[row];
+            let kind_tint = if minor_ignored {
+                None
+            } else {
+                pane.palette.diff_kind_tint(effective_kind)
+            };
             let mut bg = pane.palette.bg;
             if pane.model.conflict[row] {
                 bg = pane.palette.conflict_bg;
-            } else if pane.model.changed[row] {
+            } else if pane.model.changed[row] && !minor_ignored {
                 if let Some(uniform) = pane.palette.uniform_diff_bg {
                     bg = uniform;
                 } else if let Some(tint) = kind_tint {
@@ -986,7 +998,10 @@ fn paint_input(
                     transparent_black(),
                     BorderStyle::default(),
                 ));
-            } else if pane.highlight_whitespace_delta && pane.model.whitespace_only[row] {
+            } else if pane.highlight_whitespace_delta
+                && !minor_ignored
+                && pane.model.whitespace_only[row]
+            {
                 let top = y + px(4.);
                 let first = Bounds {
                     origin: Point {
@@ -1018,7 +1033,7 @@ fn paint_input(
                     transparent_black(),
                     BorderStyle::default(),
                 ));
-            } else if pane.model.changed[row] {
+            } else if pane.model.changed[row] && !minor_ignored {
                 let mark = Bounds {
                     origin: Point {
                         x: summary_x,

@@ -8,6 +8,9 @@ pub const CONFIG_KEYS: &[(&str, &str)] = &[
     ("Theme", "界面主题：System / Light / Dark"),
     ("ShowWhitespace", "显示空白字符（空格/Tab）"),
     ("HighlightWhitespaceDelta", "高亮仅空白差异的行"),
+    ("ShowOnlyDifferences", "仅显示差异块及上下文"),
+    ("ContextLines", "仅显示差异时的上下文行数（0–50）"),
+    ("IgnoreMinorDifferences", "忽略次要差异（空白及已忽略方面）"),
     ("ShowLineNumbers", "显示行号槽"),
     ("WordWrap", "自动换行"),
     ("SyntaxHighlight", "启用语法高亮"),
@@ -106,6 +109,18 @@ fn set_key(settings: &mut Settings, key: &str, value: &str) -> Result<(), String
         "HighlightWhitespaceDelta" => {
             boolean(settings, key, |s, v| s.highlight_whitespace_delta = v)?
         }
+        "ShowOnlyDifferences" => boolean(settings, key, |s, v| s.show_only_differences = v)?,
+        "ContextLines" => {
+            let parsed: u8 = value
+                .trim()
+                .parse()
+                .map_err(|_| invalid(key, value, "期望 0–50 的整数"))?;
+            if parsed > crate::view_filter::MAX_CONTEXT_LINES as u8 {
+                return Err(invalid(key, value, "期望 0–50 的整数"));
+            }
+            settings.context_lines = parsed;
+        }
+        "IgnoreMinorDifferences" => boolean(settings, key, |s, v| s.ignore_minor_differences = v)?,
         "ShowLineNumbers" => boolean(settings, key, |s, v| s.show_line_numbers = v)?,
         "WordWrap" => boolean(settings, key, |s, v| s.word_wrap = v)?,
         "SyntaxHighlight" => boolean(settings, key, |s, v| s.syntax_highlight = v)?,
@@ -200,6 +215,9 @@ pub fn current_value(settings: &Settings, key: &str) -> Option<String> {
         .to_owned(),
         "ShowWhitespace" => settings.show_whitespace_chars.to_string(),
         "HighlightWhitespaceDelta" => settings.highlight_whitespace_delta.to_string(),
+        "ShowOnlyDifferences" => settings.show_only_differences.to_string(),
+        "ContextLines" => settings.context_lines.to_string(),
+        "IgnoreMinorDifferences" => settings.ignore_minor_differences.to_string(),
         "ShowLineNumbers" => settings.show_line_numbers.to_string(),
         "WordWrap" => settings.word_wrap.to_string(),
         "SyntaxHighlight" => settings.syntax_highlight.to_string(),
@@ -246,6 +264,9 @@ mod tests {
         let assignments = [
             "Theme=Dark",
             "ShowWhitespace=yes",
+            "ShowOnlyDifferences=true",
+            "ContextLines=7",
+            "IgnoreMinorDifferences=on",
             "ShowLineNumbers=false",
             "WordWrap=on",
             "SyntaxHighlight=false",
@@ -273,6 +294,9 @@ mod tests {
         }
         assert_eq!(settings.theme, ThemePref::Dark);
         assert!(settings.show_whitespace_chars);
+        assert!(settings.show_only_differences);
+        assert_eq!(settings.context_lines, 7);
+        assert!(settings.ignore_minor_differences);
         assert!(!settings.show_line_numbers);
         assert!(settings.word_wrap);
         assert!(!settings.syntax_highlight);
@@ -297,6 +321,8 @@ mod tests {
 
         assert!(apply_assignment(&mut settings, "Nope=1").is_err());
         assert!(apply_assignment(&mut settings, "FontSize=99").is_err());
+        assert!(apply_assignment(&mut settings, "ContextLines=51").is_err());
+        assert!(apply_assignment(&mut settings, "ContextLines=-1").is_err());
         assert!(apply_assignment(&mut settings, "TabSize=0").is_err());
         assert!(apply_assignment(&mut settings, "Language=fr").is_err());
         assert!(apply_assignment(&mut settings, "AutoMergeRegExp=(").is_err());

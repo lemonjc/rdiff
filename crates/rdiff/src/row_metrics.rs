@@ -181,18 +181,18 @@ impl InputWrapStore {
         }
     }
 
-    /// Recompute the combined metrics from cached per-side wrap counts.
+    /// Recompute display-row metrics from cached per-model-row wrap counts.
     /// Returns true when the metrics changed.
-    pub fn recompute_combined(&mut self, rows: usize) -> bool {
+    pub fn recompute_combined(&mut self, model_rows: usize, visible_rows: &[usize]) -> bool {
         let old = self.metrics.clone();
         if !self.wrap {
-            self.metrics = RowMetrics::uniform(rows);
+            self.metrics = RowMetrics::uniform(visible_rows.len());
         } else {
             let sides: Vec<Option<&[u16]>> = (0..3)
                 .map(|side| {
                     if self.visible[side]
                         && self.side_versions[side] == self.data_version
-                        && self.side_counts[side].len() == rows
+                        && self.side_counts[side].len() == model_rows
                     {
                         Some(self.side_counts[side].as_slice())
                     } else {
@@ -200,17 +200,27 @@ impl InputWrapStore {
                     }
                 })
                 .collect();
-            self.metrics = RowMetrics::from_counts(RowMetrics::counts_combined(rows, &sides));
+            let combined = RowMetrics::counts_combined(model_rows, &sides);
+            let display_counts: Vec<u16> = visible_rows
+                .iter()
+                .map(|&row| combined.get(row).copied().unwrap_or(1))
+                .collect();
+            self.metrics = RowMetrics::from_counts(display_counts);
         }
         self.metrics != old
     }
 
-    pub fn set_visible(&mut self, visible: [bool; 3], rows: usize) -> bool {
+    pub fn set_visible(
+        &mut self,
+        visible: [bool; 3],
+        model_rows: usize,
+        visible_rows: &[usize],
+    ) -> bool {
         if self.visible == visible {
             return false;
         }
         self.visible = visible;
-        self.recompute_combined(rows)
+        self.recompute_combined(model_rows, visible_rows)
     }
 
     pub fn invalidate_widths(&mut self) {
@@ -338,24 +348,30 @@ mod tests {
         store.side_versions[0] = 2;
         store.side_versions[1] = 2;
         store.visible = [true, true, false];
-        assert!(store.recompute_combined(3));
+        assert!(store.recompute_combined(3, &[0, 1, 2]));
         assert_eq!(store.metrics.wrap_count(0), 3);
         assert_eq!(store.metrics.wrap_count(1), 2);
 
+        // Display subset maps model rows and combines visible sides.
+        assert!(store.recompute_combined(3, &[1, 2]));
+        assert_eq!(store.metrics.row_count(), 2);
+        assert_eq!(store.metrics.wrap_count(0), 2);
+        assert_eq!(store.metrics.wrap_count(1), 2);
+
         // Hiding side B recomputes from A only.
-        assert!(store.set_visible([true, false, false], 3));
+        assert!(store.set_visible([true, false, false], 3, &[0, 1, 2]));
         assert_eq!(store.metrics.wrap_count(0), 1);
         assert_eq!(store.metrics.wrap_count(1), 2);
 
         // Stale version falls back to 1.
         store.data_version = 3;
-        assert!(store.recompute_combined(3));
+        assert!(store.recompute_combined(3, &[0, 1, 2]));
         assert_eq!(store.metrics.wrap_count(1), 1);
-        assert!(!store.recompute_combined(3));
+        assert!(!store.recompute_combined(3, &[0, 1, 2]));
 
         // Disabling wrap yields uniform metrics.
         store.wrap = false;
-        store.recompute_combined(3);
+        store.recompute_combined(3, &[0, 1, 2]);
         assert_eq!(store.metrics.total_height(), 66.0);
     }
 

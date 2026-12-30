@@ -404,6 +404,7 @@ impl InputTextSelection {
     }
 }
 
+#[cfg(test)]
 fn char_slice(line: &str, start: usize, end: usize) -> String {
     if start >= end {
         return String::new();
@@ -414,6 +415,7 @@ fn char_slice(line: &str, start: usize, end: usize) -> String {
 /// Plain text covered by `selection` on its side. Filler rows (aligned rows
 /// where that side has no source line) are skipped so remaining real lines
 /// stay separated by exactly one newline.
+#[cfg(test)]
 pub fn input_selection_text(
     rows: &[AlignRow],
     lines: &[Vec<String>; 3],
@@ -458,6 +460,7 @@ pub fn input_selection_text(
 }
 
 /// Plain text of aligned rows `[start, end)` on one side, without role labels.
+#[cfg(test)]
 pub fn input_rows_text(
     rows: &[AlignRow],
     lines: &[Vec<String>; 3],

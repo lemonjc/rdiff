@@ -39,6 +39,9 @@ pub mod icons {
     pub const PREV_UNSOLVED: IconName = IconName::ChevronUp;
     pub const NEXT_UNSOLVED: IconName = IconName::ChevronDown;
     pub const SEARCH: IconName = IconName::Search;
+    pub const VIEW: IconName = IconName::Eye;
+    pub const MINUS: IconName = IconName::Minus;
+    pub const PLUS: IconName = IconName::Plus;
     pub const MERGE: IconName = IconName::GitMerge;
     pub const CURRENT_DELTA: IconName = IconName::LocateFixed;
     pub const WHITESPACE: IconName = IconName::Pilcrow;
