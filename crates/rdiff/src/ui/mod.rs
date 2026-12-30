@@ -1,6 +1,7 @@
 //! GPUI user interface for rdiff.
 
 pub mod app;
+pub mod language_icon;
 pub mod paint;
 pub mod style;
 

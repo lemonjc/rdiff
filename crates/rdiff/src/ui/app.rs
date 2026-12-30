@@ -34,6 +34,7 @@ use crate::search::{OutputRowMatches, SearchHit, SearchTarget, SideRowMatches};
 use crate::session::{InputOrigin, InputSlot, LineEndingChoice, OutputEncodingChoice, Session};
 use crate::settings::{Settings, SplitOrientation, ThemePref};
 use crate::syntax::{self, SyntaxSpan};
+use crate::ui::language_icon::{self, LanguageGlyph};
 use crate::ui::paint::{self, Palette, ROW_HEIGHT};
 use crate::ui::style;
 use crate::view_model::{
@@ -451,13 +452,28 @@ fn language_slug(name: &str) -> String {
     slug
 }
 
+#[derive(Clone, Copy)]
+struct LanguageOptionColors {
+    selected: bool,
+    dark: bool,
+    fg: Hsla,
+    selected_fg: Hsla,
+    muted: Hsla,
+}
+
 fn language_option_button(
     id: impl Into<gpui_kit::ElementId>,
     label: String,
-    selected: bool,
-    fg: Hsla,
-    selected_fg: Hsla,
+    glyph: LanguageGlyph,
+    colors: LanguageOptionColors,
 ) -> Button {
+    let LanguageOptionColors {
+        selected,
+        dark,
+        fg,
+        selected_fg,
+        muted,
+    } = colors;
     let text_color = if selected { selected_fg } else { fg };
     let button = Button::new(id)
         .small()
@@ -470,6 +486,13 @@ fn language_option_button(
                 .flex()
                 .items_center()
                 .gap_2()
+                .child(language_icon::render(
+                    glyph,
+                    selected,
+                    dark,
+                    selected_fg,
+                    muted,
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -4327,7 +4350,33 @@ impl RdiffApp {
                 "output-language".to_owned(),
             ),
         };
-        let trigger = style::icon_button(trigger_id, style::icons::LANGUAGES, tooltip);
+        let fg = cx.theme().foreground;
+        let selected_fg = cx.theme().primary_foreground;
+        let muted = cx.theme().muted_foreground;
+        let dark = cx.theme().is_dark();
+        let active_glyph = match override_choice.as_deref() {
+            Some(choice) if choice.eq_ignore_ascii_case(syntax::PLAIN_LANGUAGE) => {
+                language_icon::for_plain()
+            }
+            Some(choice) => language_icon::for_language(choice),
+            None => match detected.as_deref() {
+                Some(name) => language_icon::for_language(name),
+                None => language_icon::for_unknown(),
+            },
+        };
+        let trigger = Button::new(trigger_id)
+            .small()
+            .ghost()
+            .size(px(28.))
+            .child(language_icon::render(
+                active_glyph,
+                false,
+                dark,
+                selected_fg,
+                muted,
+            ))
+            .accessibility_label(tooltip.clone())
+            .tooltip(tooltip);
         let entity = cx.entity();
         let open_entity = entity.clone();
         let filter_entity = self.language_filter_input.clone();
@@ -4342,9 +4391,6 @@ impl RdiffApp {
         let auto_id = format!("{id_prefix}-auto");
         let plain_id = format!("{id_prefix}-plain");
         let list_id = format!("{id_prefix}-list");
-        let fg = cx.theme().foreground;
-        let selected_fg = cx.theme().primary_foreground;
-        let muted = cx.theme().muted_foreground;
 
         Popover::new(popover_id)
             .open(is_open)
@@ -4382,9 +4428,14 @@ impl RdiffApp {
                     language_option_button(
                         auto_id.clone(),
                         auto_label.clone(),
-                        is_auto,
-                        fg,
-                        selected_fg,
+                        language_icon::for_auto(),
+                        LanguageOptionColors {
+                            selected: is_auto,
+                            dark,
+                            fg,
+                            selected_fg,
+                            muted,
+                        },
                     )
                     .on_click(move |_, window, cx| {
                         auto_entity.update(cx, |app, cx| {
@@ -4408,9 +4459,14 @@ impl RdiffApp {
                     language_option_button(
                         plain_id.clone(),
                         plain_label.clone(),
-                        is_plain,
-                        fg,
-                        selected_fg,
+                        language_icon::for_plain(),
+                        LanguageOptionColors {
+                            selected: is_plain,
+                            dark,
+                            fg,
+                            selected_fg,
+                            muted,
+                        },
                     )
                     .on_click(move |_, window, cx| {
                         plain_entity.update(cx, |app, cx| {
@@ -4443,14 +4499,20 @@ impl RdiffApp {
                         .is_some_and(|choice| choice.eq_ignore_ascii_case(&info.name));
                     let item_entity = entity.clone();
                     let language = info.name.clone();
+                    let glyph = language_icon::for_language(&language);
                     let item_id = format!("{id_prefix}-option-{}", language_slug(&language));
                     list = list.child(
                         language_option_button(
                             item_id,
                             language.clone(),
-                            selected,
-                            fg,
-                            selected_fg,
+                            glyph,
+                            LanguageOptionColors {
+                                selected,
+                                dark,
+                                fg,
+                                selected_fg,
+                                muted,
+                            },
                         )
                         .on_click(move |_, window, cx| {
                             let language = language.clone();
