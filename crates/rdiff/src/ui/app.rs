@@ -281,6 +281,7 @@ enum LanguageTarget {
 enum SettingsTab {
     Appearance,
     Editor,
+    Colors,
     DiffMerge,
     Git,
     Shortcuts,
@@ -295,7 +296,7 @@ enum GitOperation {
     UninstallMerge,
 }
 
-const COLOR_KEYS: [&str; 7] = [
+const COLOR_KEYS: [&str; 21] = [
     "side_a",
     "side_b",
     "side_c",
@@ -303,9 +304,23 @@ const COLOR_KEYS: [&str; 7] = [
     "conflict_bg",
     "current_bg",
     "ws_delta_bg",
+    "kind_added",
+    "kind_removed",
+    "kind_modified",
+    "kind_moved",
+    "kind_whitespace",
+    "fine_added",
+    "fine_removed",
+    "fine_modified",
+    "fine_moved",
+    "fine_whitespace",
+    "fine_conflict",
+    "overview_mark",
+    "overview_conflict",
+    "overview_link",
 ];
 
-const COLOR_LABELS: [&str; 7] = [
+const COLOR_LABELS: [&str; 21] = [
     "A 颜色",
     "B 颜色",
     "C 颜色",
@@ -313,6 +328,20 @@ const COLOR_LABELS: [&str; 7] = [
     "冲突背景",
     "当前组高亮",
     "空白差异高亮",
+    "新增强调色",
+    "减少强调色",
+    "更改强调色",
+    "移动强调色",
+    "空白强调色",
+    "新增行内色",
+    "减少行内色",
+    "更改行内色",
+    "移动行内色",
+    "空白行内色",
+    "冲突行内色",
+    "概览标记色",
+    "概览冲突色",
+    "概览连线色",
 ];
 
 #[derive(Clone, Debug)]
@@ -545,6 +574,8 @@ pub struct RdiffApp {
     view_mode: DiffDisplayMode,
     context_lines: u8,
     ignore_minor: bool,
+    /// Hidden gaps explicitly expanded by the user (model-row ranges).
+    expanded_gaps: Vec<std::ops::Range<usize>>,
     output_model: Option<Rc<OutputModel>>,
     input_visible: Rc<Cell<usize>>,
     output_visible: Rc<Cell<usize>>,
@@ -579,7 +610,7 @@ pub struct RdiffApp {
     settings_font_size_input: Entity<InputState>,
     settings_tab_size_input: Entity<InputState>,
     settings_regex_input: Entity<InputState>,
-    settings_color_inputs: [Entity<InputState>; 7],
+    settings_color_inputs: [Entity<InputState>; 21],
     capturing_shortcut: Option<String>,
     _keystroke_interceptor: Option<Subscription>,
     _settings_subscriptions: Vec<Subscription>,
@@ -740,7 +771,7 @@ impl RdiffApp {
         });
         let color_values =
             COLOR_KEYS.map(|key| settings.custom_colors.get(key).cloned().unwrap_or_default());
-        let settings_color_inputs: [Entity<InputState>; 7] = std::array::from_fn(|idx| {
+        let settings_color_inputs: [Entity<InputState>; 21] = std::array::from_fn(|idx| {
             let value = color_values[idx].clone();
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -847,6 +878,7 @@ impl RdiffApp {
             view_mode,
             context_lines,
             ignore_minor,
+            expanded_gaps: Vec::new(),
             output_model,
             input_visible: Rc::new(Cell::new(20)),
             output_visible: Rc::new(Cell::new(10)),
@@ -5562,12 +5594,32 @@ impl RdiffApp {
         cx.notify();
     }
 
+    fn expand_gap(&mut self, gap: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        if !self.expanded_gaps.iter().any(|existing| existing == &gap) {
+            self.expanded_gaps.push(gap);
+        }
+        self.rebuild_view_state(cx);
+    }
+
+    fn collapse_gap(&mut self, gap: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        self.expanded_gaps.retain(|existing| existing != &gap);
+        self.rebuild_view_state(cx);
+    }
+
     fn rebuild_view_state(&mut self, cx: &mut Context<Self>) {
-        self.view_state = Rc::new(RowViewState::build(
+        if self.view_mode == DiffDisplayMode::All {
+            self.expanded_gaps.clear();
+        } else {
+            let row_count = self.model.rows.len();
+            self.expanded_gaps
+                .retain(|gap| gap.start < gap.end && gap.end <= row_count);
+        }
+        self.view_state = Rc::new(RowViewState::build_with_expanded(
             &self.model,
             self.view_mode,
             usize::from(self.context_lines),
             self.ignore_minor,
+            &self.expanded_gaps,
         ));
         self.selection = None;
         self.selection_anchor = None;
@@ -5623,6 +5675,51 @@ impl RdiffApp {
         let context_lines = self.context_lines;
         let fine_mode = self.settings.fine_diff_mode;
         let minor_blue = self.settings.minor_differences_blue;
+        let hidden_gap_rows: Vec<(std::ops::Range<usize>, String)> =
+            if self.view_mode == DiffDisplayMode::ChangesOnly {
+                self.view_state
+                    .hidden_gaps
+                    .iter()
+                    .map(|gap| {
+                        (
+                            gap.clone(),
+                            self.trf(
+                                "第 %{start}–%{end} 行未显示",
+                                &[
+                                    ("start", &(gap.start + 1).to_string()),
+                                    ("end", &gap.end.to_string()),
+                                ],
+                            ),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let expanded_gap_rows: Vec<(std::ops::Range<usize>, String)> =
+            if self.view_mode == DiffDisplayMode::ChangesOnly {
+                self.expanded_gaps
+                    .iter()
+                    .map(|gap| {
+                        (
+                            gap.clone(),
+                            self.trf(
+                                "已展开第 %{start}–%{end} 行",
+                                &[
+                                    ("start", &(gap.start + 1).to_string()),
+                                    ("end", &gap.end.to_string()),
+                                ],
+                            ),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let hidden_gap_title = self.tr("未显示的区间");
+        let expanded_gap_title = self.tr("已展开的区间");
+        let expand_label = self.tr("展开");
+        let collapse_label = self.tr("收起");
         let entity = cx.entity();
         let open_entity = entity.clone();
         Popover::new("view-menu-popover")
@@ -5753,7 +5850,7 @@ impl RdiffApp {
                             .update(cx, |app, cx| app.toggle_minor_differences_blue(cx))
                     });
                 let mut content = v_flex()
-                    .w(px(230.))
+                    .w(px(280.))
                     .gap_2()
                     .child(
                         v_flex()
@@ -5833,6 +5930,64 @@ impl RdiffApp {
                             )
                             .child(minor_blue_switch),
                     );
+                if !expanded_gap_rows.is_empty() {
+                    let mut list = v_flex().gap_1().child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(expanded_gap_title.clone()),
+                    );
+                    for (gap, label) in expanded_gap_rows.clone() {
+                        let e = entity.clone();
+                        list = list.child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().flex_1().text_xs().text_color(fg).child(label))
+                                .child(
+                                    Button::new(format!("view-gap-collapse-{}", gap.start))
+                                        .small()
+                                        .ghost()
+                                        .h(px(22.))
+                                        .label(collapse_label.clone())
+                                        .on_click(move |_, _, cx| {
+                                            let gap = gap.clone();
+                                            e.update(cx, |app, cx| app.collapse_gap(gap, cx));
+                                        }),
+                                ),
+                        );
+                    }
+                    content = content.child(list);
+                }
+                if !hidden_gap_rows.is_empty() {
+                    let mut list = v_flex().gap_1().child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(hidden_gap_title.clone()),
+                    );
+                    for (gap, label) in hidden_gap_rows.clone() {
+                        let e = entity.clone();
+                        list = list.child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().flex_1().text_xs().text_color(fg).child(label))
+                                .child(
+                                    Button::new(format!("view-gap-expand-{}", gap.start))
+                                        .small()
+                                        .ghost()
+                                        .h(px(22.))
+                                        .label(expand_label.clone())
+                                        .on_click(move |_, _, cx| {
+                                            let gap = gap.clone();
+                                            e.update(cx, |app, cx| app.expand_gap(gap, cx));
+                                        }),
+                                ),
+                        );
+                    }
+                    content = content.child(list);
+                }
                 content
             })
     }
@@ -8523,6 +8678,12 @@ impl RdiffApp {
                 cx,
             ),
             self.settings_tab_button(
+                SettingsTab::Colors,
+                "settings-tab-colors",
+                translate(&language, "颜色"),
+                cx,
+            ),
+            self.settings_tab_button(
                 SettingsTab::DiffMerge,
                 "settings-tab-diff-merge",
                 translate(&language, "差异与合并"),
@@ -8546,6 +8707,7 @@ impl RdiffApp {
         let body = match self.settings_tab {
             SettingsTab::Appearance => self.render_settings_appearance(&language, cx),
             SettingsTab::Editor => self.render_settings_editor(&language, cx),
+            SettingsTab::Colors => self.render_settings_colors(&language, cx),
             SettingsTab::DiffMerge => self.render_settings_merge(&language, cx),
             SettingsTab::Git => self.render_settings_git(&language, cx),
             SettingsTab::Shortcuts => self.render_settings_shortcuts(&language, cx),
@@ -8758,9 +8920,13 @@ impl RdiffApp {
                 )
                 .child(Input::new(&self.settings_font_size_input).w(px(90.))),
         );
+        panel.into_any_element()
+    }
+
+    fn render_settings_colors(&mut self, language: &str, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = v_flex().gap_2().pb_3();
         panel = panel.child(
             div()
-                .pt_2()
                 .text_xs()
                 .font_medium()
                 .child(translate(language, "自定义颜色（#RRGGBB 或 #RRGGBBAA）")),
@@ -8805,7 +8971,12 @@ impl RdiffApp {
                     ),
             );
         }
-        panel.into_any_element()
+        div()
+            .id("settings-colors-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(panel)
+            .into_any_element()
     }
 
     fn render_settings_editor(&mut self, language: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -12463,6 +12634,21 @@ mod tests {
                 let expected: Vec<usize> = (0..7).chain(9..16).collect();
                 assert_eq!(app.view_state.visible_rows, expected);
                 assert_eq!(app.input_metrics.borrow().metrics.row_count(), 14);
+                assert_eq!(app.view_state.hidden_gaps, vec![7..9, 16..20]);
+            });
+            window.click("view-gap-expand-7", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.expanded_gaps, vec![7..9]);
+                assert_eq!(app.view_state.visible_rows, (0..16).collect::<Vec<_>>());
+                assert_eq!(app.view_state.hidden_gaps, vec![16..20]);
+            });
+            window.click("view-gap-collapse-7", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.expanded_gaps.is_empty());
+                let expected: Vec<usize> = (0..7).chain(9..16).collect();
+                assert_eq!(app.view_state.visible_rows, expected);
             });
             window.click("view-context-minus-btn", cx);
             window.render_frame(cx);
@@ -13876,6 +14062,7 @@ mod tests {
             for id in [
                 "settings-tab-appearance",
                 "settings-tab-editor",
+                "settings-tab-colors",
                 "settings-tab-diff-merge",
                 "settings-tab-git",
                 "settings-tab-shortcuts",

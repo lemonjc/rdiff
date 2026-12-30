@@ -108,7 +108,6 @@ pub struct Palette {
     pub fg: Hsla,
     pub muted_fg: Hsla,
     pub border: Hsla,
-    pub surface: Hsla,
     pub accent: Hsla,
     pub danger: Hsla,
     pub warning: Hsla,
@@ -135,6 +134,10 @@ pub struct Palette {
     /// Muted blue style for minor (whitespace / ignored-aspect) rows.
     pub minor_tint: DiffKindTint,
     pub minor_fine: FineHighlight,
+    pub overview_bg: Hsla,
+    pub overview_mark: Hsla,
+    pub overview_conflict: Hsla,
+    pub overview_link: Hsla,
     pub uniform_diff_bg: Option<Hsla>,
 }
 
@@ -383,6 +386,83 @@ fn apply_color_overrides(palette: &mut Palette, custom: &BTreeMap<String, String
         palette.ws_delta_bg = color;
         palette.diff_kinds.whitespace.bg = color;
     }
+    let color_of = |key: &str| custom.get(key).and_then(|value| parse_hex_color(value));
+    let apply_kind = |tint_slot: &mut DiffKindTint, fine_slot: &mut FineHighlight, color: Hsla| {
+        *tint_slot = DiffKindTint {
+            accent: color,
+            bg: tint(color, 0.16),
+        };
+        let fg = fine_slot.fg;
+        *fine_slot = FineHighlight {
+            bg: tint(color, 0.42),
+            underline: color,
+            fg,
+        };
+    };
+    let apply_fine = |fine_slot: &mut FineHighlight, color: Hsla| {
+        let fg = fine_slot.fg;
+        *fine_slot = FineHighlight {
+            bg: tint(color, 0.42),
+            underline: color,
+            fg,
+        };
+    };
+    if let Some(color) = color_of("kind_added") {
+        apply_kind(
+            &mut palette.diff_kinds.added,
+            &mut palette.fine_highlights.added,
+            color,
+        );
+    }
+    if let Some(color) = color_of("kind_removed") {
+        apply_kind(
+            &mut palette.diff_kinds.removed,
+            &mut palette.fine_highlights.removed,
+            color,
+        );
+    }
+    if let Some(color) = color_of("kind_modified") {
+        apply_kind(
+            &mut palette.diff_kinds.modified,
+            &mut palette.fine_highlights.modified,
+            color,
+        );
+    }
+    if let Some(color) = color_of("kind_moved") {
+        apply_kind(
+            &mut palette.diff_kinds.moved,
+            &mut palette.fine_highlights.moved,
+            color,
+        );
+    }
+    if let Some(color) = color_of("kind_whitespace") {
+        apply_kind(
+            &mut palette.diff_kinds.whitespace,
+            &mut palette.fine_highlights.whitespace,
+            color,
+        );
+    }
+    for (key, slot) in [
+        ("fine_added", &mut palette.fine_highlights.added),
+        ("fine_removed", &mut palette.fine_highlights.removed),
+        ("fine_modified", &mut palette.fine_highlights.modified),
+        ("fine_moved", &mut palette.fine_highlights.moved),
+        ("fine_whitespace", &mut palette.fine_highlights.whitespace),
+        ("fine_conflict", &mut palette.fine_highlights.conflict),
+    ] {
+        if let Some(color) = color_of(key) {
+            apply_fine(slot, color);
+        }
+    }
+    if let Some(color) = color_of("overview_mark") {
+        palette.overview_mark = color;
+    }
+    if let Some(color) = color_of("overview_conflict") {
+        palette.overview_conflict = color;
+    }
+    if let Some(color) = color_of("overview_link") {
+        palette.overview_link = color;
+    }
 }
 
 pub fn palette(cx: &App, custom: &BTreeMap<String, String>) -> Palette {
@@ -392,12 +472,12 @@ pub fn palette(cx: &App, custom: &BTreeMap<String, String>) -> Palette {
     let side_c = theme.success;
     let diff_kinds = DiffKindPalette::for_mode(theme.mode.is_dark());
     let fine_highlights = FineHighlightPalette::for_mode(theme.mode.is_dark());
+    let overview_link = tint(diff_kinds.moved.accent, 0.5);
     let mut palette = Palette {
         bg: theme.background,
         fg: theme.foreground,
         muted_fg: theme.muted_foreground,
         border: theme.border,
-        surface: theme.muted,
         accent: theme.primary,
         danger: theme.danger,
         warning: theme.warning,
@@ -423,6 +503,10 @@ pub fn palette(cx: &App, custom: &BTreeMap<String, String>) -> Palette {
         fine_highlights,
         minor_tint: minor_tint(theme.mode.is_dark()),
         minor_fine: minor_fine(theme.mode.is_dark()),
+        overview_bg: theme.muted,
+        overview_mark: theme.primary,
+        overview_conflict: theme.danger,
+        overview_link,
         uniform_diff_bg: None,
     };
     apply_color_overrides(&mut palette, custom);
@@ -1587,14 +1671,14 @@ fn paint_overview(overview: &OverviewPaint, bounds: Bounds<Pixels>, window: &mut
     window.paint_quad(quad(
         bounds,
         px(0.),
-        overview.palette.surface,
+        overview.palette.overview_bg,
         px(0.),
         transparent_black(),
         BorderStyle::default(),
     ));
 
     // Moved block pairing links across the overview gutter.
-    let link_color = tint(overview.palette.diff_kinds.moved.accent, 0.5);
+    let link_color = overview.palette.overview_link;
     for (source, dest) in &overview.links {
         let y1 = top + px((overview.metrics.row_top(*source) / total) * height.as_f32());
         let y2 = top + px((overview.metrics.row_top(*dest) / total) * height.as_f32());
@@ -1623,9 +1707,9 @@ fn paint_overview(overview: &OverviewPaint, bounds: Bounds<Pixels>, window: &mut
     for (row, kind) in overview.marks.iter().step_by(step) {
         let y = top + px((overview.metrics.row_top(*row) / total) * height.as_f32());
         let color = if *kind == 2 {
-            overview.palette.danger
+            overview.palette.overview_conflict
         } else {
-            overview.palette.accent
+            overview.palette.overview_mark
         };
         let tick = Bounds {
             origin: Point {
@@ -2300,7 +2384,6 @@ mod tests {
             fg: c,
             muted_fg: c,
             border: c,
-            surface: c,
             accent: c,
             danger: c,
             warning: c,
@@ -2326,6 +2409,10 @@ mod tests {
             fine_highlights: FineHighlightPalette::for_mode(true),
             minor_tint: minor_tint(true),
             minor_fine: minor_fine(true),
+            overview_bg: c,
+            overview_mark: c,
+            overview_conflict: c,
+            overview_link: c,
             uniform_diff_bg: None,
         }
     }
@@ -2506,6 +2593,11 @@ mod tests {
         custom.insert("conflict_bg".to_owned(), "#0000ffcc".to_owned());
         custom.insert("current_bg".to_owned(), "#112233".to_owned());
         custom.insert("ws_delta_bg".to_owned(), "#445566".to_owned());
+        custom.insert("kind_added".to_owned(), "#102030".to_owned());
+        custom.insert("fine_modified".to_owned(), "#405060".to_owned());
+        custom.insert("overview_mark".to_owned(), "#aabbcc".to_owned());
+        custom.insert("overview_conflict".to_owned(), "#bbccdd".to_owned());
+        custom.insert("overview_link".to_owned(), "#ccddee".to_owned());
         let mut palette = solid_palette();
         apply_color_overrides(&mut palette, &custom);
         assert_eq!(palette.side_b, parse_hex_color("#ff0000").unwrap());
@@ -2524,6 +2616,24 @@ mod tests {
             palette.diff_kinds.whitespace.bg,
             parse_hex_color("#445566").unwrap()
         );
+        assert_eq!(
+            palette.diff_kinds.added.accent,
+            parse_hex_color("#102030").unwrap()
+        );
+        assert_eq!(
+            palette.fine_highlights.added.underline,
+            parse_hex_color("#102030").unwrap()
+        );
+        assert_eq!(
+            palette.fine_highlights.modified.underline,
+            parse_hex_color("#405060").unwrap()
+        );
+        assert_eq!(palette.overview_mark, parse_hex_color("#aabbcc").unwrap());
+        assert_eq!(
+            palette.overview_conflict,
+            parse_hex_color("#bbccdd").unwrap()
+        );
+        assert_eq!(palette.overview_link, parse_hex_color("#ccddee").unwrap());
         // Invalid values leave the palette untouched.
         let mut invalid = BTreeMap::new();
         invalid.insert("side_a".to_owned(), "not-a-color".to_owned());

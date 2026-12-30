@@ -29,6 +29,8 @@ pub struct RowViewState {
     pub delta_blocks: Vec<Range<usize>>,
     /// Per model row: whether the row is a significant difference.
     pub significant: Vec<bool>,
+    /// Hidden model-row intervals in changes-only mode, in order.
+    pub hidden_gaps: Vec<Range<usize>>,
 }
 
 impl RowViewState {
@@ -37,6 +39,16 @@ impl RowViewState {
         mode: DiffDisplayMode,
         context_lines: usize,
         ignore_minor: bool,
+    ) -> Self {
+        Self::build_with_expanded(model, mode, context_lines, ignore_minor, &[])
+    }
+
+    pub fn build_with_expanded(
+        model: &InputModel,
+        mode: DiffDisplayMode,
+        context_lines: usize,
+        ignore_minor: bool,
+        expanded: &[Range<usize>],
     ) -> Self {
         let row_count = model.rows.len();
         let mut significant = vec![false; row_count];
@@ -67,27 +79,55 @@ impl RowViewState {
             }
         }
 
-        let visible_rows: Vec<usize> = if mode == DiffDisplayMode::All {
-            (0..row_count).collect()
+        let intervals: Vec<Range<usize>> = if mode == DiffDisplayMode::All {
+            std::iter::once(0..row_count).collect()
         } else {
             let context = context_lines.min(MAX_CONTEXT_LINES);
             let mut intervals: Vec<Range<usize>> = Vec::new();
             for block in &delta_blocks {
                 let start = block.start.saturating_sub(context);
                 let end = block.end.saturating_add(context).min(row_count);
-                if start >= end {
-                    continue;
-                }
-                if let Some(last) = intervals.last_mut()
-                    && start <= last.end
-                {
-                    last.end = last.end.max(end);
-                } else {
+                if start < end {
                     intervals.push(start..end);
                 }
             }
-            intervals.into_iter().flatten().collect()
+            for range in expanded {
+                let start = range.start.min(row_count);
+                let end = range.end.min(row_count);
+                if start < end {
+                    intervals.push(start..end);
+                }
+            }
+            intervals.sort_unstable_by_key(|range| range.start);
+            let mut merged: Vec<Range<usize>> = Vec::new();
+            for range in intervals {
+                if let Some(last) = merged.last_mut()
+                    && range.start <= last.end
+                {
+                    last.end = last.end.max(range.end);
+                } else {
+                    merged.push(range);
+                }
+            }
+            merged
         };
+        let hidden_gaps: Vec<Range<usize>> = if mode == DiffDisplayMode::All {
+            Vec::new()
+        } else {
+            let mut gaps = Vec::new();
+            let mut cursor = 0usize;
+            for range in &intervals {
+                if cursor < range.start {
+                    gaps.push(cursor..range.start);
+                }
+                cursor = cursor.max(range.end);
+            }
+            if cursor < row_count {
+                gaps.push(cursor..row_count);
+            }
+            gaps
+        };
+        let visible_rows: Vec<usize> = intervals.into_iter().flatten().collect();
         let mut model_to_display = vec![None; row_count];
         for (display_row, &model_row) in visible_rows.iter().enumerate() {
             if let Some(slot) = model_to_display.get_mut(model_row) {
@@ -99,6 +139,7 @@ impl RowViewState {
             model_to_display,
             delta_blocks,
             significant,
+            hidden_gaps,
         }
     }
 
@@ -223,6 +264,17 @@ mod tests {
         assert_eq!(view2.display_of(1), Some(1));
         assert_eq!(view2.display_of(4), None);
         assert_eq!(view2.model_row(3), Some(5));
+        assert_eq!(view2.hidden_gaps, vec![3..5, 8..15]);
+        let expanded_range = 3..5;
+        let expanded = RowViewState::build_with_expanded(
+            &model2,
+            DiffDisplayMode::ChangesOnly,
+            1,
+            false,
+            std::slice::from_ref(&expanded_range),
+        );
+        assert_eq!(expanded.visible_rows, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(expanded.hidden_gaps, vec![8..15]);
     }
 
     #[test]
