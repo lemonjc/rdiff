@@ -20,11 +20,11 @@ use rdiff_core::{GroupKind, Side};
 use crate::editor::{EditorPos, clamp_col};
 use crate::row_metrics::{InputWrapStore, OutputWrapStore};
 use crate::search::{OutputRowMatches, SideRowMatches};
+use crate::settings::FineDiffMode;
 use crate::syntax::{SyntaxKind, SyntaxSpan};
 use crate::view_filter::RowViewState;
 use crate::view_model::{
-    InputModel, InputTextSelection, OutputModel, RowDiffKind, highlight_markers, highlight_ranges,
-    row_line,
+    InputModel, InputTextSelection, OutputModel, RowDiffKind, highlight_for, row_line,
 };
 
 pub use crate::row_metrics::ROW_HEIGHT;
@@ -132,6 +132,9 @@ pub struct Palette {
     pub syntax: SyntaxPalette,
     pub diff_kinds: DiffKindPalette,
     pub fine_highlights: FineHighlightPalette,
+    /// Muted blue style for minor (whitespace / ignored-aspect) rows.
+    pub minor_tint: DiffKindTint,
+    pub minor_fine: FineHighlight,
     pub uniform_diff_bg: Option<Hsla>,
 }
 
@@ -209,6 +212,37 @@ impl SyntaxPalette {
 fn tint(mut color: Hsla, alpha: f32) -> Hsla {
     color.a = alpha;
     color
+}
+
+fn minor_tint(dark: bool) -> DiffKindTint {
+    if dark {
+        diff_tint(0x79c0ff, 0.12)
+    } else {
+        diff_tint(0x1f6feb, 0.10)
+    }
+}
+
+fn minor_fine(dark: bool) -> FineHighlight {
+    let fg = if dark {
+        syntax_color(0xf5f7fa)
+    } else {
+        syntax_color(0x111827)
+    };
+    if dark {
+        let accent: Hsla = gpui_kit::rgb(0x79c0ff).into();
+        FineHighlight {
+            bg: tint(accent, 0.36),
+            underline: accent,
+            fg,
+        }
+    } else {
+        let accent: Hsla = gpui_kit::rgb(0x1f6feb).into();
+        FineHighlight {
+            bg: tint(accent, 0.22),
+            underline: accent,
+            fg,
+        }
+    }
 }
 
 fn diff_tint(hex: u32, alpha: f32) -> DiffKindTint {
@@ -387,6 +421,8 @@ pub fn palette(cx: &App, custom: &BTreeMap<String, String>) -> Palette {
         syntax: SyntaxPalette::for_mode(theme.mode.is_dark()),
         diff_kinds,
         fine_highlights,
+        minor_tint: minor_tint(theme.mode.is_dark()),
+        minor_fine: minor_fine(theme.mode.is_dark()),
         uniform_diff_bg: None,
     };
     apply_color_overrides(&mut palette, custom);
@@ -915,6 +951,8 @@ fn prepaint_output(
 #[derive(Clone)]
 pub struct InputPaint {
     pub model: Rc<InputModel>,
+    pub fine_mode: FineDiffMode,
+    pub minor_blue: bool,
     pub view: Rc<RowViewState>,
     pub lines: Rc<[Vec<String>; 3]>,
     pub side: usize,
@@ -1013,8 +1051,14 @@ fn paint_input(
                 };
             let minor_ignored =
                 pane.ignore_minor && pane.model.whitespace_only[row] && !pane.model.conflict[row];
+            let shows_minor_blue = pane.minor_blue
+                && !minor_ignored
+                && pane.model.whitespace_only[row]
+                && !pane.model.conflict[row];
             let kind_tint = if minor_ignored {
                 None
+            } else if shows_minor_blue {
+                Some(pane.palette.minor_tint)
             } else {
                 pane.palette.diff_kind_tint(effective_kind)
             };
@@ -1118,6 +1162,22 @@ fn paint_input(
                     mark,
                     px(1.),
                     pane.palette.danger,
+                    px(0.),
+                    transparent_black(),
+                    BorderStyle::default(),
+                ));
+            } else if shows_minor_blue && pane.model.whitespace_only[row] {
+                let mark = Bounds {
+                    origin: Point {
+                        x: summary_x,
+                        y: y + px(4.),
+                    },
+                    size: size(px(3.), (row_height - px(8.)).max(px(4.))),
+                };
+                window.paint_quad(quad(
+                    mark,
+                    px(1.),
+                    pane.palette.minor_tint.accent,
                     px(0.),
                     transparent_black(),
                     BorderStyle::default(),
@@ -1238,11 +1298,27 @@ fn paint_input(
                 } else {
                     row_kind
                 };
-            let fine = pane.palette.fine_highlight(effective_kind, conflict);
-            let markers = if minor_ignored {
-                Vec::new()
+            let shows_minor_blue =
+                pane.minor_blue && !minor_ignored && pane.model.whitespace_only[row] && !conflict;
+            let fine = if shows_minor_blue {
+                pane.palette.minor_fine
             } else {
-                highlight_markers(&pane.model.rows[row], pane.side)
+                pane.palette.fine_highlight(effective_kind, conflict)
+            };
+            let line_refs = [
+                pane.lines[0].as_slice(),
+                pane.lines[1].as_slice(),
+                pane.lines[2].as_slice(),
+            ];
+            let (ranges, markers) = if minor_ignored {
+                (Vec::new(), Vec::new())
+            } else {
+                highlight_for(
+                    &pane.model.rows[row],
+                    pane.side,
+                    pane.fine_mode,
+                    Some(&line_refs),
+                )
             };
             if line.is_empty() {
                 if selection_bounds.is_some_and(|(start, end)| row >= start.row && row <= end.row) {
@@ -1280,11 +1356,6 @@ fn paint_input(
                 );
                 continue;
             }
-            let ranges = if minor_ignored {
-                Vec::new()
-            } else {
-                highlight_ranges(&pane.model.rows[row], pane.side)
-            };
             let row_syntax: &[SyntaxSpan] = pane
                 .syntax_lines
                 .as_deref()
@@ -2253,6 +2324,8 @@ mod tests {
             syntax: SyntaxPalette::for_mode(true),
             diff_kinds: DiffKindPalette::for_mode(true),
             fine_highlights: FineHighlightPalette::for_mode(true),
+            minor_tint: minor_tint(true),
+            minor_fine: minor_fine(true),
             uniform_diff_bg: None,
         }
     }

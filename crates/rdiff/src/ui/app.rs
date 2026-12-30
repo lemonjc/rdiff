@@ -33,7 +33,7 @@ use crate::git_integration::{GitConfigBackend, GitIntegrationStatus, GitScope, G
 use crate::row_metrics::{InputWrapStore, OutputWrapStore};
 use crate::search::{OutputRowMatches, SearchHit, SearchTarget, SideRowMatches};
 use crate::session::{InputOrigin, InputSlot, LineEndingChoice, OutputEncodingChoice, Session};
-use crate::settings::{Settings, SplitOrientation, ThemePref};
+use crate::settings::{FineDiffMode, Settings, SplitOrientation, ThemePref};
 use crate::syntax::{self, SyntaxSpan};
 use crate::ui::language_icon::{self, LanguageGlyph};
 use crate::ui::paint::{self, Palette, ROW_HEIGHT};
@@ -5547,6 +5547,21 @@ impl RdiffApp {
         self.rebuild_view_state(cx);
     }
 
+    fn set_fine_diff_mode(&mut self, mode: FineDiffMode, cx: &mut Context<Self>) {
+        if self.settings.fine_diff_mode == mode {
+            return;
+        }
+        self.settings.fine_diff_mode = mode;
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn toggle_minor_differences_blue(&mut self, cx: &mut Context<Self>) {
+        self.settings.minor_differences_blue = !self.settings.minor_differences_blue;
+        self.settings.save();
+        cx.notify();
+    }
+
     fn rebuild_view_state(&mut self, cx: &mut Context<Self>) {
         self.view_state = Rc::new(RowViewState::build(
             &self.model,
@@ -5595,12 +5610,19 @@ impl RdiffApp {
         let context_label = self.tr("上下文行数");
         let context_hint = self.tr("仅差异模式生效");
         let minor_label = self.tr("忽略次要差异");
+        let fine_label = self.tr("行内差异");
+        let fine_chars = self.tr("字符");
+        let fine_words = self.tr("词");
+        let fine_off = self.tr("无");
+        let minor_blue_label = self.tr("次要差异蓝色显示");
         let minus_tooltip = self.tr("减少上下文行数");
         let plus_tooltip = self.tr("增加上下文行数");
         let context_value = self.trf("%{count} 行", &[("count", &self.context_lines.to_string())]);
         let view_mode = self.view_mode;
         let ignore_minor = self.ignore_minor;
         let context_lines = self.context_lines;
+        let fine_mode = self.settings.fine_diff_mode;
+        let minor_blue = self.settings.minor_differences_blue;
         let entity = cx.entity();
         let open_entity = entity.clone();
         Popover::new("view-menu-popover")
@@ -5626,6 +5648,10 @@ impl RdiffApp {
             .content(move |_state, _window, cx| {
                 let fg = cx.theme().foreground;
                 let muted = cx.theme().muted_foreground;
+                let fine_chars_entity = entity.clone();
+                let fine_words_entity = entity.clone();
+                let fine_off_entity = entity.clone();
+                let minor_blue_entity = entity.clone();
                 let all_entity = entity.clone();
                 let changes_entity = entity.clone();
                 let minus_entity = entity.clone();
@@ -5680,6 +5706,52 @@ impl RdiffApp {
                     .on_click(move |_, _, cx| {
                         minor_entity.update(cx, |app, cx| app.toggle_ignore_minor(cx))
                     });
+                let fine_chars_btn = style::choice_button(
+                    Button::new("view-fine-char-btn")
+                        .small()
+                        .ghost()
+                        .h(px(26.))
+                        .label(fine_chars.clone()),
+                    fine_mode == FineDiffMode::Characters,
+                )
+                .on_click(move |_, _, cx| {
+                    fine_chars_entity.update(cx, |app, cx| {
+                        app.set_fine_diff_mode(FineDiffMode::Characters, cx)
+                    })
+                });
+                let fine_words_btn = style::choice_button(
+                    Button::new("view-fine-word-btn")
+                        .small()
+                        .ghost()
+                        .h(px(26.))
+                        .label(fine_words.clone()),
+                    fine_mode == FineDiffMode::Words,
+                )
+                .on_click(move |_, _, cx| {
+                    fine_words_entity.update(cx, |app, cx| {
+                        app.set_fine_diff_mode(FineDiffMode::Words, cx)
+                    })
+                });
+                let fine_off_btn = style::choice_button(
+                    Button::new("view-fine-off-btn")
+                        .small()
+                        .ghost()
+                        .h(px(26.))
+                        .label(fine_off.clone()),
+                    fine_mode == FineDiffMode::Off,
+                )
+                .on_click(move |_, _, cx| {
+                    fine_off_entity
+                        .update(cx, |app, cx| app.set_fine_diff_mode(FineDiffMode::Off, cx))
+                });
+                let minor_blue_switch = Switch::new("view-minor-blue-btn")
+                    .small()
+                    .checked(minor_blue)
+                    .accessibility_label(minor_blue_label.clone())
+                    .on_click(move |_, _, cx| {
+                        minor_blue_entity
+                            .update(cx, |app, cx| app.toggle_minor_differences_blue(cx))
+                    });
                 let mut content = v_flex()
                     .w(px(230.))
                     .gap_2()
@@ -5722,19 +5794,46 @@ impl RdiffApp {
                             .child(context_hint.clone()),
                     );
                 }
-                content.child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(fg)
-                                .child(minor_label.clone()),
-                        )
-                        .child(minor_switch),
-                )
+                content = content
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted).child(fine_label.clone()))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(fine_chars_btn.flex_1())
+                                    .child(fine_words_btn.flex_1())
+                                    .child(fine_off_btn.flex_1()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(fg)
+                                    .child(minor_label.clone()),
+                            )
+                            .child(minor_switch),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(fg)
+                                    .child(minor_blue_label.clone()),
+                            )
+                            .child(minor_blue_switch),
+                    );
+                content
             })
     }
 
@@ -6495,6 +6594,8 @@ impl RdiffApp {
         let moved_partner_row = self.moved_partner_row_for_current();
         let paint_data = paint::InputPaint {
             model: self.model.clone(),
+            fine_mode: self.settings.fine_diff_mode,
+            minor_blue: self.settings.minor_differences_blue,
             view: self.view_state.clone(),
             lines: self.lines.clone(),
             side,
@@ -12387,6 +12488,21 @@ mod tests {
             app.read_with(cx, |app, _| {
                 assert!(!app.ignore_minor);
                 assert!(!app.settings.ignore_minor_differences);
+            });
+            window.click("view-fine-word-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.settings.fine_diff_mode, FineDiffMode::Words);
+            });
+            window.click("view-fine-off-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.settings.fine_diff_mode, FineDiffMode::Off);
+            });
+            window.click("view-minor-blue-btn", cx);
+            window.render_frame(cx);
+            app.read_with(cx, |app, _| {
+                assert!(app.settings.minor_differences_blue);
             });
             window.click("view-mode-all-btn", cx);
             window.render_frame(cx);

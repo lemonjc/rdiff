@@ -24,6 +24,15 @@ pub enum SplitOrientation {
     Stacked,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FineDiffMode {
+    #[default]
+    Characters,
+    Words,
+    Off,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -40,6 +49,10 @@ pub struct Settings {
     pub context_lines: u8,
     /// Treat minor (whitespace / ignored-aspect) rows as unchanged.
     pub ignore_minor_differences: bool,
+    /// Draw minor differences with a muted blue layer (Beyond Compare style).
+    pub minor_differences_blue: bool,
+    /// Granularity of intra-line emphasis.
+    pub fine_diff_mode: FineDiffMode,
     pub auto_advance: bool,
     /// Delay before auto-advance jumps to the next unsolved conflict (ms).
     pub auto_advance_delay_ms: u64,
@@ -112,6 +125,8 @@ impl Default for Settings {
             show_only_differences: false,
             context_lines: crate::view_filter::DEFAULT_CONTEXT_LINES as u8,
             ignore_minor_differences: false,
+            minor_differences_blue: false,
+            fine_diff_mode: FineDiffMode::Characters,
             auto_advance: false,
             auto_advance_delay_ms: 500,
             ignore_numbers: false,

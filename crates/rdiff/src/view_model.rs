@@ -5,7 +5,10 @@ use std::ops::Range;
 
 use rdiff_core::{
     AlignRow, FineDiff, GroupKind, MergeDoc, Side, changed_boundaries, changed_ranges,
+    fine_diff_words,
 };
+
+use crate::settings::FineDiffMode;
 
 /// Line index of `side` (0=A, 1=B, 2=C) at an alignment row.
 pub fn row_line(row: &AlignRow, side: usize) -> Option<usize> {
@@ -43,6 +46,77 @@ pub fn highlight_ranges(row: &AlignRow, side: usize) -> Vec<(usize, usize)> {
     }
     out.sort_unstable();
     out
+}
+
+/// Fine-diff ranges and zero-width markers for a pane side under the selected
+/// granularity mode. Word mode uses source line text when available.
+pub fn highlight_for(
+    row: &AlignRow,
+    side: usize,
+    mode: FineDiffMode,
+    lines: Option<&[&[String]; 3]>,
+) -> (Vec<(usize, usize)>, Vec<usize>) {
+    if mode == FineDiffMode::Off {
+        return (Vec::new(), Vec::new());
+    }
+    if mode == FineDiffMode::Characters {
+        return (highlight_ranges(row, side), highlight_markers(row, side));
+    }
+    let Some(lines) = lines else {
+        return (highlight_ranges(row, side), highlight_markers(row, side));
+    };
+    let mut ranges = Vec::new();
+    let mut markers = Vec::new();
+    let mut add_pair = |left_line: Option<usize>,
+                        right_line: Option<usize>,
+                        left_text: usize,
+                        right_text: usize,
+                        take_left: bool| {
+        let (Some(li), Some(ri)) = (left_line, right_line) else {
+            return;
+        };
+        let (Some(a), Some(b)) = (
+            lines
+                .get(left_text)
+                .and_then(|side_lines| side_lines.get(li)),
+            lines
+                .get(right_text)
+                .and_then(|side_lines| side_lines.get(ri)),
+        ) else {
+            return;
+        };
+        let Some(diff) = fine_diff_words(a, b) else {
+            return;
+        };
+        let (ra, rb) = changed_ranges(&diff);
+        let (ma, mb) = changed_boundaries(&diff);
+        if take_left {
+            ranges.extend(ra);
+            markers.extend(ma);
+        } else {
+            ranges.extend(rb);
+            markers.extend(mb);
+        }
+    };
+    match side {
+        0 => {
+            add_pair(row.a, row.b, 0, 1, true);
+            add_pair(row.a, row.c, 0, 2, true);
+        }
+        1 => {
+            add_pair(row.a, row.b, 0, 1, false);
+            add_pair(row.b, row.c, 1, 2, true);
+        }
+        2 => {
+            add_pair(row.b, row.c, 1, 2, false);
+            add_pair(row.a, row.c, 0, 2, false);
+        }
+        _ => {}
+    }
+    ranges.sort_unstable();
+    markers.sort_unstable();
+    markers.dedup();
+    (ranges, markers)
 }
 
 /// Zero-width fine-diff boundary markers for one pane side (pure insertions on
@@ -701,6 +775,29 @@ mod tests {
         };
         assert_eq!(highlight_markers(&delete_row, 1), vec![6]);
         assert!(highlight_markers(&delete_row, 0).is_empty());
+    }
+
+    #[test]
+    fn highlight_for_respects_word_and_off_modes() {
+        let a = lines(&["let x = 1;"]);
+        let b = lines(&["let brave x = 1;"]);
+        let row = AlignRow {
+            a: Some(0),
+            b: Some(0),
+            fine_ab: rdiff_core::fine_diff(&a[0], &b[0]),
+            ..Default::default()
+        };
+        let refs = [a.as_slice(), b.as_slice(), &[]];
+        let (ranges, markers) = highlight_for(&row, 1, FineDiffMode::Words, Some(&refs));
+        assert_eq!(ranges, vec![(4, 10)]);
+        assert!(markers.is_empty());
+        let (_, markers) = highlight_for(&row, 0, FineDiffMode::Words, Some(&refs));
+        assert_eq!(markers, vec![4]);
+        let (ranges, _) = highlight_for(&row, 1, FineDiffMode::Characters, Some(&refs));
+        assert_eq!(ranges, vec![(4, 10)]);
+        let (ranges, markers) = highlight_for(&row, 1, FineDiffMode::Off, Some(&refs));
+        assert!(ranges.is_empty());
+        assert!(markers.is_empty());
     }
 
     #[test]

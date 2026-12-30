@@ -1,6 +1,6 @@
 //! KDiff3-style `--cs key=value` configuration overrides and `--confighelp`.
 
-use crate::settings::{Settings, ThemePref};
+use crate::settings::{FineDiffMode, Settings, ThemePref};
 
 /// Every supported configuration key with a short description, in the order
 /// printed by `--confighelp`.
@@ -11,6 +11,8 @@ pub const CONFIG_KEYS: &[(&str, &str)] = &[
     ("ShowOnlyDifferences", "仅显示差异块及上下文"),
     ("ContextLines", "仅显示差异时的上下文行数（0–50）"),
     ("IgnoreMinorDifferences", "忽略次要差异（空白及已忽略方面）"),
+    ("MinorDifferencesBlue", "次要差异使用蓝色分层显示"),
+    ("FineDiffMode", "行内细粒度差异：characters / words / off"),
     ("ShowLineNumbers", "显示行号槽"),
     ("WordWrap", "自动换行"),
     ("SyntaxHighlight", "启用语法高亮"),
@@ -56,6 +58,15 @@ fn parse_theme(value: &str) -> Option<ThemePref> {
         "system" | "0" => Some(ThemePref::System),
         "light" | "1" => Some(ThemePref::Light),
         "dark" | "2" => Some(ThemePref::Dark),
+        _ => None,
+    }
+}
+
+fn parse_fine_mode(value: &str) -> Option<FineDiffMode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "characters" | "character" | "char" | "chars" | "字符" => Some(FineDiffMode::Characters),
+        "words" | "word" | "词" => Some(FineDiffMode::Words),
+        "off" | "none" | "disabled" | "关闭" => Some(FineDiffMode::Off),
         _ => None,
     }
 }
@@ -121,6 +132,11 @@ fn set_key(settings: &mut Settings, key: &str, value: &str) -> Result<(), String
             settings.context_lines = parsed;
         }
         "IgnoreMinorDifferences" => boolean(settings, key, |s, v| s.ignore_minor_differences = v)?,
+        "MinorDifferencesBlue" => boolean(settings, key, |s, v| s.minor_differences_blue = v)?,
+        "FineDiffMode" => {
+            settings.fine_diff_mode = parse_fine_mode(value)
+                .ok_or_else(|| invalid(key, value, "期望 characters / words / off"))?;
+        }
         "ShowLineNumbers" => boolean(settings, key, |s, v| s.show_line_numbers = v)?,
         "WordWrap" => boolean(settings, key, |s, v| s.word_wrap = v)?,
         "SyntaxHighlight" => boolean(settings, key, |s, v| s.syntax_highlight = v)?,
@@ -218,6 +234,13 @@ pub fn current_value(settings: &Settings, key: &str) -> Option<String> {
         "ShowOnlyDifferences" => settings.show_only_differences.to_string(),
         "ContextLines" => settings.context_lines.to_string(),
         "IgnoreMinorDifferences" => settings.ignore_minor_differences.to_string(),
+        "MinorDifferencesBlue" => settings.minor_differences_blue.to_string(),
+        "FineDiffMode" => match settings.fine_diff_mode {
+            FineDiffMode::Characters => "characters",
+            FineDiffMode::Words => "words",
+            FineDiffMode::Off => "off",
+        }
+        .to_owned(),
         "ShowLineNumbers" => settings.show_line_numbers.to_string(),
         "WordWrap" => settings.word_wrap.to_string(),
         "SyntaxHighlight" => settings.syntax_highlight.to_string(),

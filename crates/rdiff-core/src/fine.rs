@@ -32,6 +32,114 @@ pub fn fine_diff(a: &str, b: &str) -> Option<FineDiff> {
     Some(fine_diff_chars(&ca, &cb))
 }
 
+/// Word-level variant of [`fine_diff`]: identifiers/numbers form word tokens,
+/// whitespace runs form tokens, and punctuation is compared per character.
+/// The returned steps are still measured in characters.
+pub fn fine_diff_words(a: &str, b: &str) -> Option<FineDiff> {
+    if a == b {
+        return None;
+    }
+    let ta = word_tokens(a);
+    let tb = word_tokens(b);
+    let ca: Vec<&str> = ta.iter().map(|(_, _, token)| *token).collect();
+    let cb: Vec<&str> = tb.iter().map(|(_, _, token)| *token).collect();
+    if ca.len() > MAX_FINE_LINE_CHARS || cb.len() > MAX_FINE_LINE_CHARS {
+        return Some(vec![FineStep {
+            equal: 0,
+            remove: a.chars().count(),
+            add: b.chars().count(),
+        }]);
+    }
+    let ops = capture_diff_slices(Algorithm::Myers, &ca, &cb);
+    let mut steps: Vec<FineStep> = Vec::new();
+    let mut pending_equal = 0usize;
+    let mut remove = 0usize;
+    let mut add = 0usize;
+    let char_sum = |tokens: &[(usize, usize, &str)], range: std::ops::Range<usize>| -> usize {
+        tokens[range]
+            .iter()
+            .map(|(_, _, token)| token.chars().count())
+            .sum()
+    };
+    for op in ops {
+        match op {
+            DiffOp::Equal { old_index, len, .. } => {
+                if remove > 0 || add > 0 {
+                    steps.push(FineStep {
+                        equal: pending_equal,
+                        remove,
+                        add,
+                    });
+                    pending_equal = 0;
+                    remove = 0;
+                    add = 0;
+                }
+                pending_equal += char_sum(&ta, old_index..old_index + len);
+            }
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => remove += char_sum(&ta, old_index..old_index + old_len),
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => add += char_sum(&tb, new_index..new_index + new_len),
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+                ..
+            } => {
+                remove += char_sum(&ta, old_index..old_index + old_len);
+                add += char_sum(&tb, new_index..new_index + new_len);
+            }
+        }
+    }
+    if remove > 0 || add > 0 {
+        steps.push(FineStep {
+            equal: pending_equal,
+            remove,
+            add,
+        });
+    } else if pending_equal > 0 {
+        steps.push(FineStep {
+            equal: pending_equal,
+            remove: 0,
+            add: 0,
+        });
+    }
+    Some(finalize_fine_steps(
+        steps,
+        a.chars().count(),
+        b.chars().count(),
+    ))
+}
+
+fn word_tokens(text: &str) -> Vec<(usize, usize, &str)> {
+    let mut tokens = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        let word = ch.is_alphanumeric() || ch == '_';
+        let space = ch.is_whitespace();
+        let mut end = start + ch.len_utf8();
+        if word || space {
+            while let Some(&(next_idx, next)) = chars.peek() {
+                let same = if word {
+                    next.is_alphanumeric() || next == '_'
+                } else {
+                    next.is_whitespace()
+                };
+                if !same {
+                    break;
+                }
+                chars.next();
+                end = next_idx + next.len_utf8();
+            }
+        }
+        tokens.push((start, end, &text[start..end]));
+    }
+    tokens
+}
+
 fn fine_diff_chars(a: &[char], b: &[char]) -> FineDiff {
     if a.is_empty() && b.is_empty() {
         return Vec::new();
@@ -87,12 +195,16 @@ fn fine_diff_chars(a: &[char], b: &[char]) -> FineDiff {
         });
     }
 
+    finalize_fine_steps(steps, a.len(), b.len())
+}
+
+fn finalize_fine_steps(steps: Vec<FineStep>, total_a: usize, total_b: usize) -> FineDiff {
     let useful = steps.iter().any(|s| s.equal >= MIN_USEFUL_EQUAL);
     if !useful {
         return vec![FineStep {
             equal: 0,
-            remove: a.len(),
-            add: b.len(),
+            remove: total_a,
+            add: total_b,
         }];
     }
 
@@ -166,6 +278,21 @@ mod tests {
     #[test]
     fn equal_lines_have_no_fine_diff() {
         assert_eq!(fine_diff("abc", "abc"), None);
+    }
+
+    #[test]
+    fn word_mode_highlights_whole_tokens_and_boundaries() {
+        let replace = fine_diff_words("let alpha = 1;", "let beta = 1;").unwrap();
+        let (ra, rb) = changed_ranges(&replace);
+        assert_eq!(ra, vec![(4, 9)]);
+        assert_eq!(rb, vec![(4, 8)]);
+        let insert = fine_diff_words("let x = 1;", "let brave x = 1;").unwrap();
+        let (ra, rb) = changed_ranges(&insert);
+        let (ma, mb) = changed_boundaries(&insert);
+        assert!(ra.is_empty());
+        assert_eq!(rb, vec![(4, 10)]);
+        assert_eq!(ma, vec![4]);
+        assert!(mb.is_empty());
     }
 
     #[test]
