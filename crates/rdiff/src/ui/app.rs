@@ -1162,7 +1162,29 @@ impl RdiffApp {
         self.refresh_output_syntax(cx);
     }
 
+    /// Refresh after a language picker choice without blocking the click
+    /// handler. The picker closes and the new name/icon paint immediately;
+    /// parsing runs on the background executor even for small files.
+    fn refresh_syntax_async(&mut self, cx: &mut Context<Self>) {
+        if !self.syntax_highlight {
+            return;
+        }
+        for side in 0..3 {
+            self.refresh_input_syntax_mode(side, cx, true);
+        }
+        self.refresh_output_syntax_mode(cx, true);
+    }
+
     fn refresh_input_syntax(&mut self, side: usize, cx: &mut Context<Self>) {
+        self.refresh_input_syntax_mode(side, cx, false);
+    }
+
+    fn refresh_input_syntax_mode(
+        &mut self,
+        side: usize,
+        cx: &mut Context<Self>,
+        background_only: bool,
+    ) {
         let Some(slot) = self.session.inputs.get(side) else {
             self.input_syntax[side] = SyntaxCacheState::default();
             return;
@@ -1183,7 +1205,7 @@ impl RdiffApp {
             cache.spans = None;
             return;
         };
-        if syntax_lines_bytes(&slot.source.lines) <= SYNTAX_SYNC_MAX_BYTES {
+        if !background_only && syntax_lines_bytes(&slot.source.lines) <= SYNTAX_SYNC_MAX_BYTES {
             cache.spans = syntax::highlight_lines(&language, &slot.source.lines).map(Arc::new);
             return;
         }
@@ -1205,6 +1227,10 @@ impl RdiffApp {
     }
 
     fn refresh_output_syntax(&mut self, cx: &mut Context<Self>) {
+        self.refresh_output_syntax_mode(cx, false);
+    }
+
+    fn refresh_output_syntax_mode(&mut self, cx: &mut Context<Self>, background_only: bool) {
         let Some(model) = self.output_model.clone() else {
             self.output_syntax = SyntaxCacheState::default();
             return;
@@ -1229,7 +1255,7 @@ impl RdiffApp {
             return;
         };
         let lines: Vec<String> = model.rows.iter().map(|row| row.text.clone()).collect();
-        if syntax_lines_bytes(&lines) <= SYNTAX_SYNC_MAX_BYTES {
+        if !background_only && syntax_lines_bytes(&lines) <= SYNTAX_SYNC_MAX_BYTES {
             cache.spans = syntax::highlight_lines(&language, &lines).map(Arc::new);
             return;
         }
@@ -4478,7 +4504,7 @@ impl RdiffApp {
                             }
                             app.picker = None;
                             app.focus.focus(window, cx);
-                            app.refresh_syntax(cx);
+                            app.refresh_syntax_async(cx);
                             cx.notify();
                         });
                     }),
@@ -4510,7 +4536,7 @@ impl RdiffApp {
                             }
                             app.picker = None;
                             app.focus.focus(window, cx);
-                            app.refresh_syntax(cx);
+                            app.refresh_syntax_async(cx);
                             cx.notify();
                         });
                     }),
@@ -4556,7 +4582,7 @@ impl RdiffApp {
                                 }
                                 app.picker = None;
                                 app.focus.focus(window, cx);
-                                app.refresh_syntax(cx);
+                                app.refresh_syntax_async(cx);
                                 cx.notify();
                             });
                         }),
@@ -11966,9 +11992,7 @@ mod tests {
             app.read_with(cx, |app, _| {
                 assert_eq!(app.picker, None);
                 assert_eq!(app.session.input_language(0).as_deref(), Some("Rust"));
-                assert!(app.input_syntax_lines(0).is_some());
                 assert_eq!(app.session.output_language().as_deref(), Some("Rust"));
-                assert!(app.output_syntax_lines().is_some());
             });
             assert!(
                 window
@@ -12028,7 +12052,6 @@ mod tests {
             window.render_frame(cx);
             app.read_with(cx, |app, _| {
                 assert_eq!(app.session.output_language().as_deref(), Some("C++"));
-                assert!(app.output_syntax_lines().is_some());
             });
 
             window.click("pane-language-0", cx);
