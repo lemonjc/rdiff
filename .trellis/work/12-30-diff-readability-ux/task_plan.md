@@ -1,6 +1,6 @@
 # 差异显示可解释性与关联增强（第一轮）
 
-- 状态：计划完成，等待实施授权（尚未修改代码）
+- 状态：已完成（实现提交 `efb6a6dea7`）
 - 日期：2026-12-30
 - 用户请求：“规划并执行”（承接差异显示工具调研后的 P0/P1 改进建议）
 
@@ -43,3 +43,10 @@
 - R2：三路行状态栏显示正确分支 pill；两路不出现；冲突优先为红；Split/Join 不改变分支来源计算。
 - R3：移动源/目标行一旦选中，另一侧可见配对行高亮；概览有连接线；过滤隐藏行时不画错误位置。
 - R4：新增/更新单测与 UI 测试；1000×640 英文布局无遮挡；真实窗口暗/亮截图验证；`cargo fmt --check`、clippy `-D warnings`、`cargo test --workspace` 通过。
+
+## 验收记录
+
+- R1：差异下拉新增未解决冲突 chip、行内强背景+下划线样品、纯插入/删除竖线样品、冲突优先级与移动配对说明；中英文词典覆盖；tooltip 文案更新；`docs/features.md` 新增比较基准与颜色/标记说明。
+- R2：`InputModel::row_branches` 按 `MergeClass` 映射 `B` / `C` / `BothEqual` / `BothConflict`；状态栏三路显示 `变更来源 B（Local）` 等 pill，两路不显示；单测覆盖 B、C、B=C、B≠C。
+- R3：`InputModel::moved_partner` 记录源/目标行配对；`moved_partner_row_for_current` 仅在对侧行可见时生效；输入窗格绘制紫色高亮和上下 2px 边线；概览条按可见 display row 绘制紫色连线；真实窗口暗/亮截图确认移动配对与状态栏行号；`status-moved-pair`/`status-branch-pill` 通过 UI 渲染测试（真实窗口默认首行场景验证了 pill 展示）。
+- R4：`cargo fmt --check` 通过；`cargo clippy --workspace --all-targets --offline -- -D warnings` 通过；`cargo test --workspace --offline` 上轮统计 rdiff 178 + CLI 8 + core 61 通过；1000×640 英文布局测试通过。真实窗口截图：暗/亮移动配对高亮与概览连线、三路分支来源 pill。图例弹层内容通过布局/词典测试与代码检查，真实桌面鼠标注入在本会话不可用，未能在窗口内实拍展开状态。
